@@ -1,14 +1,17 @@
 from typing import Optional
 import psutil
 from fastapi import APIRouter, Depends, Response
+from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 from app.api.deps import enforce_permission, get_current_user
 from app.core.cache import cache_manager
+from app.core.validation import record_form_validation_telemetry
 from app.database import get_db
 from app.engines.export_engine import export_to_csv_bytes
 from app.engines.warehouse import warehouse
 from app.models.dashboard import Dashboard, Workspace
+from app.models.forms import FormValidationTelemetry
 from app.models.identity import AuditLog, User
 from app.models.performance import (
     DashboardPerformanceLog,
@@ -17,6 +20,15 @@ from app.models.performance import (
 )
 
 router = APIRouter(prefix="/monitoring", tags=["Audit & Performance Monitoring"])
+
+
+class FormValidationTelemetryRequest(BaseModel):
+    form_name: str = Field(..., min_length=1, max_length=120)
+    route: str = Field(default="", max_length=180)
+    field_key: str = Field(default="", max_length=120)
+    error_code: str = Field(..., min_length=1, max_length=80)
+    source: str = Field(default="client", pattern="^(client|server)$")
+    locale: str = Field(default="fa", pattern="^(fa|en)$")
 
 
 @router.get("/audit-logs")
@@ -174,3 +186,80 @@ def invalidate_system_cache(user: User = Depends(get_current_user), db: Session 
     enforce_permission(db, user, "admin", "*", "edit")
     cleared = cache_manager.invalidate_org(user.organization_id)
     return {"cleared_entries": cleared}
+
+
+@router.post("/form-telemetry")
+def log_form_validation_telemetry(
+    body: FormValidationTelemetryRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Logs non-sensitive form validation metadata (never accepts or stores field values or PII)."""
+    record_form_validation_telemetry(
+        db,
+        organization_id=user.organization_id,
+        user_id=user.id,
+        form_name=body.form_name,
+        route=body.route,
+        field_key=body.field_key,
+        error_code=body.error_code,
+        source=body.source,
+        locale=body.locale,
+    )
+    return {"recorded": True}
+
+
+@router.get("/form-telemetry")
+def get_form_validation_telemetry(
+    limit: int = 100,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    enforce_permission(db, user, "admin", "*", "view")
+    rows = (
+        db.query(FormValidationTelemetry)
+        .filter(FormValidationTelemetry.organization_id == user.organization_id)
+        .order_by(FormValidationTelemetry.created_at.desc())
+        .limit(max(1, min(int(limit), 300)))
+        .all()
+    )
+    top_counts = (
+        db.query(
+            FormValidationTelemetry.form_name,
+            FormValidationTelemetry.field_key,
+            FormValidationTelemetry.error_code,
+            func.count(FormValidationTelemetry.id).label("cnt"),
+        )
+        .filter(FormValidationTelemetry.organization_id == user.organization_id)
+        .group_by(
+            FormValidationTelemetry.form_name,
+            FormValidationTelemetry.field_key,
+            FormValidationTelemetry.error_code,
+        )
+        .order_by(func.count(FormValidationTelemetry.id).desc())
+        .limit(20)
+        .all()
+    )
+    return {
+        "events": [
+            {
+                "id": r.id,
+                "form_name": r.form_name,
+                "route": r.route,
+                "field_key": r.field_key,
+                "error_code": r.error_code,
+                "source": r.source,
+                "locale": r.locale,
+                "created_at": r.created_at,
+            }
+            for r in rows
+        ],
+        "top_errors": [
+            {"form_name": f, "field_key": k, "error_code": e, "count": int(c)}
+            for f, k, e, c in top_counts
+        ],
+        "summary": [
+            {"form_name": f, "field_key": k, "error_code": e, "total": int(c)}
+            for f, k, e, c in top_counts
+        ],
+    }

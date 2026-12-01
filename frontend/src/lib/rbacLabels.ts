@@ -55,6 +55,7 @@ export const SCOPE_LABELS_FA: Record<string, string> = {
   export: "خروجی و گزارش",
   process_intel: "هوش فرآیندی (BPMN)",
   security_log: "عملیات امنیت (SOC)",
+  form: "فرم‌ساز و ورود داده",
   admin: "مدیریت امنیت و کاربران",
 };
 
@@ -100,10 +101,20 @@ export const ACTION_LABELS_FA: Record<string, string> = {
   manage_mapping: "تنظیم نگاشت ستون‌های فرآیند",
   manage_actions: "مدیریت اقدامات اصلاحی",
   view_case_details: "مشاهده خط زمانی پرونده‌ها",
+  design: "طراحی و ویرایش مدل BPMN",
+  publish: "انتشار نسخه رسمی",
+  extract_image: "استخراج فرآیند از تصویر (OCR/AI)",
+  edit_analytics: "ویرایش لایه تحلیل و فرضیه‌ها",
+  approve_suggestions: "تأیید یا رد پیشنهادهای بهبود",
   ingest: "دریافت و پیکربندی لاگ امنیت",
   view_raw: "مشاهده متن خام لاگ‌ها",
   manage_alerts: "مدیریت و تریاژ هشدارها",
   manage_incidents: "مدیریت رخدادهای امنیتی (Incident)",
+  create: "ایجاد فرم",
+  submit: "ثبت و ارسال فرم",
+  view_submissions: "مشاهده ثبت‌های ارسالی",
+  edit_submission: "ویرایش ثبت ارسالی",
+  delete_submission: "حذف ثبت ارسالی",
 };
 
 export function formatRoleLabel(role: { slug?: string; name?: string }, isFa: boolean): string {

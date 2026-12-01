@@ -1,7 +1,7 @@
-export const APP_VERSION = "1.2.0";
-export const PREVIOUS_VERSION = "1.1.0";
+export const APP_VERSION = "1.3.0";
+export const PREVIOUS_VERSION = "1.2.0";
 export const RELEASE_DATE = "2026-11-16";
-export const SCHEMA_VERSION = "0007_enterprise_platform_v12";
+export const SCHEMA_VERSION = "0008_enterprise_platform_v13";
 
 export interface ReleaseNoteEntry {
   version: string;
@@ -16,6 +16,25 @@ export interface ReleaseNoteEntry {
 }
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
+  {
+    version: "1.3.0",
+    date: "2026-11-16",
+    titleFa: "استودیو BPMN 2.0، تبدیل تصویر/PDF به فرآیند، ۱۸ شاخص کاوش، حاشیه‌نویسی غیرمخرب و فرم‌ساز پویا",
+    titleEn: "BPMN 2.0 Designer, Image/PDF-to-BPMN, 18-KPI Mining, Analytical Annotation Layers & Dynamic Form Builder",
+    migrations: ["0008_enterprise_platform_v13 (افزایشی بدون حذف داده و سازگار با نسخه ۱.۲.۰)"],
+    breakingChanges: [],
+    upgradeNotesFa:
+      "ارتقای افزایشی مستقیم روی نسخه ۱.۲.۰؛ کلیه داشبوردها، دیتاست‌ها، فرآیندها و کاربران قبلی بدون تغییر حفظ می‌شوند.",
+    rollbackNotesFa:
+      "در صورت نیاز به بازگشت، اجرای `alembic downgrade 0007_enterprise_platform_v12` جداول نسخه ۱.۳.۰ را بدون دست‌زدن به داده‌های قبلی برمی‌گرداند.",
+    highlightsFa: [
+      "طراح تعاملی BPMN 2.0 (bpmn-js) با نسخه‌بندی غیرقابل‌تغییر (Immutable)، مقایسه نسخه و خروجی BPMN/SVG",
+      "پایپ‌لاین تبدیل تصویر و PDF به BPMN 2.0 همراه با ویرایشگر بازبینی تعاملی",
+      "موتور ۱۸ شاخص KPI، انطباق BPMN، فرمول پویای AST گلوگاه و پیشنهادهای بهبود با تایید/رد",
+      "لایه تحلیلی غیرمخرب برای فرآیند و SOC با تایید علیت مبتنی بر شواهد و بازگشت تک‌کلیکی",
+      "فرم‌ساز پویا با ۲۵ نوع فیلد، کد ملی و تاریخ شمسی، همگام‌سازی زنده به دیتاست BI و سخت‌سازی اعتبارسنجی کل سامانه",
+    ],
+  },
   {
     version: "1.2.0",
     date: "2026-11-16",

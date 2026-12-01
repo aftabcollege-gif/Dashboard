@@ -1,13 +1,30 @@
 """Centralized Semantic Versioning & Release Continuity Metadata for NexusBI Enterprise."""
 
 APP_NAME = "Enterprise Intelligence BI Platform"
-APP_VERSION = "1.2.0"
-PREVIOUS_VERSION = "1.1.0"
-API_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
+PREVIOUS_VERSION = "1.2.0"
+API_VERSION = "1.3.0"
 RELEASE_DATE = "2026-11-16"
-SCHEMA_HEAD_TARGET = "0007_enterprise_platform_v12"
+SCHEMA_HEAD_TARGET = "0008_enterprise_platform_v13"
 
 RELEASE_NOTES = [
+    {
+        "version": "1.3.0",
+        "date": "2026-11-16",
+        "title_fa": "استودیو BPMN 2.0، تبدیل تصویر/PDF به فرآیند، ۱۸ شاخص کاوش، لایه تحلیلی غیرمخرب و فرم‌ساز پویا",
+        "title_en": "BPMN 2.0 Designer, Image/PDF-to-BPMN Pipeline, 18-KPI Process Mining, Analytical Annotation Layers & Dynamic Form Builder",
+        "breaking_changes": [],
+        "migrations": ["0008_enterprise_platform_v13 (additive; preserves all existing data, dashboards, datasets, and users)"],
+        "upgrade_notes_fa": "ارتقای کاملاً افزایشی و بدون حذف داده از نسخه ۱.۲.۰؛ ۳۰ جدول جدید BPMN، استخراج تصویر، لایه حاشیه‌نویسی غیرمخرب، فرم‌ساز پویا و تنظیمات کاربر اضافه شده و داده‌های قبلی بدون تغییر حفظ می‌شوند.",
+        "rollback_notes_fa": "بازگشت امن با اجرای `alembic downgrade 0007_enterprise_platform_v12` بدون دست‌زدن به داده‌های ۱.۰/۱.۱/۱.۲.",
+        "highlights_fa": [
+            "طراح تعاملی BPMN 2.0 مبتنی بر bpmn-js با مدل‌های چندنسخه‌ای غیرقابل‌تغییر (Immutable)، مقایسه نسخه (Diff) و خروجی BPMN/SVG",
+            "پایپ‌لاین تبدیل تصویر و PDF به BPMN 2.0 با پیش‌پردازش تصویر، OCR دوزبانه، ویرایشگر بازبینی تعاملی و پشتیبانی Vision AI اختیاری",
+            "موتور کاوش فرآیند ۱۸ شاخص KPI، تحلیل انطباق با مدل BPMN، فرمول پویای AST گلوگاه، شفافیت شاخص‌های غیرقابل محاسبه و پیشنهادهای بهبود با تایید/رد مدیر",
+            "لایه حاشیه‌نویسی و فرضیات تحلیلی غیرمخرب (Raw Data Immutability) با تفکیک همبستگی آماری از علیت تاییدشده و بازگشت تک‌کلیکی",
+            "فرم‌ساز پویا با ۲۵ نوع فیلد (کد ملی ایران، تاریخ شمسی، محاسباتی AST و Lookup دیتاست)، قواعد شرطی، کنترل دسترسی مجزای ثبت/مشاهده، همگام‌سازی زنده به دیتاست BI و یکپارچه‌سازی اعتبارسنجی ۲۷+ فرم سامانه",
+        ],
+    },
     {
         "version": "1.2.0",
         "date": "2026-11-16",

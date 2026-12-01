@@ -60,6 +60,8 @@ class Dataset(Base, TimestampMixin):
     last_refreshed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     freshness_status: Mapped[str] = mapped_column(String(32), default="fresh", nullable=False)
     profile_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    source_mode: Mapped[str] = mapped_column(String(32), default="offline_file", nullable=False)
+    provenance_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
 
 
 class DatasetField(Base, TimestampMixin):

@@ -5,6 +5,7 @@ import { CalendarClock, Copy, FileSpreadsheet, Play, Plus, Sparkles } from "luci
 import AppShell from "@/components/layout/AppShell";
 import { apiFetch } from "@/lib/api";
 import { useBi } from "@/lib/context";
+import { buildAriaProps, parseApiFieldErrors, reportValidationTelemetry } from "@/lib/formValidation";
 
 export default function ReportsPage() {
   const { user, locale, showToast } = useBi();
@@ -17,6 +18,8 @@ export default function ReportsPage() {
   const [sFmt, setSFmt] = useState("pdf");
   const [sCron, setSCron] = useState("0 8 * * 1");
   const [sRecip, setSRecip] = useState("exec@enterprise.local");
+  const [schedErr, setSchedErr] = useState<string | null>(null);
+  const [schedBusy, setSchedBusy] = useState(false);
 
   const load = () => {
     apiFetch("/dashboards").then((d) => { setDashboards(d); if (d[0] && !sDashId) setSDashId(d[0].id); }).catch(() => {});
@@ -39,22 +42,39 @@ export default function ReportsPage() {
 
   const handleCreateSchedule = async (e: React.FormEvent) => {
     e.preventDefault();
+    setSchedErr(null);
+    if (sName.trim().length < 2 || !sDashId) {
+      const msg = isFa ? "عنوان گزارش و انتخاب داشبورد الزامی است." : "Schedule name & dashboard required.";
+      setSchedErr(msg);
+      reportValidationTelemetry({ formName: "scheduled_report", route: "/reports", fieldKey: "name", errorCode: "required", locale });
+      return;
+    }
+    const recipients = sRecip.split(",").map((x) => x.trim()).filter(Boolean);
+    if (recipients.length === 0) {
+      setSchedErr(isFa ? "حداقل یک گیرنده وارد کنید." : "At least 1 recipient required.");
+      return;
+    }
+    setSchedBusy(true);
     try {
       await apiFetch("/exports/scheduled-reports", {
         method: "POST",
         body: JSON.stringify({
-          name: sName,
+          name: sName.trim(),
           dashboard_id: sDashId,
           format: sFmt,
-          cron_expression: sCron,
-          recipients: sRecip.split(",").map((x) => x.trim()).filter(Boolean),
+          cron_expression: sCron.trim(),
+          recipients,
         }),
       });
       setSName("");
       showToast("Scheduled report saved");
       load();
     } catch (err: any) {
-      showToast(err.message);
+      const parsed = parseApiFieldErrors(err);
+      setSchedErr(parsed.summary);
+      showToast(parsed.summary);
+    } finally {
+      setSchedBusy(false);
     }
   };
 
@@ -118,7 +138,8 @@ export default function ReportsPage() {
             <h2 className="text-sm font-bold flex items-center gap-1.5">
               <Plus className="w-4 h-4" /> {isFa ? "زمان‌بندی گزارش خودکار" : "Schedule Automated Report"}
             </h2>
-            <input value={sName} onChange={(e) => setSName(e.target.value)} placeholder={isFa ? "عنوان زمان‌بندی" : "Schedule Name (e.g., Weekly Executive PDF)"} className="w-full px-3 py-2 rounded border bg-transparent" style={{ borderColor: "var(--bi-border)" }} required />
+            <input value={sName} onChange={(e) => setSName(e.target.value)} placeholder={isFa ? "عنوان زمان‌بندی" : "Schedule Name (e.g., Weekly Executive PDF)"} {...buildAriaProps("sched-name", schedErr || undefined)} className="w-full px-3 py-2 rounded border bg-transparent" style={{ borderColor: schedErr ? "#ef4444" : "var(--bi-border)" }} required />
+            {schedErr && <p id="sched-name-error" className="text-[11px] text-red-500">{schedErr}</p>}
             <select value={sDashId} onChange={(e) => setSDashId(e.target.value)} className="w-full px-3 py-2 rounded border" style={{ background: "var(--bi-surface)", color: "var(--bi-text)", borderColor: "var(--bi-border)" }}>
               {dashboards.map((d) => <option key={d.id} value={d.id}>{d.title}</option>)}
             </select>
@@ -131,7 +152,9 @@ export default function ReportsPage() {
               <input value={sCron} onChange={(e) => setSCron(e.target.value)} placeholder="Cron: 0 8 * * 1" className="px-2 py-2 rounded border font-mono bg-transparent" style={{ borderColor: "var(--bi-border)" }} />
             </div>
             <input value={sRecip} onChange={(e) => setSRecip(e.target.value)} placeholder="Recipients (comma-separated emails)" className="w-full px-3 py-2 rounded border bg-transparent" style={{ borderColor: "var(--bi-border)" }} />
-            <button type="submit" className="w-full py-2 rounded-lg text-white font-semibold" style={{ background: "var(--bi-primary)" }}>Create Schedule</button>
+            <button type="submit" disabled={schedBusy} className="w-full py-2 rounded-lg text-white font-semibold disabled:opacity-50" style={{ background: "var(--bi-primary)" }}>
+              {schedBusy ? "..." : "Create Schedule"}
+            </button>
           </form>
 
           <div className="lg:col-span-2 bi-card p-5 space-y-3">

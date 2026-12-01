@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useState } from "react";
-import { Activity, Cpu, Download, Search, ShieldAlert, Trash2 } from "lucide-react";
+import { Activity, Cpu, Download, Search, ShieldAlert, Trash2, XCircle } from "lucide-react";
 import AppShell from "@/components/layout/AppShell";
 import { apiDownload, apiFetch } from "@/lib/api";
 import { useBi } from "@/lib/context";
@@ -10,15 +10,19 @@ export default function MonitoringAdminPage() {
   const { user, showToast } = useBi();
   const [auditLogs, setAuditLogs] = useState<any[]>([]);
   const [perf, setPerf] = useState<any>(null);
+  const [telemetry, setTelemetry] = useState<any | null>(null);
+  const [bgJobs, setBgJobs] = useState<any[]>([]);
   const [search, setSearch] = useState("");
   const [selectedDiff, setSelectedDiff] = useState<any>(null);
   const [loadErrors, setLoadErrors] = useState<string[]>([]);
 
   const load = useCallback(async () => {
     const errs: string[] = [];
-    const [logsRes, perfRes] = await Promise.allSettled([
+    const [logsRes, perfRes, telRes, jobsRes] = await Promise.allSettled([
       apiFetch(`/monitoring/audit-logs?search=${encodeURIComponent(search)}&limit=100`),
       apiFetch("/monitoring/performance"),
+      apiFetch("/monitoring/form-telemetry"),
+      apiFetch("/jobs?limit=25"),
     ]);
     if (logsRes.status === "fulfilled") {
       setAuditLogs(Array.isArray(logsRes.value) ? logsRes.value : []);
@@ -29,6 +33,12 @@ export default function MonitoringAdminPage() {
       setPerf(perfRes.value || null);
     } else {
       errs.push(`Performance Telemetry: ${perfRes.reason?.message || "Failed to load"}`);
+    }
+    if (telRes.status === "fulfilled") {
+      setTelemetry(telRes.value || null);
+    }
+    if (jobsRes.status === "fulfilled") {
+      setBgJobs(Array.isArray(jobsRes.value) ? jobsRes.value : []);
     }
     setLoadErrors(errs);
   }, [search]);
@@ -167,6 +177,58 @@ export default function MonitoringAdminPage() {
               <div><div className="font-bold mb-1">After:</div><pre className="overflow-x-auto">{JSON.stringify(selectedDiff.after, null, 2)}</pre></div>
             </div>
           )}
+        </div>
+
+        {/* Form Validation Telemetry & Background Jobs */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 text-xs">
+          <div className="bi-card p-4 space-y-2">
+            <h2 className="text-sm font-bold">Form Validation Telemetry (Privacy-Safe Aggregated)</h2>
+            {telemetry?.summary?.length ? (
+              <div className="space-y-1.5 max-h-60 overflow-auto">
+                {telemetry.summary.map((t: any, idx: number) => (
+                  <div key={idx} className="p-2 rounded border flex items-center justify-between" style={{ borderColor: "var(--bi-border)" }}>
+                    <span>
+                      <strong>{t.form_name}</strong> · <code>{t.field_key}</code> ({t.error_code})
+                    </span>
+                    <span className="font-mono font-bold text-amber-500">{t.total}</span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="opacity-70 py-4">No validation telemetry events logged yet.</div>
+            )}
+          </div>
+
+          <div className="bi-card p-4 space-y-2">
+            <h2 className="text-sm font-bold">Background Jobs & Cooperative Cancellation</h2>
+            {bgJobs.length ? (
+              <div className="space-y-1.5 max-h-60 overflow-auto">
+                {bgJobs.map((j) => (
+                  <div key={j.id} className="p-2 rounded border flex items-center justify-between gap-2" style={{ borderColor: "var(--bi-border)" }}>
+                    <div>
+                      <div className="font-semibold">{j.title || j.job_type}</div>
+                      <div className="text-[11px] opacity-70">{j.status} · {j.progress_pct}%</div>
+                    </div>
+                    {(j.status === "queued" || j.status === "running") && !j.cancel_requested && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await apiFetch(`/jobs/${j.id}/cancel`, { method: "POST" });
+                          showToast("Cancellation requested");
+                          load();
+                        }}
+                        className="px-2.5 py-1 rounded border border-red-500/40 text-red-500 flex items-center gap-1"
+                      >
+                        <XCircle className="w-3.5 h-3.5" /> Cancel
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="opacity-70 py-4">No background jobs in queue.</div>
+            )}
+          </div>
         </div>
       </div>
     </AppShell>

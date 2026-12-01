@@ -21,6 +21,7 @@ import {
   Upload,
 } from "lucide-react";
 import AppShell from "@/components/layout/AppShell";
+import AnnotationLayerPanel from "@/components/analytics/AnnotationLayerPanel";
 import { apiFetch } from "@/lib/api";
 import { useBi } from "@/lib/context";
 
@@ -1012,6 +1013,11 @@ export default function SecurityIntelPage() {
             )}
           </div>
         )}
+
+        <AnnotationLayerPanel
+          domain="security_log"
+          targetRefId={corrDatasetId || "soc_org_workbench"}
+        />
       </div>
     </AppShell>
   );

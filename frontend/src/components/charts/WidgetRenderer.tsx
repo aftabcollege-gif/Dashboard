@@ -80,7 +80,7 @@ function StandardWidgetRenderer({
   chartInstanceRef,
   bpmnAnalytics,
 }: Props) {
-  const { locale, activeThemeTokens, activeThemeMode } = useBi();
+  const { locale, activeThemeTokens, activeThemeMode, preferences } = useBi();
   const [tableSearch, setTableSearch] = useState("");
   const [sortCol, setSortCol] = useState<string | null>(null);
   const [sortAsc, setSortAsc] = useState(true);
@@ -138,7 +138,7 @@ function StandardWidgetRenderer({
   const numFmt = styleConfig.number_format || "number";
   const decimals = Number(styleConfig.decimals ?? 0);
   const unit = styleConfig.unit || "";
-  const abbreviate = Boolean(styleConfig.abbreviate ?? true);
+  const abbreviate = Boolean(styleConfig.abbreviate ?? preferences.abbreviate_numbers ?? false);
   const palette: string[] =
     (Array.isArray(styleConfig.colors) && styleConfig.colors.length > 0
       ? styleConfig.colors

@@ -16,6 +16,7 @@ DATA_DIR = _resolve_data_dir()
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 (DATA_DIR / "uploads").mkdir(parents=True, exist_ok=True)
 (DATA_DIR / "exports").mkdir(parents=True, exist_ok=True)
+_DATA_DIR_STR = str(DATA_DIR)
 
 DEV_JWT_FALLBACK = "dev-only-change-in-prod-enterprise-bi-jwt-secret-key-987654321"
 DEV_CRED_FALLBACK = "Q2hhbmdlVGhpc0tleUluUHJvZEVudmlyb25tZW50MzI="
@@ -35,25 +36,26 @@ class Settings(BaseSettings):
     APP_NAME: str = "Enterprise Intelligence BI Platform"
     API_PREFIX: str = "/api/v1"
     ENVIRONMENT: str = _ENV_NAME
+    DATA_DIR: str = _DATA_DIR_STR
 
     # Layer 1: Application Database (PostgreSQL/Neon in prod, SQLite WAL locally)
     DATABASE_URL: str = (
         os.environ.get("DATABASE_URL")
         or os.environ.get("POSTGRES_URL")
-        or f"sqlite:///{DATA_DIR / 'app_metadata.db'}"
+        or f"sqlite:///{os.path.join(_DATA_DIR_STR, 'app_metadata.db')}"
     )
 
     # Layer 2: Analytical Data Warehouse (DuckDB)
     WAREHOUSE_PATH: str = (
         os.environ.get("WAREHOUSE_PATH")
         or os.environ.get("WAREHOUSE_DUCKDB_PATH")
-        or str(DATA_DIR / "warehouse.duckdb")
+        or os.path.join(_DATA_DIR_STR, "warehouse.duckdb")
     )
 
     # Sample Operational ERP SQLite source for live connector + CDC/Incremental ETL demos
     SAMPLE_ERP_DB_PATH: str = (
         os.environ.get("SAMPLE_ERP_DB_PATH")
-        or str(DATA_DIR / "sample_erp_source.sqlite")
+        or os.path.join(_DATA_DIR_STR, "sample_erp_source.sqlite")
     )
 
     # Layer 3: Cache (Optional Redis URL; falls back cleanly to in-process LRU)
@@ -129,8 +131,8 @@ class Settings(BaseSettings):
     LDAP_TLS_CA_CERT_FILE: str | None = os.environ.get("LDAP_TLS_CA_CERT_FILE") or None
 
     # Uploads, Exports & Multi-Tenant Quotas (0 = unlimited for large Excel & log files)
-    UPLOADS_DIR: str = os.environ.get("UPLOADS_DIR") or os.environ.get("UPLOAD_DIR") or str(DATA_DIR / "uploads")
-    EXPORTS_DIR: str = os.environ.get("EXPORTS_DIR") or os.environ.get("EXPORT_DIR") or str(DATA_DIR / "exports")
+    UPLOADS_DIR: str = os.environ.get("UPLOADS_DIR") or os.environ.get("UPLOAD_DIR") or os.path.join(_DATA_DIR_STR, "uploads")
+    EXPORTS_DIR: str = os.environ.get("EXPORTS_DIR") or os.environ.get("EXPORT_DIR") or os.path.join(_DATA_DIR_STR, "exports")
     MAX_UPLOAD_BYTES: int = int(os.environ.get("MAX_UPLOAD_BYTES", "0"))
     MAX_UPLOAD_ROWS: int = int(os.environ.get("MAX_UPLOAD_ROWS", "0"))
     MAX_UPLOAD_COLS: int = int(os.environ.get("MAX_UPLOAD_COLS", "0"))

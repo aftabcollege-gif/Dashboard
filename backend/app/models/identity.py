@@ -59,6 +59,7 @@ class UserProfile(Base, TimestampMixin):
     locale: Mapped[str] = mapped_column(String(16), default="en", nullable=False)
     timezone: Mapped[str] = mapped_column(String(64), default="UTC", nullable=False)
     custom_attributes: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    preferences_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
 
     user: Mapped["User"] = relationship(back_populates="profile")
 

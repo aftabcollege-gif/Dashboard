@@ -6,9 +6,11 @@ import { usePathname } from "next/navigation";
 import {
   Activity,
   BarChart3,
+  ClipboardList,
   Database,
   FileSpreadsheet,
   FolderKanban,
+  GitBranch,
   Home,
   Languages,
   Layers,
@@ -257,11 +259,11 @@ function LoginScreen() {
       const res = await apiFetch("/auth/login", {
         method: "POST",
         body: JSON.stringify({
-          username,
+          username: username.trim(),
           password,
           auth_mode: authMode,
-          domain: authMode === "active_directory" ? domain : undefined,
-          mfa_code: mfaRequired ? mfaCode : undefined,
+          domain: authMode === "active_directory" ? domain.trim() : undefined,
+          mfa_code: mfaRequired ? mfaCode.replace(/[۰-۹]/g, (d) => String("۰۱۲۳۴۵۶۷۸۹".indexOf(d))).trim() : undefined,
         }),
       });
       if (res.mfa_required) {
@@ -389,7 +391,11 @@ function LoginScreen() {
               />
             </div>
           )}
-          {error && <div className="text-xs text-red-500 font-medium">{error}</div>}
+          {error && (
+            <div role="alert" aria-live="polite" className="text-xs text-red-500 font-medium">
+              {error}
+            </div>
+          )}
           <button
             type="submit"
             disabled={busy}
@@ -435,7 +441,7 @@ function LoginScreen() {
 }
 
 export default function AppShell({ children }: { children: React.ReactNode }) {
-  const { user, authStatus, loadingAuth, t, locale, setLocale, logout } = useBi();
+  const { user, authStatus, loadingAuth, t, locale, setLocale, logout, preferences, updatePreferences } = useBi();
   const pathname = usePathname();
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
@@ -476,7 +482,13 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     { href: "/dashboards", label: t("dashboards"), icon: FolderKanban },
     { href: "/descriptive-builder", label: t("descriptiveBuilder"), icon: Sparkles },
     ...(hasScopeAccess("process_intel", "view")
-      ? [{ href: "/process-intelligence", label: t("processIntelligence"), icon: Workflow }]
+      ? [
+          { href: "/process-studio", label: t("processStudio"), icon: GitBranch },
+          { href: "/process-intelligence", label: t("processIntelligence"), icon: Workflow },
+        ]
+      : []),
+    ...(hasScopeAccess("form", "view") || hasScopeAccess("form", "submit")
+      ? [{ href: "/forms", label: t("formsBuilder"), icon: ClipboardList }]
       : []),
     ...(hasScopeAccess("security_log", "view")
       ? [{ href: "/security-intel", label: t("securityIntel"), icon: ShieldAlert }]
@@ -560,14 +572,26 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
               {user.profile?.region ? ` · ${user.profile.region}` : ""}
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
             <button
-              onClick={() => setLocale(locale === "en" ? "fa" : "en")}
+              onClick={() => updatePreferences({ locale: locale === "en" ? "fa" : "en" })}
               className="flex-1 py-1.5 px-2 rounded-lg border text-xs font-medium flex items-center justify-center gap-1 hover:opacity-80"
               style={{ borderColor: "var(--bi-border)" }}
             >
               <Languages className="w-3.5 h-3.5" />
               {locale === "en" ? "فارسی (RTL)" : "English (LTR)"}
+            </button>
+            <button
+              onClick={() =>
+                updatePreferences({
+                  density: preferences.density === "compact" ? "comfortable" : "compact",
+                })
+              }
+              title={locale === "fa" ? "تغییر تراکم نمایش" : "Toggle compact density"}
+              className="py-1.5 px-2 rounded-lg border text-[11px] font-medium hover:opacity-80"
+              style={{ borderColor: "var(--bi-border)" }}
+            >
+              {preferences.density === "compact" ? (locale === "fa" ? "فشرده" : "Compact") : (locale === "fa" ? "استاندارد" : "Normal")}
             </button>
             <button
               onClick={logout}

@@ -16,7 +16,7 @@ from app.models.identity import (
     UserRole,
 )
 
-# All 12 Hierarchical Scopes (Section 20)
+# All 15 Hierarchical Scopes (Section 20 + v1.3 Form Builder)
 RESOURCE_SCOPES = [
     "organization",
     "workspace",
@@ -31,6 +31,7 @@ RESOURCE_SCOPES = [
     "export",
     "process_intel",
     "security_log",
+    "form",
     "admin",
 ]
 
@@ -128,13 +129,31 @@ PERMISSION_CATALOG: list[tuple[str, str, str]] = [
     ("process_intel", "manage_mapping", "Confirm and edit event-log column mappings"),
     ("process_intel", "manage_actions", "Create and evaluate process corrective actions"),
     ("process_intel", "view_case_details", "Drill down into case traces and activity timeline"),
+    ("process_intel", "design", "Design and edit BPMN process definitions and versions"),
+    ("process_intel", "publish", "Publish immutable BPMN process versions"),
+    ("process_intel", "extract_image", "Run Image-to-BPMN OCR and AI extraction"),
+    ("process_intel", "edit_analytics", "Edit analytical path overrides, deviations, hypotheses, and bottleneck rules"),
+    ("process_intel", "approve_suggestions", "Approve or reject process improvement recommendations"),
     # Security Log Intelligence (raw logs & incident management are independently restricted)
     ("security_log", "view", "View normalized security log dashboards, alerts, and stats"),
     ("security_log", "ingest", "Configure collectors and ingest security log batches"),
     ("security_log", "view_raw", "Access unredacted raw log messages and unparsed lines"),
     ("security_log", "manage_alerts", "Create, edit, and acknowledge security alert rules"),
     ("security_log", "manage_incidents", "Create, approve, and manage advisory security incidents"),
+    ("security_log", "edit_analytics", "Edit security analytical annotations, hypotheses, and correlation rules"),
     ("security_log", "export", "Export security analytics reports"),
+    # Dynamic Form Builder & Data Entry (submit strictly separated from view_submissions)
+    ("form", "view", "View published form definitions"),
+    ("form", "create", "Create new form definitions"),
+    ("form", "edit", "Edit draft forms and schema versions"),
+    ("form", "delete", "Soft-delete form definitions"),
+    ("form", "publish", "Publish or disable form versions"),
+    ("form", "submit", "Submit form entries and drafts"),
+    ("form", "view_submissions", "View submitted form entries"),
+    ("form", "edit_submission", "Edit submitted form entries"),
+    ("form", "delete_submission", "Delete submitted form entries"),
+    ("form", "export", "Export form submissions to Excel/CSV"),
+    ("form", "manage_permissions", "Manage per-form user/role/group/org-unit ACLs"),
 ]
 
 

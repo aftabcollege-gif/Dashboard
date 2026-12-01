@@ -10,6 +10,7 @@ from alembic.config import Config as AlembicConfig
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import inspect as sa_inspect, text
@@ -24,9 +25,12 @@ from app.api import (
     descriptive_builder,
     etl,
     exports,
+    forms,
     jobs,
     monitoring,
+    preferences,
     process_intelligence,
+    processes,
     queries,
     security_intelligence,
     themes,
@@ -108,6 +112,28 @@ app = FastAPI(
 )
 
 
+@app.exception_handler(RequestValidationError)
+async def structured_validation_exception_handler(request: Request, exc: RequestValidationError):
+    errs = []
+    for err in exc.errors():
+        loc = err.get("loc") or ()
+        field = str(loc[-1]) if loc else "body"
+        errs.append(
+            {
+                "field": field,
+                "code": str(err.get("type") or "validation_error"),
+                "message": str(err.get("msg") or "Invalid input"),
+            }
+        )
+    return JSONResponse(
+        status_code=422,
+        content={
+            "detail": exc.errors(),
+            "errors": errs,
+        },
+    )
+
+
 @app.exception_handler(Exception)
 async def sanitized_unhandled_exception_handler(request: Request, exc: Exception):
     error_id = uuid.uuid4().hex[:12]
@@ -164,7 +190,22 @@ async def security_headers_middleware(request: Request, call_next):
 
     if any(
         path.startswith(f"{settings.API_PREFIX}/{seg}")
-        for seg in ("auth", "rbac", "queries", "data-sources", "monitoring", "descriptive-builder", "process-intelligence", "security-intel", "correlation", "jobs", "actions")
+        for seg in (
+            "auth",
+            "rbac",
+            "queries",
+            "data-sources",
+            "monitoring",
+            "descriptive-builder",
+            "process-intelligence",
+            "processes",
+            "forms",
+            "preferences",
+            "security-intel",
+            "correlation",
+            "jobs",
+            "actions",
+        )
     ):
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
         response.headers["Pragma"] = "no-cache"
@@ -236,3 +277,6 @@ app.include_router(security_intelligence.router, prefix=settings.API_PREFIX)
 app.include_router(correlation.router, prefix=settings.API_PREFIX)
 app.include_router(jobs.router, prefix=settings.API_PREFIX)
 app.include_router(actions.router, prefix=settings.API_PREFIX)
+app.include_router(processes.router, prefix=settings.API_PREFIX)
+app.include_router(forms.router, prefix=settings.API_PREFIX)
+app.include_router(preferences.router, prefix=settings.API_PREFIX)

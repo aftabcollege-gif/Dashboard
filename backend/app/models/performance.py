@@ -102,6 +102,12 @@ class BackgroundJob(Base, TimestampMixin):
     stage_label: Mapped[str] = mapped_column(String(160), default="queued", nullable=False)
     result_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    cancelled_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancelled_by: Mapped[Optional[str]] = mapped_column(
+        String(64), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    job_metadata_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     created_by: Mapped[Optional[str]] = mapped_column(
         String(64), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )

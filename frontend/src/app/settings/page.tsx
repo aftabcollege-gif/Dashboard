@@ -8,7 +8,7 @@ import { useBi } from "@/lib/context";
 import { APP_VERSION, PREVIOUS_VERSION, RELEASE_DATE, RELEASE_NOTES } from "@/lib/version";
 
 export default function SettingsPage() {
-  const { user, locale, themes, activeThemeTokens, applyThemeTokens, refreshThemes, showToast } = useBi();
+  const { user, locale, themes, activeThemeTokens, applyThemeTokens, refreshThemes, showToast, preferences, updatePreferences } = useBi();
   const isFa = locale === "fa";
   const [aboutMeta, setAboutMeta] = useState<any>(null);
 
@@ -88,6 +88,62 @@ export default function SettingsPage() {
               ? "از بین ۸ تم حرفه‌ای (Minimal، Liquid، Glassmorphism، Dark، Light، Neon، Corporate، Material) انتخاب کنید یا تم اختصاصی بسازید."
               : "Switch across 8 built-in enterprise themes (Minimal, Liquid, Glassmorphism, Dark, Light, Neon, Corporate, Material) or design custom themes."}
           </p>
+        </div>
+
+        {/* Workspace Preferences (v1.3 Persistent) */}
+        <div className="bi-card p-4 sm:p-5 space-y-3 text-xs">
+          <h2 className="text-sm font-bold">{isFa ? "تنظیمات محیط کاربری و نمایش اعداد" : "Workspace & Number Formatting Preferences"}</h2>
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+            <div>
+              <label className="block font-semibold mb-1">{isFa ? "زبان و جهت (RTL/LTR)" : "Language & Direction"}</label>
+              <select
+                value={preferences.locale}
+                onChange={(e) => updatePreferences({ locale: e.target.value as any })}
+                className="w-full px-3 py-2 rounded border bg-transparent"
+                style={{ borderColor: "var(--bi-border)" }}
+              >
+                <option value="fa">فارسی (RTL)</option>
+                <option value="en">English (LTR)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block font-semibold mb-1">{isFa ? "تراکم چیدمان" : "Layout Density"}</label>
+              <select
+                value={preferences.density}
+                onChange={(e) => updatePreferences({ density: e.target.value as any })}
+                className="w-full px-3 py-2 rounded border bg-transparent"
+                style={{ borderColor: "var(--bi-border)" }}
+              >
+                <option value="comfortable">{isFa ? "راحت (پیش‌فرض)" : "Comfortable"}</option>
+                <option value="compact">{isFa ? "فشرده (Compact)" : "Compact"}</option>
+              </select>
+            </div>
+            <div>
+              <label className="block font-semibold mb-1">{isFa ? "صفحه شروع پیش‌فرض" : "Default Landing Page"}</label>
+              <select
+                value={preferences.default_landing_route}
+                onChange={(e) => updatePreferences({ default_landing_route: e.target.value })}
+                className="w-full px-3 py-2 rounded border bg-transparent"
+                style={{ borderColor: "var(--bi-border)" }}
+              >
+                <option value="/dashboards">{isFa ? "داشبوردها" : "Dashboards"}</option>
+                <option value="/process-studio">{isFa ? "استودیو BPMN" : "BPMN Studio"}</option>
+                <option value="/process-intelligence">{isFa ? "هوش فرآیندی" : "Process Intelligence"}</option>
+                <option value="/forms">{isFa ? "فرم‌ساز پویا" : "Dynamic Forms"}</option>
+                <option value="/security-intel">{isFa ? "مرکز عملیات امنیت" : "Security Intel"}</option>
+              </select>
+            </div>
+            <div className="flex items-end pb-2">
+              <label className="flex items-center gap-2 font-semibold cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={preferences.abbreviate_numbers}
+                  onChange={(e) => updatePreferences({ abbreviate_numbers: e.target.checked })}
+                />
+                <span>{isFa ? "خلاصه‌سازی اعداد (K / M)" : "Abbreviate Numbers (K/M)"}</span>
+              </label>
+            </div>
+          </div>
         </div>
 
         {/* Built-in + Custom Theme Gallery */}

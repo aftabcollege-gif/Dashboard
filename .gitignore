@@ -26,6 +26,8 @@ backend/data/test_run/
 backend/data/uploads/
 backend/data/exports/
 backend/data/cache/
+backend/data/process_images/
+backend/data/form_attachments/
 .env
 .env.local
 *.log

@@ -9,6 +9,7 @@ import { PersianAssistantPanel } from "@/components/ai/PersianAssistantPanel";
 import { apiFetch } from "@/lib/api";
 import { useBi } from "@/lib/context";
 import { deleteDemoCreatedDashboard, mergeDemoDashboardList } from "@/lib/demoStore";
+import { buildAriaProps, parseApiFieldErrors, reportValidationTelemetry } from "@/lib/formValidation";
 
 export default function DashboardsListPage() {
   const { user, locale, showToast, authStatus } = useBi();
@@ -21,6 +22,8 @@ export default function DashboardsListPage() {
   const [studioDatasetId, setStudioDatasetId] = useState("");
   const [title, setTitle] = useState("");
   const [desc, setDesc] = useState("");
+  const [createErr, setCreateErr] = useState<string | null>(null);
+  const [creatingDash, setCreatingDash] = useState(false);
 
   const load = useCallback(() => {
     apiFetch<any[]>("/dashboards")
@@ -38,14 +41,26 @@ export default function DashboardsListPage() {
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
+    setCreateErr(null);
+    if (title.trim().length < 2) {
+      const msg = isFa ? "عنوان داشبورد حداقل ۲ کاراکتر باشد." : "Dashboard title min 2 chars.";
+      setCreateErr(msg);
+      reportValidationTelemetry({ formName: "create_dashboard", route: "/dashboards", fieldKey: "title", errorCode: "min_length", locale });
+      return;
+    }
+    setCreatingDash(true);
     try {
       const res = await apiFetch<{ id: string }>("/dashboards", {
         method: "POST",
-        body: JSON.stringify({ title, description: desc }),
+        body: JSON.stringify({ title: title.trim(), description: desc.trim() }),
       });
       window.location.href = `/dashboards/${res.id}`;
     } catch (err: any) {
-      showToast(err.message);
+      const parsed = parseApiFieldErrors(err);
+      setCreateErr(parsed.summary);
+      showToast(parsed.summary);
+    } finally {
+      setCreatingDash(false);
     }
   };
 
@@ -141,23 +156,27 @@ export default function DashboardsListPage() {
 
         {showCreate && (
           <form onSubmit={handleCreate} className="bi-card p-4 sm:p-5 grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-            <input
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder={isFa ? "عنوان داشبورد" : "Dashboard Title"}
-              className="px-3 py-2 rounded-lg border bg-transparent"
-              style={{ borderColor: "var(--bi-border)" }}
-              required
-            />
+            <div>
+              <input
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder={isFa ? "عنوان داشبورد" : "Dashboard Title"}
+                {...buildAriaProps("dash-create-title", createErr || undefined)}
+                className="w-full px-3 py-2 rounded-lg border bg-transparent"
+                style={{ borderColor: createErr ? "#ef4444" : "var(--bi-border)" }}
+                required
+              />
+              {createErr && <p id="dash-create-title-error" className="text-[11px] text-red-500 mt-1">{createErr}</p>}
+            </div>
             <input
               value={desc}
               onChange={(e) => setDesc(e.target.value)}
               placeholder={isFa ? "توضیحات" : "Description"}
-              className="px-3 py-2 rounded-lg border bg-transparent"
+              className="px-3 py-2 rounded-lg border bg-transparent h-fit"
               style={{ borderColor: "var(--bi-border)" }}
             />
-            <button type="submit" className="px-4 py-2 rounded-lg text-white font-semibold" style={{ background: "var(--bi-primary)" }}>
-              {isFa ? "ساخت و ورود به طراح" : "Create & Open Designer"}
+            <button type="submit" disabled={creatingDash} className="px-4 py-2 rounded-lg text-white font-semibold h-fit disabled:opacity-50" style={{ background: "var(--bi-primary)" }}>
+              {creatingDash ? "..." : isFa ? "ساخت و ورود به طراح" : "Create & Open Designer"}
             </button>
           </form>
         )}

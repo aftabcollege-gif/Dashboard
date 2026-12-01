@@ -20,6 +20,7 @@ import {
   X,
 } from "lucide-react";
 import AppShell from "@/components/layout/AppShell";
+import BpmnMining18Panel from "@/components/bpmn/BpmnMining18Panel";
 import { apiFetch } from "@/lib/api";
 import { useBi } from "@/lib/context";
 
@@ -42,6 +43,7 @@ export default function ProcessIntelligencePage() {
   const { locale, showToast } = useBi();
   const isFa = locale === "fa";
 
+  const [intelMode, setIntelMode] = useState<"bpmn18" | "dataset">("bpmn18");
   const [datasets, setDatasets] = useState<any[]>([]);
   const [datasetId, setDatasetId] = useState("");
   const [processList, setProcessList] = useState<{ process_name: string; total_count: number }[]>([]);
@@ -289,6 +291,37 @@ export default function ProcessIntelligencePage() {
             </button>
           </div>
         </div>
+
+        {/* Mode Switcher: v1.3 BPMN 18-KPI Mining vs Dataset Trace Explorer */}
+        <div className="flex flex-wrap gap-2 border-b pb-2" style={{ borderColor: "var(--bi-border)" }}>
+          <button
+            type="button"
+            onClick={() => setIntelMode("bpmn18")}
+            className="px-3 py-1.5 rounded-lg text-xs font-semibold"
+            style={{
+              background: intelMode === "bpmn18" ? "var(--bi-primary)" : "transparent",
+              color: intelMode === "bpmn18" ? "#fff" : "var(--bi-text)",
+            }}
+          >
+            {isFa ? "تحلیل BPMN 2.0 و ۱۸ شاخص KPI + حاشیه‌نویسی غیرمخرب" : "BPMN 2.0 18-KPI Mining & Annotations"}
+          </button>
+          <button
+            type="button"
+            onClick={() => setIntelMode("dataset")}
+            className="px-3 py-1.5 rounded-lg text-xs font-semibold"
+            style={{
+              background: intelMode === "dataset" ? "var(--bi-primary)" : "transparent",
+              color: intelMode === "dataset" ? "#fff" : "var(--bi-text)",
+            }}
+          >
+            {isFa ? "کاوشگر سریع دیتاست رویداد (Trace Explorer)" : "Dataset Trace Explorer"}
+          </button>
+        </div>
+
+        {intelMode === "bpmn18" ? (
+          <BpmnMining18Panel />
+        ) : (
+          <>
 
         {/* Configurable Bottleneck Formula Strip */}
         {rulePresets.length > 0 && (
@@ -714,7 +747,6 @@ export default function ProcessIntelligencePage() {
             </div>
           </>
         )}
-      </div>
 
       {/* Case Drill-Down Modal */}
       {caseModalOpen && (
@@ -778,6 +810,9 @@ export default function ProcessIntelligencePage() {
           </div>
         </div>
       )}
+          </>
+        )}
+      </div>
     </AppShell>
   );
 }

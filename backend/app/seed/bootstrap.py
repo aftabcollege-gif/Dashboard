@@ -50,6 +50,8 @@ from app.models.identity import (
     UserRole,
 )
 from app.models.performance import MaterializedViewMetadata
+from app.models.forms import FormDefinition
+from app.models.process_bpm import ProcessDatasetLink, ProcessDefinition
 
 BUILTIN_THEMES = [
     {
@@ -464,11 +466,11 @@ def seed_core_catalog(db: Session) -> tuple[Organization, dict[str, Role], dict[
     )
     roles["security_admin"] = _create_role_with_perms(
         db, org.id, "Security Administrator", "security_admin", "Manage RBAC, AD, RLS/CLS, Security Logs & Audit",
-        perm_map, [k for k in delegable_pairs if k[0] in ("admin", "organization", "dashboard", "widget", "security_log", "process_intel")]
+        perm_map, [k for k in delegable_pairs if k[0] in ("admin", "organization", "dashboard", "widget", "security_log", "process_intel", "form")]
     )
     roles["dashboard_admin"] = _create_role_with_perms(
         db, org.id, "Dashboard Administrator", "dashboard_admin", "Manage dashboards, layouts, themes & permissions",
-        perm_map, [k for k in delegable_pairs if k[0] in ("workspace", "dashboard", "dashboard_page", "widget", "drill_down", "filter", "export", "dataset", "query", "process_intel")]
+        perm_map, [k for k in delegable_pairs if k[0] in ("workspace", "dashboard", "dashboard_page", "widget", "drill_down", "filter", "export", "dataset", "query", "process_intel", "form")]
     )
     roles["dashboard_designer"] = _create_role_with_perms(
         db, org.id, "Dashboard Designer", "dashboard_designer", "Design dashboards, widgets, themes & queries",
@@ -490,6 +492,9 @@ def seed_core_catalog(db: Session) -> tuple[Organization, dict[str, Role], dict[
             ("query", "edit"), ("query", "execute"), ("filter", "view"), ("filter", "edit"),
             ("filter", "add"), ("export", "view"), ("export", "export_pdf"), ("export", "export_excel"), ("export", "export_csv"),
             ("process_intel", "view"), ("process_intel", "manage_mapping"), ("process_intel", "view_case_details"),
+            ("process_intel", "design"), ("process_intel", "extract_image"),
+            ("form", "view"), ("form", "create"), ("form", "edit"), ("form", "publish"),
+            ("form", "submit"), ("form", "view_submissions"), ("form", "export"),
         ],
     )
     roles["data_analyst"] = _create_role_with_perms(
@@ -506,14 +511,16 @@ def seed_core_catalog(db: Session) -> tuple[Organization, dict[str, Role], dict[
             ("filter", "view"), ("filter", "edit"), ("export", "view"), ("export", "export_pdf"),
             ("export", "export_excel"), ("export", "export_csv"),
             ("process_intel", "view"), ("process_intel", "view_case_details"),
-            ("security_log", "view"),
+            ("process_intel", "manage_mapping"), ("process_intel", "edit_analytics"),
+            ("security_log", "view"), ("security_log", "edit_analytics"),
+            ("form", "view"), ("form", "submit"), ("form", "view_submissions"), ("form", "export"),
         ],
     )
     roles["data_engineer"] = _create_role_with_perms(
         db, org.id, "Data Engineer", "data_engineer", "Manage Data Sources, Datasets & ETL Pipelines",
         perm_map,
         [k for k in delegable_pairs if k[0] in ("data_source", "dataset", "query", "workspace", "dashboard", "process_intel")]
-        + [("security_log", "view"), ("security_log", "ingest")]
+        + [("security_log", "view"), ("security_log", "ingest"), ("form", "view"), ("form", "submit")]
     )
     roles["report_viewer"] = _create_role_with_perms(
         db, org.id, "Report Viewer", "report_viewer", "Read-only viewer with interactive filtering",
@@ -523,6 +530,7 @@ def seed_core_catalog(db: Session) -> tuple[Organization, dict[str, Role], dict[
             ("widget", "view"), ("filter", "view"), ("filter", "edit"),
             ("drill_down", "drill_down"), ("drill_down", "drill_up"), ("drill_down", "drill_level_1"),
             ("export", "view"), ("export", "export_pdf"),
+            ("form", "view"), ("form", "submit"),
         ],
     )
     roles["executive_viewer"] = _create_role_with_perms(
@@ -534,7 +542,7 @@ def seed_core_catalog(db: Session) -> tuple[Organization, dict[str, Role], dict[
             ("drill_down", "drill_down"), ("drill_down", "drill_up"), ("drill_down", "drill_through"),
             ("drill_down", "drill_level_1"), ("drill_down", "drill_level_2"), ("drill_down", "drill_level_3"),
             ("filter", "view"), ("filter", "edit"), ("export", "view"), ("export", "export_pdf"), ("export", "export_excel"),
-            ("process_intel", "view"),
+            ("process_intel", "view"), ("form", "view"), ("form", "submit"),
         ],
     )
     roles["custom_scoped"] = _create_role_with_perms(
@@ -1442,6 +1450,170 @@ def seed_sample_bi_content(
     db.commit()
     ensure_contractor_sample_dataset(db, org)
     ensure_bpmn_process_sample_dataset(db, org)
+    ensure_v13_bpm_and_form_samples(db, org)
+
+
+def ensure_v13_bpm_and_form_samples(db: Session, org: Organization) -> None:
+    """Idempotently seeds sample BPMN 2.0 process definition + Dynamic Form in demo/dev mode."""
+    if settings.ENVIRONMENT == "production" or not settings.BI_SEED_DEMO_USERS:
+        return
+    owner = db.query(User).filter(User.organization_id == org.id).first()
+    if not owner:
+        return
+
+    from app.engines.bpmn_manager import (
+        build_bpmn_xml_from_graph,
+        create_process_with_initial_version,
+        publish_process_version,
+    )
+    from app.engines.forms_engine import create_form_with_version, publish_form_version, submit_form_entry
+    from app.engines.process_mining_v13 import run_process_mining_v13
+
+    proc = db.query(ProcessDefinition).filter(ProcessDefinition.organization_id == org.id).first()
+    if not proc:
+        ds_bpmn = (
+            db.query(Dataset)
+            .filter(Dataset.organization_id == org.id, Dataset.warehouse_table == "wh_process_bpmn_events")
+            .first()
+        )
+        sample_xml = build_bpmn_xml_from_graph(
+            process_id="proc_admin_finance_v1",
+            process_name="فرآیند تأمین و خرید و تایید بودجه سازمانی",
+            lanes=[
+                {"lane_key": "Lane_Requester", "name": "متقاضی / واحد درخواست‌کننده"},
+                {"lane_key": "Lane_Finance", "name": "بررسی فنی و مالی"},
+                {"lane_key": "Lane_Manager", "name": "کمیسیون و مدیر تاییدکننده"},
+            ],
+            nodes=[
+                {"bpmn_element_id": "Start_Req", "stable_step_id": "step_start", "activity_type": "startEvent", "name": "شروع درخواست", "lane_key": "Lane_Requester", "x": 110, "y": 130},
+                {"bpmn_element_id": "Task_Submit", "stable_step_id": "step_submit", "activity_type": "userTask", "name": "ثبت درخواست خرید", "lane_key": "Lane_Requester", "sla_hours": 8, "x": 210, "y": 110},
+                {"bpmn_element_id": "Task_Tech", "stable_step_id": "step_tech", "activity_type": "userTask", "name": "بررسی فنی و نیازسنجی", "lane_key": "Lane_Finance", "sla_hours": 12, "x": 400, "y": 280},
+                {"bpmn_element_id": "Gw_Docs", "stable_step_id": "gw_docs", "activity_type": "exclusiveGateway", "name": "تایید مدارک؟", "lane_key": "Lane_Finance", "x": 580, "y": 292},
+                {"bpmn_element_id": "Task_Fix", "stable_step_id": "step_fix", "activity_type": "userTask", "name": "اصلاح مستندات و پیوست", "lane_key": "Lane_Requester", "sla_hours": 16, "x": 550, "y": 110},
+                {"bpmn_element_id": "Task_Budget", "stable_step_id": "step_budget", "activity_type": "userTask", "name": "تأیید بودجه و مالی", "lane_key": "Lane_Finance", "sla_hours": 24, "x": 700, "y": 280},
+                {"bpmn_element_id": "Task_Committee", "stable_step_id": "step_committee", "activity_type": "userTask", "name": "کمیسیون معاملات و مناقصه", "lane_key": "Lane_Manager", "sla_hours": 24, "x": 880, "y": 460},
+                {"bpmn_element_id": "Task_PO", "stable_step_id": "step_po", "activity_type": "serviceTask", "name": "صدور سفارش و پرداخت", "lane_key": "Lane_Manager", "sla_hours": 12, "x": 1060, "y": 460},
+                {"bpmn_element_id": "End_Done", "stable_step_id": "step_end", "activity_type": "endEvent", "name": "پایان فرآیند", "lane_key": "Lane_Manager", "x": 1220, "y": 479},
+            ],
+            flows=[
+                {"bpmn_element_id": "Fl_1", "source_element_id": "Start_Req", "target_element_id": "Task_Submit"},
+                {"bpmn_element_id": "Fl_2", "source_element_id": "Task_Submit", "target_element_id": "Task_Tech"},
+                {"bpmn_element_id": "Fl_3", "source_element_id": "Task_Tech", "target_element_id": "Gw_Docs"},
+                {"bpmn_element_id": "Fl_4", "source_element_id": "Gw_Docs", "target_element_id": "Task_Fix", "label": "نقص مدرک"},
+                {"bpmn_element_id": "Fl_5", "source_element_id": "Task_Fix", "target_element_id": "Task_Tech"},
+                {"bpmn_element_id": "Fl_6", "source_element_id": "Gw_Docs", "target_element_id": "Task_Budget", "label": "تایید"},
+                {"bpmn_element_id": "Fl_7", "source_element_id": "Task_Budget", "target_element_id": "Task_Committee"},
+                {"bpmn_element_id": "Fl_8", "source_element_id": "Task_Committee", "target_element_id": "Task_PO"},
+                {"bpmn_element_id": "Fl_9", "source_element_id": "Task_PO", "target_element_id": "End_Done"},
+            ],
+        )
+        proc, ver = create_process_with_initial_version(
+            db,
+            organization_id=org.id,
+            user_id=owner.id,
+            name="فرآیند تأمین و خرید و تایید بودجه سازمانی",
+            code="proc_admin_finance",
+            description="مدل استاندارد BPMN 2.0 برای پایش کارتابل، انطباق و کشف گلوگاه‌ها",
+            category="اداری و مالی",
+            bpmn_xml=sample_xml,
+            linked_dataset_id=ds_bpmn.id if ds_bpmn else None,
+        )
+        publish_process_version(
+            db,
+            process=proc,
+            version=ver,
+            user_id=owner.id,
+            username=owner.username,
+            changelog="انتشار اولیه نسخه رسمی",
+        )
+        if ds_bpmn:
+            link = ProcessDatasetLink(
+                organization_id=org.id,
+                process_id=proc.id,
+                process_version_id=ver.id,
+                source_mode="offline_dataset",
+                dataset_id=ds_bpmn.id,
+                column_mapping_json={
+                    "process_name": "process_name",
+                    "case_id": "request_code",
+                    "activity": "step_name",
+                    "timestamp": "entered_at",
+                    "wait_hours": "wait_hours",
+                    "sla_hours": "sla_hours",
+                    "actor": "assignee_name",
+                    "status": "status",
+                },
+                is_confirmed=True,
+                confirmed_by=owner.id,
+                confirmed_at=datetime.now(timezone.utc),
+            )
+            db.add(link)
+            db.commit()
+            try:
+                run_process_mining_v13(db, user=owner, process=proc, version=ver, link=link, source_mode="offline_dataset")
+            except Exception:
+                pass
+
+    existing_form = db.query(FormDefinition).filter(FormDefinition.organization_id == org.id).first()
+    if not existing_form and proc:
+        fm, fver = create_form_with_version(
+            db,
+            user=owner,
+            title="فرم ثبت درخواست خدمات مالی و اداری",
+            slug="admin-finance-request",
+            description="فرم پویا با اعتبارسنجی دوطرفه، تاریخ شمسی، محاسبه خودکار بودجه و اتصال مستقیم به فرآیند BPMN",
+            category="مالی و اداری",
+            linked_process_id=proc.id,
+            linked_step_id="step_submit",
+            settings_json={"prevent_duplicates": True, "allow_draft": True},
+            sections=[
+                {"section_key": "sec_info", "title": "مشخصات درخواست‌کننده و زمان‌بندی", "page_number": 1, "columns_count": 2},
+                {"section_key": "sec_budget", "title": "جزئیات مالی و محاسبات", "page_number": 1, "columns_count": 2},
+            ],
+            fields=[
+                {"field_key": "requester_name", "label": "نام و نام خانوادگی متقاضی", "field_type": "short_text", "section_key": "sec_info", "is_required": True, "order_index": 0},
+                {"field_key": "national_code", "label": "کد ملی متقاضی", "field_type": "national_id", "section_key": "sec_info", "is_required": True, "order_index": 1},
+                {"field_key": "request_date", "label": "تاریخ درخواست (شمسی یا میلادی)", "field_type": "jalali_date", "section_key": "sec_info", "is_required": True, "order_index": 2},
+                {"field_key": "urgency", "label": "درجه فوریت", "field_type": "select", "section_key": "sec_info", "is_required": True, "options": [{"value": "عادی", "label": "عادی"}, {"value": "فوری", "label": "فوری"}], "order_index": 3},
+                {"field_key": "urgency_reason", "label": "توجیه فوریت درخواست", "field_type": "long_text", "section_key": "sec_info", "visibility_rule": {"field": "urgency", "operator": "eq", "value": "فوری"}, "required_rule": {"field": "urgency", "operator": "eq", "value": "فوری"}, "order_index": 4, "width_cols": 2},
+                {"field_key": "unit_amount", "label": "مبلغ واحد (تومان)", "field_type": "currency", "section_key": "sec_budget", "is_required": True, "validation_rules": {"min": 1000}, "order_index": 5},
+                {"field_key": "quantity", "label": "تعداد", "field_type": "number", "section_key": "sec_budget", "is_required": True, "validation_rules": {"min": 1, "max": 500}, "order_index": 6},
+                {"field_key": "total_amount", "label": "جمع کل محاسبه‌شده (تومان)", "field_type": "computed", "section_key": "sec_budget", "formula_expression": "unit_amount * quantity", "order_index": 7},
+                {"field_key": "priority_score", "label": "امتیاز اولویت (۱ تا ۵)", "field_type": "rating", "section_key": "sec_budget", "order_index": 8},
+            ],
+        )
+        publish_form_version(db, form=fm, version=fver, user=owner, changelog="انتشار اولیه فرم درخواست")
+        submit_form_entry(
+            db,
+            form=fm,
+            version=fver,
+            user=owner,
+            raw_data={
+                "requester_name": "سهراب محمدی",
+                "national_code": "0084575948",
+                "request_date": "1405/08/25",
+                "urgency": "فوری",
+                "urgency_reason": "تأمین تجهیزات زیرساخت پیش از پایان ماه",
+                "unit_amount": 12500000,
+                "quantity": 3,
+                "priority_score": 5,
+            },
+        )
+        submit_form_entry(
+            db,
+            form=fm,
+            version=fver,
+            user=owner,
+            raw_data={
+                "requester_name": "مینا کاظمی",
+                "national_code": "0084575948",
+                "request_date": "1405/08/24",
+                "urgency": "عادی",
+                "unit_amount": 4200000,
+                "quantity": 2,
+                "priority_score": 3,
+            },
+        )
 
 
 def seed_database(db: Session) -> None:
@@ -1472,6 +1644,7 @@ def seed_database(db: Session) -> None:
         if db.query(Dataset).filter(Dataset.organization_id == existing_org.id, Dataset.warehouse_table == "wh_enterprise_sales").first():
             ensure_contractor_sample_dataset(db, existing_org)
             ensure_bpmn_process_sample_dataset(db, existing_org)
+            ensure_v13_bpm_and_form_samples(db, existing_org)
         return
 
     org, roles, theme_objs = seed_core_catalog(db)
