@@ -38,11 +38,43 @@ export function getCsrfCookie(): string | null {
 
 export class ApiError extends Error {
   status: number;
+  code: string;
+  requestId?: string;
   detail?: any;
-  constructor(status: number, message: string, detail?: any) {
+  constructor(status: number, message: string, detail?: any, code?: string, requestId?: string) {
     super(message);
     this.status = status;
     this.detail = detail;
+    this.code = code || `HTTP_${status}`;
+    this.requestId = requestId;
+  }
+}
+
+export interface ApiFetchOptions extends RequestInit {
+  timeoutMs?: number;
+}
+
+function defaultErrorMessageForStatus(status: number): { code: string; message: string } {
+  switch (status) {
+    case 401:
+      return { code: "UNAUTHORIZED", message: "نشست کاربری منقضی شده یا احراز هویت معتبر نیست. لطفاً دوباره وارد شوید." };
+    case 403:
+      return { code: "FORBIDDEN", message: "شما مجوز انجام این عملیات یا مشاهده این منبع را ندارید." };
+    case 404:
+      return { code: "NOT_FOUND", message: "مورد یا شناسه درخواستی یافت نشد." };
+    case 409:
+      return { code: "CONFLICT", message: "تضاد نسخه یا وضعیت: داده همزمان تغییر کرده یا قفل شده است." };
+    case 413:
+      return { code: "PAYLOAD_TOO_LARGE", message: "حجم فایل یا داده ارسالی از حد مجاز بیشتر است." };
+    case 422:
+      return { code: "VALIDATION_ERROR", message: "داده‌های ورودی معتبر نیستند؛ لطفاً فیلدهای مشخص‌شده را بررسی کنید." };
+    case 429:
+      return { code: "RATE_LIMITED", message: "تعداد درخواست‌ها بیش از حد مجاز است؛ لطفاً چند لحظه صبر کنید." };
+    default:
+      if (status >= 500) {
+        return { code: "SERVER_ERROR", message: `خطای داخلی سرور (${status})؛ لطفاً لحظاتی بعد دوباره تلاش کنید.` };
+      }
+      return { code: `HTTP_${status}`, message: `درخواست با خطا مواجه شد (${status})` };
   }
 }
 
@@ -146,11 +178,16 @@ async function handleClientDemoFileUpload(path: string, fd: FormData): Promise<a
 
 export async function apiFetch<T = any>(
   path: string,
-  options: RequestInit = {}
+  options: ApiFetchOptions = {}
 ): Promise<T> {
   const method = (options.method || "GET").toUpperCase();
   const inBrowser = typeof window !== "undefined";
   const inDemo = inBrowser && isDemoPreviewMode();
+  const timeoutMs = options.timeoutMs ?? 28_000;
+
+  if (inBrowser && typeof navigator !== "undefined" && navigator.onLine === false && !inDemo) {
+    throw new ApiError(0, "اتصال شبکه برقرار نیست (Offline). لطفاً ارتباط اینترنت یا سرور محلی را بررسی کنید.", undefined, "OFFLINE");
+  }
 
   // Client-side Vercel Preview Demo interception for user-uploaded Excel/CSV datasets
   if (inDemo) {
@@ -428,13 +465,44 @@ export async function apiFetch<T = any>(
     }
   }
 
-  const doFetch = () =>
-    fetch(`/api/v1${path}`, {
-      ...options,
-      credentials: "include",
-      body: effectiveBody,
-      headers: buildHeaders(),
-    });
+  const doFetch = async (): Promise<Response> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const parentSignal = options.signal;
+    const onParentAbort = () => controller.abort();
+    if (parentSignal) {
+      if (parentSignal.aborted) controller.abort();
+      else parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+    try {
+      const { timeoutMs: _drop, ...reqInit } = options;
+      return await fetch(`/api/v1${path}`, {
+        ...reqInit,
+        signal: controller.signal,
+        credentials: "include",
+        body: effectiveBody,
+        headers: buildHeaders(),
+      });
+    } catch (err: any) {
+      if (err?.name === "AbortError") {
+        throw new ApiError(
+          408,
+          "زمان انتظار پاسخ سرور به پایان رسید (Timeout). لطفاً دوباره تلاش کنید.",
+          undefined,
+          "TIMEOUT"
+        );
+      }
+      throw new ApiError(
+        0,
+        "برقراری ارتباط با سرور ناموفق بود. لطفاً وضعیت سرویس را بررسی کنید.",
+        undefined,
+        "NETWORK_ERROR"
+      );
+    } finally {
+      clearTimeout(timer);
+      if (parentSignal) parentSignal.removeEventListener("abort", onParentAbort);
+    }
+  };
 
   let res = await doFetch();
 
@@ -451,20 +519,24 @@ export async function apiFetch<T = any>(
   }
 
   if (!res.ok) {
-    let msg = `Request failed (${res.status})`;
+    const fallback = defaultErrorMessageForStatus(res.status);
+    let msg = fallback.message;
     let detail: any = undefined;
+    const requestId = res.headers.get("x-request-id") || undefined;
     try {
       const errJson = await res.json();
       detail = errJson.detail;
       if (detail && typeof detail === "object") {
         msg = detail.message || JSON.stringify(detail);
-      } else {
-        msg = detail || errJson.message || msg;
+      } else if (typeof detail === "string" && detail.trim()) {
+        msg = detail;
+      } else if (typeof errJson.message === "string" && errJson.message.trim()) {
+        msg = errJson.message;
       }
     } catch {
       // ignore parse err
     }
-    throw new ApiError(res.status, msg, detail);
+    throw new ApiError(res.status, msg, detail, fallback.code, requestId);
   }
 
   const contentType = res.headers.get("content-type") || "";

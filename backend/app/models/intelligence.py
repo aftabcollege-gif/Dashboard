@@ -147,6 +147,46 @@ class SecurityEvent(Base, TimestampMixin):
     extraction_reason: Mapped[str] = mapped_column(String(220), default="", nullable=False)
     software_name: Mapped[str] = mapped_column(String(120), default="", nullable=False)
     software_version: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    malware_type: Mapped[str] = mapped_column(String(120), default="", nullable=False)
+
+
+class SecurityDataSourceConnection(Base, TimestampMixin):
+    """Registered online/offline data source mapping for Security Intelligence ingestion & sync."""
+
+    __tablename__ = "security_data_source_connections"
+    __table_args__ = (
+        Index("ix_sec_ds_conn_org_del", "organization_id", "is_deleted"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=gen_uuid)
+    organization_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    source_mode: Mapped[str] = mapped_column(String(32), default="offline_dataset", nullable=False)
+    source_category: Mapped[str] = mapped_column(String(48), default="excel_csv", nullable=False)
+    data_source_id: Mapped[Optional[str]] = mapped_column(
+        String(64), ForeignKey("data_sources.id", ondelete="SET NULL"), nullable=True
+    )
+    dataset_id: Mapped[Optional[str]] = mapped_column(
+        String(64), ForeignKey("datasets.id", ondelete="SET NULL"), nullable=True
+    )
+    table_or_view: Mapped[str] = mapped_column(String(200), default="", nullable=False)
+    sql_query: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    sheet_name: Mapped[str] = mapped_column(String(160), default="", nullable=False)
+    field_mapping_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    mapping_confidence_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    provenance_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="configured", nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    is_deleted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_synced_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_synced_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_error: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_by: Mapped[Optional[str]] = mapped_column(
+        String(64), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
 
 
 class SecurityUnparsedEvent(Base, TimestampMixin):

@@ -542,6 +542,7 @@ export default function PublicDashboardPage() {
                   styleConfig={w.config?.style || {}}
                   vizConfig={w.config?.visualization || {}}
                   visualSpec={w.query?.visual_spec}
+                  dashboardSettings={data?.settings}
                   onPointClick={(field, val) => handlePointClick(w, field, val)}
                   widgetId={w.id}
                   publicShareToken={token}

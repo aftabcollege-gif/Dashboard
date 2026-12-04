@@ -39,7 +39,7 @@ export default function DatasetsPage() {
   const [relJoinType, setRelJoinType] = useState("left");
 
   const load = () => {
-    apiFetch("/datasets").then((ds) => { setDatasets(ds); if (!selected && ds[0]) selectDs(ds[0]); }).catch(() => {});
+    apiFetch("/datasets").then((ds) => { setDatasets(ds); if (!selected && ds[0]) selectDs(ds[0]); }).catch((err: any) => showToast(err?.message || "خطا در بارگذاری دیتاست‌ها"));
     apiFetch("/datasets/semantic-metrics").then(setMetrics).catch(() => {});
     apiFetch("/datasets/relationships").then(setRelationships).catch(() => {});
   };

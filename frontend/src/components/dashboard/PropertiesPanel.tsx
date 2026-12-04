@@ -594,10 +594,28 @@ export default function PropertiesPanel({ widget, datasets, pages, onClose, onUp
                 <input type="checkbox" checked={Boolean(viz.data_labels)} onChange={(e) => setViz({ ...viz, data_labels: e.target.checked })} />
                 <span>{isFa ? "نمایش برچسب مقادیر روی نمودار" : "Show Data Labels"}</span>
               </label>
-              <label className="flex items-center gap-2">
-                <input type="checkbox" checked={style.abbreviate !== false} onChange={(e) => setStyle({ ...style, abbreviate: e.target.checked })} />
-                <span>{isFa ? "اختصار اعداد بزرگ (K / M / B)" : "Abbreviate K / M Values"}</span>
-              </label>
+              <div>
+                <label className="block font-semibold mb-1">{isFa ? "حالت نمایش اعداد (اختصار)" : "Number Display Mode"}</label>
+                <select
+                  value={
+                    style.abbreviate_mode ||
+                    (style.abbreviate === true ? "abbreviate" : style.abbreviate === false ? "exact" : "inherit")
+                  }
+                  onChange={(e) => {
+                    const mode = e.target.value as "inherit" | "exact" | "abbreviate";
+                    const nextStyle: Record<string, any> = { ...style, abbreviate_mode: mode };
+                    if (mode === "inherit") delete nextStyle.abbreviate;
+                    else nextStyle.abbreviate = mode === "abbreviate";
+                    setStyle(nextStyle);
+                  }}
+                  className="w-full px-2 py-1.5 rounded border bg-transparent"
+                  style={{ borderColor: "var(--bi-border)" }}
+                >
+                  <option value="inherit">{isFa ? "ارث‌بری از داشبورد / تنظیمات کاربر" : "Inherit (Dashboard / User)"}</option>
+                  <option value="exact">{isFa ? "نمایش عدد دقیق کامل (بدون K/M)" : "Exact Full Numbers"}</option>
+                  <option value="abbreviate">{isFa ? "نمایش خلاصه (K / M / B)" : "Abbreviated (K / M / B)"}</option>
+                </select>
+              </div>
             </div>
           </>
         )}

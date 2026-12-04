@@ -7,12 +7,16 @@ import {
   ArrowUpRight,
   Bug,
   CheckCircle2,
+  Database,
+  Edit3,
   FileSearch,
   GitMerge,
   Loader2,
   Lock,
+  Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Shield,
   ShieldAlert,
   ShieldCheck,
@@ -25,7 +29,7 @@ import AnnotationLayerPanel from "@/components/analytics/AnnotationLayerPanel";
 import { apiFetch } from "@/lib/api";
 import { useBi } from "@/lib/context";
 
-type SocTab = "operations" | "soc_triage" | "nlp_rules" | "cve_exposure" | "correlation";
+type SocTab = "operations" | "sources" | "soc_triage" | "nlp_rules" | "cve_exposure" | "correlation";
 
 const STATUS_LABELS_FA: Record<string, string> = {
   resolved_cleaned: "پاکسازی / برطرف‌شده",
@@ -80,10 +84,29 @@ export default function SecurityIntelPage() {
   const [corrWindowMin, setCorrWindowMin] = useState(180);
   const [corrResult, setCorrResult] = useState<any>(null);
 
+  // v1.4 Security Data Sources & 14-field Mapping
+  const [fieldSchema14, setFieldSchema14] = useState<any[]>([]);
+  const [availableSources, setAvailableSources] = useState<{ offline_datasets: any[]; online_data_sources: any[] }>({
+    offline_datasets: [],
+    online_data_sources: [],
+  });
+  const [sourceConnections, setSourceConnections] = useState<any[]>([]);
+  const [showDeletedSources, setShowDeletedSources] = useState(false);
+  const [editingConnId, setEditingConnId] = useState<string | null>(null);
+  const [connName, setConnName] = useState("");
+  const [connSourceMode, setConnSourceMode] = useState<"offline_dataset" | "online_db">("offline_dataset");
+  const [connDatasetId, setConnDatasetId] = useState("");
+  const [connDataSourceId, setConnDataSourceId] = useState("");
+  const [connTableName, setConnTableName] = useState("");
+  const [connSqlQuery, setConnSqlQuery] = useState("");
+  const [connInspectData, setConnInspectData] = useState<any | null>(null);
+  const [connFieldMap, setConnFieldMap] = useState<Record<string, string>>({});
+  const [connBusy, setConnBusy] = useState(false);
+
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [connRes, colRes, ovRes, evRes, alRes, incRes, dsRes, rulesRes, vulnRes, expRes] = await Promise.all([
+      const [connRes, colRes, ovRes, evRes, alRes, incRes, dsRes, rulesRes, vulnRes, expRes, schemaRes, availRes, srcConnRes] = await Promise.all([
         apiFetch<any>("/security-intel/connectors"),
         apiFetch<any[]>("/security-intel/collectors"),
         apiFetch<any>("/security-intel/overview?hours=720"),
@@ -94,6 +117,9 @@ export default function SecurityIntelPage() {
         apiFetch<any>("/security-intel/classification-rules").catch(() => ({ categories: [], rules: [] })),
         apiFetch<any[]>("/security-intel/vulnerabilities").catch(() => []),
         apiFetch<any[]>("/security-intel/exposures").catch(() => []),
+        apiFetch<any>("/security-intel/field-schema").catch(() => ({ standard_fields: [] })),
+        apiFetch<any>("/security-intel/available-sources").catch(() => ({ offline_datasets: [], online_data_sources: [] })),
+        apiFetch<any[]>(`/security-intel/source-connections?include_deleted=${showDeletedSources}`).catch(() => []),
       ]);
       setConnectors(connRes?.connectors || []);
       setCollectors(colRes || []);
@@ -107,6 +133,11 @@ export default function SecurityIntelPage() {
       setClsRules(rulesRes?.rules || []);
       setVulns(vulnRes || []);
       setExposures(expRes || []);
+      setFieldSchema14(schemaRes?.standard_fields || []);
+      setAvailableSources(availRes || { offline_datasets: [], online_data_sources: [] });
+      setSourceConnections(srcConnRes || []);
+      if (!connDatasetId && availRes?.offline_datasets?.[0]?.id) setConnDatasetId(availRes.offline_datasets[0].id);
+      if (!connDataSourceId && availRes?.online_data_sources?.[0]?.id) setConnDataSourceId(availRes.online_data_sources[0].id);
 
       if (dsRes?.length) {
         if (!corrDatasetId) {
@@ -131,7 +162,7 @@ export default function SecurityIntelPage() {
     } finally {
       setLoading(false);
     }
-  }, [corrDatasetId, nlpDsId, selectedColId, showToast]);
+  }, [corrDatasetId, nlpDsId, selectedColId, showDeletedSources, connDatasetId, connDataSourceId, showToast]);
 
   useEffect(() => {
     loadAll();
@@ -319,6 +350,119 @@ export default function SecurityIntelPage() {
     }
   };
 
+  const handleInspectSecuritySource = async () => {
+    setConnBusy(true);
+    try {
+      const res = await apiFetch<any>("/security-intel/source-connections/inspect", {
+        method: "POST",
+        body: JSON.stringify({
+          source_mode: connSourceMode,
+          dataset_id: connSourceMode === "offline_dataset" ? connDatasetId : undefined,
+          data_source_id: connSourceMode === "online_db" ? connDataSourceId : undefined,
+          table_or_view: connSourceMode === "online_db" ? (connTableName.trim() || "") : "",
+          sql_query: connSourceMode === "online_db" ? (connSqlQuery.trim() || "") : "",
+        }),
+      });
+      setConnInspectData(res);
+      setConnFieldMap(res.suggested_mapping || {});
+      if (!connTableName.trim() && res.selected_table) {
+        setConnTableName(res.selected_table);
+      }
+      if (!connName.trim()) {
+        setConnName(res.source_name ? `اتصال امنیت: ${res.source_name}` : "اتصال منبع داده امنیتی");
+      }
+      showToast(isFa ? "ستون‌های منبع استخراج و به ۱۴ فیلد استاندارد نگاشت شدند." : "Source inspected and auto-mapped.");
+    } catch (err: any) {
+      showToast(err?.message || "خطا در بازرسی منبع امنیتی");
+    } finally {
+      setConnBusy(false);
+    }
+  };
+
+  const handleSaveSecurityConnection = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (connName.trim().length < 2) {
+      showToast(isFa ? "نام اتصال حداقل ۲ کاراکتر باشد." : "Connection name min 2 chars.");
+      return;
+    }
+    if (!connFieldMap.timestamp) {
+      showToast(isFa ? "نگاشت فیلد اجباری «زمان رویداد (timestamp)» الزامی است." : "Timestamp field mapping is required.");
+      return;
+    }
+    setConnBusy(true);
+    try {
+      const payload = {
+        name: connName.trim(),
+        source_mode: connSourceMode,
+        source_category: connSourceMode === "online_db" ? "database" : "excel_csv",
+        dataset_id: connSourceMode === "offline_dataset" ? connDatasetId : undefined,
+        data_source_id: connSourceMode === "online_db" ? connDataSourceId : undefined,
+        table_or_view: connSourceMode === "online_db" ? (connTableName.trim() || "") : "",
+        sql_query: connSourceMode === "online_db" ? (connSqlQuery.trim() || "") : "",
+        field_mapping: connFieldMap,
+        mapping_confidence: connInspectData?.confidence || {},
+      };
+      if (editingConnId) {
+        await apiFetch(`/security-intel/source-connections/${editingConnId}`, {
+          method: "PUT",
+          body: JSON.stringify(payload),
+        });
+        showToast(isFa ? "اتصال منبع داده امنیتی بروزرسانی شد." : "Security source connection updated.");
+      } else {
+        await apiFetch("/security-intel/source-connections", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        showToast(isFa ? "اتصال منبع داده امنیتی ذخیره شد." : "Security source connection created.");
+      }
+      setEditingConnId(null);
+      await loadAll();
+    } catch (err: any) {
+      showToast(err?.message || "خطا در ذخیره اتصال");
+    } finally {
+      setConnBusy(false);
+    }
+  };
+
+  const handleSyncSecurityConnection = async (connId: string) => {
+    setConnBusy(true);
+    try {
+      const res = await apiFetch<any>(`/security-intel/source-connections/${connId}/sync?max_rows=5000`, {
+        method: "POST",
+      });
+      showToast(
+        isFa
+          ? `همگام‌سازی انجام شد: ${res.ingested} رویداد ثبت شد (${res.deduplicated} تکراری)`
+          : `Synced ${res.ingested} events (${res.deduplicated} deduplicated)`
+      );
+      await loadAll();
+    } catch (err: any) {
+      showToast(err?.message || "خطا در همگام‌سازی");
+    } finally {
+      setConnBusy(false);
+    }
+  };
+
+  const handleDeleteSecurityConnection = async (connId: string) => {
+    try {
+      await apiFetch(`/security-intel/source-connections/${connId}`, { method: "DELETE" });
+      showToast(isFa ? "اتصال حذف نرم شد و قابل بازیابی است." : "Connection soft-deleted.");
+      await loadAll();
+    } catch (err: any) {
+      showToast(err.message);
+    }
+  };
+
+  const handleRestoreSecurityConnection = async (connId: string) => {
+    try {
+      await apiFetch(`/security-intel/source-connections/${connId}/restore`, { method: "POST" });
+      showToast(isFa ? "اتصال با موفقیت بازیابی شد." : "Connection restored.");
+      await loadAll();
+    } catch (err: any) {
+      showToast(err.message);
+    }
+  };
+
   return (
     <AppShell>
       <div className="space-y-5">
@@ -361,10 +505,11 @@ export default function SecurityIntelPage() {
         <div className="flex flex-wrap gap-2 border-b pb-2 text-xs" style={{ borderColor: "var(--bi-border)" }}>
           {[
             { id: "operations", label: "۱. پایش رخداد و دریافت لاگ" },
-            { id: "soc_triage", label: `۲. تریاژ Tier 1/2 و پرونده‌ها (${alerts.length}/${incidents.length})` },
-            { id: "nlp_rules", label: "۳. موتور NLP فارسی و ۱۵ رده تهدید" },
-            { id: "cve_exposure", label: `۴. آسیب‌پذیری CVE/CVSS و دارایی‌ها (${exposures.length})` },
-            { id: "correlation", label: "۵. همبستگی میان‌دامنه‌ای فرآیند" },
+            { id: "sources", label: `۲. اتصال منابع داده و نگاشت ۱۴ فیلد (${sourceConnections.filter((c) => !c.is_deleted).length})` },
+            { id: "soc_triage", label: `۳. تریاژ Tier 1/2 و پرونده‌ها (${alerts.length}/${incidents.length})` },
+            { id: "nlp_rules", label: "۴. موتور NLP فارسی و ۱۵ رده تهدید" },
+            { id: "cve_exposure", label: `۵. آسیب‌پذیری CVE/CVSS و دارایی‌ها (${exposures.length})` },
+            { id: "correlation", label: "۶. همبستگی میان‌دامنه‌ای فرآیند" },
           ].map((t) => (
             <button
               key={t.id}
@@ -414,6 +559,31 @@ export default function SecurityIntelPage() {
                           {c.label_fa}: <b>{c.count}</b>
                         </span>
                       ))}
+                    </div>
+                  </div>
+                )}
+
+                {((overview.malware_type_breakdown || []).length > 0 || (overview.source_mode_breakdown || []).length > 0) && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                    <div className="bi-card p-3.5 space-y-2">
+                      <div className="font-bold">{isFa ? "پراکندگی نوع بدافزار (Malware Type):" : "Malware Type Breakdown:"}</div>
+                      <div className="flex flex-wrap gap-2">
+                        {(overview.malware_type_breakdown || []).map((m: any) => (
+                          <span key={m.malware_type} className="px-2 py-0.5 rounded bg-rose-500/10 text-rose-600 text-[11px]">
+                            {m.malware_type}: <b>{m.count}</b>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="bi-card p-3.5 space-y-2">
+                      <div className="font-bold">{isFa ? "منابع ورودی داده (Source Provenance):" : "Source Mode Breakdown:"}</div>
+                      <div className="flex flex-wrap gap-2">
+                        {(overview.source_mode_breakdown || []).map((s: any) => (
+                          <span key={s.source_mode} className="px-2 py-0.5 rounded bg-blue-500/10 text-blue-600 text-[11px]">
+                            {s.source_mode}: <b>{s.count}</b>
+                          </span>
+                        ))}
+                      </div>
                     </div>
                   </div>
                 )}
@@ -518,9 +688,9 @@ export default function SecurityIntelPage() {
                       <tr className="border-b" style={{ borderColor: "var(--bi-border)", color: "var(--bi-muted)" }}>
                         <th className="py-1.5 text-start">زمان</th>
                         <th className="py-1.5 text-start">اقدام / شدت</th>
-                        <th className="py-1.5 text-start">رده تهدید</th>
+                        <th className="py-1.5 text-start">رده تهدید / بدافزار</th>
                         <th className="py-1.5 text-start">وضعیت استخراج‌شده</th>
-                        <th className="py-1.5 text-start">کاربر / میزبان</th>
+                        <th className="py-1.5 text-start">کاربر / میزبان / منبع</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -528,12 +698,20 @@ export default function SecurityIntelPage() {
                         <tr key={ev.id} className="border-b" style={{ borderColor: "var(--bi-border)" }} title={ev.extraction_reason || ""}>
                           <td className="py-1.5 whitespace-nowrap">{String(ev.event_time || "").slice(0, 19).replace("T", " ")}</td>
                           <td className="py-1.5 font-semibold">{ev.action} · {ev.severity}</td>
-                          <td className="py-1.5">{ev.threat_category_fa || ev.threat_category}</td>
+                          <td className="py-1.5">
+                            <div>{ev.threat_category_fa || ev.threat_category}</div>
+                            {ev.malware_type && <div className="text-[10px] text-rose-500 font-mono">{ev.malware_type}</div>}
+                          </td>
                           <td className="py-1.5">
                             <div>{STATUS_LABELS_FA[ev.threat_status] || ev.threat_status}</div>
                             {ev.extraction_reason && <div className="text-[10px] opacity-65 truncate max-w-[180px]">{ev.extraction_reason}</div>}
                           </td>
-                          <td className="py-1.5">{[ev.username, ev.hostname].filter(Boolean).join(" @ ") || "—"}</td>
+                          <td className="py-1.5">
+                            <div>{[ev.username, ev.hostname].filter(Boolean).join(" @ ") || "—"}</div>
+                            {ev.source_provenance?.source_mode && (
+                              <div className="text-[10px] opacity-65">{ev.source_provenance.source_mode}</div>
+                            )}
+                          </td>
                         </tr>
                       ))}
                     </tbody>
@@ -559,6 +737,307 @@ export default function SecurityIntelPage() {
                     ))}
                   </div>
                 )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {tab === "sources" && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 text-xs">
+            {/* Left: Source Connection Wizard & 14-Field Mapper */}
+            <form onSubmit={handleSaveSecurityConnection} className="lg:col-span-7 bi-card p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-bold flex items-center gap-2">
+                  <Database className="w-4 h-4" style={{ color: "var(--bi-primary)" }} />
+                  {editingConnId
+                    ? (isFa ? "ویرایش اتصال منبع داده امنیتی" : "Edit Security Data Connection")
+                    : (isFa ? "اتصال جدید دیتاست / پایگاه‌داده آنلاین و نگاشت ۱۴ فیلد" : "Connect Security Data Source & 14-Field Mapper")}
+                </h2>
+                {editingConnId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingConnId(null);
+                      setConnName("");
+                      setConnFieldMap({});
+                      setConnInspectData(null);
+                    }}
+                    className="text-[11px] underline"
+                  >
+                    {isFa ? "ایجاد اتصال جدید" : "New Connection"}
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div>
+                  <label className="block font-semibold mb-1">{isFa ? "نام اتصال" : "Connection Name"}</label>
+                  <input
+                    value={connName}
+                    onChange={(e) => setConnName(e.target.value)}
+                    placeholder={isFa ? "مثلاً: جدول لاگ‌های فایروال و آنتی‌ویروس" : "Security Events Connection"}
+                    className="w-full px-2.5 py-1.5 rounded border bg-transparent"
+                    style={{ borderColor: "var(--bi-border)" }}
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">{isFa ? "نوع منبع داده" : "Source Mode"}</label>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setConnSourceMode("offline_dataset")}
+                      className={`flex-1 py-1.5 rounded border font-semibold ${connSourceMode === "offline_dataset" ? "text-white" : ""}`}
+                      style={{
+                        background: connSourceMode === "offline_dataset" ? "var(--bi-primary)" : "transparent",
+                        borderColor: "var(--bi-border)",
+                      }}
+                    >
+                      {isFa ? "فایل / دیتاست آفلاین" : "Offline Dataset"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConnSourceMode("online_db")}
+                      className={`flex-1 py-1.5 rounded border font-semibold ${connSourceMode === "online_db" ? "text-white" : ""}`}
+                      style={{
+                        background: connSourceMode === "online_db" ? "var(--bi-primary)" : "transparent",
+                        borderColor: "var(--bi-border)",
+                      }}
+                    >
+                      {isFa ? "دیتابیس آنلاین (SQL)" : "Online DB"}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {connSourceMode === "offline_dataset" ? (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 items-end">
+                  <div className="sm:col-span-2">
+                    <label className="block font-semibold mb-1">{isFa ? "انتخاب دیتاست" : "Dataset"}</label>
+                    <select
+                      value={connDatasetId}
+                      onChange={(e) => setConnDatasetId(e.target.value)}
+                      className="w-full px-2.5 py-1.5 rounded border bg-transparent"
+                      style={{ borderColor: "var(--bi-border)" }}
+                    >
+                      <option value="">{isFa ? "انتخاب..." : "Select..."}</option>
+                      {(availableSources.offline_datasets || []).map((d: any) => (
+                        <option key={d.id} value={d.id}>
+                          {d.name} ({d.row_count} ردیف)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={connBusy || !connDatasetId}
+                    onClick={handleInspectSecuritySource}
+                    className="px-3 py-1.5 rounded border font-semibold"
+                    style={{ borderColor: "var(--bi-primary)", color: "var(--bi-primary)" }}
+                  >
+                    {isFa ? "بازرسی و نگاشت ۱۴ فیلد" : "Inspect & Auto-Map"}
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-2 p-2.5 rounded border" style={{ borderColor: "var(--bi-border)" }}>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <select
+                      value={connDataSourceId}
+                      onChange={(e) => setConnDataSourceId(e.target.value)}
+                      className="px-2 py-1.5 rounded border bg-transparent"
+                      style={{ borderColor: "var(--bi-border)" }}
+                    >
+                      <option value="">{isFa ? "منبع داده آنلاین..." : "Data Source..."}</option>
+                      {(availableSources.online_data_sources || []).map((s: any) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name} ({s.source_type})
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      value={connTableName}
+                      onChange={(e) => setConnTableName(e.target.value)}
+                      placeholder={isFa ? "نام جدول (مثلاً sec_events)" : "Table name"}
+                      className="px-2 py-1.5 rounded border bg-transparent"
+                      style={{ borderColor: "var(--bi-border)" }}
+                    />
+                    <button
+                      type="button"
+                      disabled={connBusy || !connDataSourceId}
+                      onClick={handleInspectSecuritySource}
+                      className="px-3 py-1.5 rounded border font-semibold"
+                      style={{ borderColor: "var(--bi-primary)", color: "var(--bi-primary)" }}
+                    >
+                      {isFa ? "بازرسی و نگاشت ۱۴ فیلد" : "Inspect & Auto-Map"}
+                    </button>
+                  </div>
+                  <textarea
+                    rows={2}
+                    dir="ltr"
+                    value={connSqlQuery}
+                    onChange={(e) => setConnSqlQuery(e.target.value)}
+                    placeholder="SELECT detected_at, threat_name, threat_type, malware_type, status, severity, source_ip, hostname, username FROM security_logs"
+                    className="w-full px-2 py-1 rounded border bg-transparent font-mono text-[11px]"
+                    style={{ borderColor: "var(--bi-border)" }}
+                  />
+                </div>
+              )}
+
+              {/* 14 Standard Fields Interactive Mapper */}
+              <div className="space-y-1.5 border rounded-lg p-3" style={{ borderColor: "var(--bi-border)" }}>
+                <div className="flex items-center justify-between">
+                  <span className="font-bold">
+                    {isFa ? "نگاشت تعاملی ۱۴ فیلد استاندارد امنیت سایبری:" : "14-Field Cyber Security Schema Mapper:"}
+                  </span>
+                  <span className="text-[10px]" style={{ color: "var(--bi-muted)" }}>
+                    {connInspectData?.columns?.length
+                      ? `${connInspectData.columns.length} ${isFa ? "ستون در منبع" : "source columns"}`
+                      : isFa ? "برای پرشدن لیست ستون‌ها، ابتدا بازرسی بزنید" : "Click Inspect first"}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-72 overflow-y-auto pt-1">
+                  {fieldSchema14.map((f: any) => {
+                    const colOpts: string[] = (connInspectData?.columns || []).map((c: any) => (typeof c === "string" ? c : c.name));
+                    const currentVal = connFieldMap[f.key] || "";
+                    const conf = connInspectData?.confidence?.[f.key];
+                    return (
+                      <div key={f.key} className="p-2 rounded border flex flex-col gap-1" style={{ borderColor: "var(--bi-border)" }}>
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="font-semibold">
+                            {isFa ? f.label_fa : f.label_en} {f.required ? "*" : ""}
+                          </span>
+                          {conf != null && (
+                            <span className="text-[10px] font-mono text-emerald-600">{Math.round(conf * 100)}%</span>
+                          )}
+                        </div>
+                        {colOpts.length > 0 ? (
+                          <select
+                            value={currentVal}
+                            onChange={(e) => setConnFieldMap((prev) => ({ ...prev, [f.key]: e.target.value }))}
+                            className="w-full px-2 py-1 rounded border bg-transparent text-[11px]"
+                            style={{ borderColor: "var(--bi-border)" }}
+                          >
+                            <option value="">{isFa ? "— نگاشت نشده —" : "— Unmapped —"}</option>
+                            {colOpts.map((c) => (
+                              <option key={c} value={c}>{c}</option>
+                            ))}
+                          </select>
+                        ) : (
+                          <input
+                            dir="ltr"
+                            value={currentVal}
+                            onChange={(e) => setConnFieldMap((prev) => ({ ...prev, [f.key]: e.target.value }))}
+                            placeholder={f.key}
+                            className="w-full px-2 py-1 rounded border bg-transparent font-mono text-[11px]"
+                            style={{ borderColor: "var(--bi-border)" }}
+                          />
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                <button
+                  type="submit"
+                  disabled={connBusy}
+                  className="px-4 py-1.5 rounded-lg text-white font-semibold"
+                  style={{ background: "var(--bi-primary)" }}
+                >
+                  {connBusy ? "..." : editingConnId ? (isFa ? "ذخیره تغییرات اتصال" : "Update Connection") : (isFa ? "ذخیره اتصال امنیتی" : "Save Connection")}
+                </button>
+              </div>
+            </form>
+
+            {/* Right: Saved Connections List & Sync/Restore */}
+            <div className="lg:col-span-5 bi-card p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-bold">{isFa ? "اتصالات فعال و همگام‌سازی رویدادها" : "Configured Source Connections"}</h2>
+                <label className="flex items-center gap-1.5 text-[11px] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={showDeletedSources}
+                    onChange={(e) => setShowDeletedSources(e.target.checked)}
+                  />
+                  <span>{isFa ? "نمایش حذف‌شده‌ها" : "Show Deleted"}</span>
+                </label>
+              </div>
+
+              <div className="space-y-2 max-h-[540px] overflow-y-auto">
+                {sourceConnections.length === 0 && (
+                  <div className="py-6 text-center opacity-70">
+                    {isFa ? "هنوز اتصال دیتاست یا پایگاه‌داده آنلاینی ثبت نشده است." : "No connections configured."}
+                  </div>
+                )}
+                {sourceConnections.map((c) => (
+                  <div
+                    key={c.id}
+                    className={`p-3 rounded-lg border space-y-1.5 ${c.is_deleted ? "opacity-60 border-dashed" : ""}`}
+                    style={{ borderColor: "var(--bi-border)" }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold">{c.name}</span>
+                      <span className="px-2 py-0.5 rounded bg-slate-500/15 text-[10px] font-mono">
+                        {c.source_mode}
+                      </span>
+                    </div>
+                    <div className="text-[10px]" style={{ color: "var(--bi-muted)" }}>
+                      {isFa ? "وضعیت:" : "Status:"} <b>{c.status}</b> · {isFa ? "تعداد ثبت:" : "Synced:"} <b>{c.last_synced_count || 0}</b>
+                      {c.last_error ? ` · ${c.last_error}` : ""}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      {!c.is_deleted ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={connBusy}
+                            onClick={() => handleSyncSecurityConnection(c.id)}
+                            className="px-2.5 py-1 rounded bg-emerald-600 text-white font-semibold flex items-center gap-1 text-[11px]"
+                          >
+                            <Play className="w-3 h-3" />
+                            {isFa ? "همگام‌سازی و ورود" : "Sync Now"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingConnId(c.id);
+                              setConnName(c.name);
+                              setConnSourceMode(c.source_mode === "online_db" ? "online_db" : "offline_dataset");
+                              setConnDatasetId(c.dataset_id || "");
+                              setConnDataSourceId(c.data_source_id || "");
+                              setConnTableName(c.table_or_view || "");
+                              setConnSqlQuery(c.sql_query || "");
+                              setConnFieldMap(c.field_mapping || {});
+                            }}
+                            className="px-2 py-1 rounded border flex items-center gap-1 text-[11px]"
+                            style={{ borderColor: "var(--bi-border)" }}
+                          >
+                            <Edit3 className="w-3 h-3" />
+                            {isFa ? "ویرایش نگاشت" : "Edit"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteSecurityConnection(c.id)}
+                            className="px-2 py-1 rounded border border-red-500/40 text-red-500 flex items-center gap-1 text-[11px]"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            {isFa ? "حذف" : "Delete"}
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => handleRestoreSecurityConnection(c.id)}
+                          className="px-2.5 py-1 rounded border border-emerald-500/40 text-emerald-600 flex items-center gap-1 text-[11px]"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          {isFa ? "بازیابی اتصال" : "Restore"}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
               </div>
             </div>
           </div>

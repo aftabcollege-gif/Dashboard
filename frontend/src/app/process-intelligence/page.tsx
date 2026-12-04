@@ -20,6 +20,7 @@ import {
   X,
 } from "lucide-react";
 import AppShell from "@/components/layout/AppShell";
+import AnnotationLayerPanel from "@/components/analytics/AnnotationLayerPanel";
 import BpmnMining18Panel from "@/components/bpmn/BpmnMining18Panel";
 import { apiFetch } from "@/lib/api";
 import { useBi } from "@/lib/context";
@@ -745,6 +746,8 @@ export default function ProcessIntelligencePage() {
                 </div>
               )}
             </div>
+
+            {datasetId && <AnnotationLayerPanel domain="process_intel" targetRefId={datasetId} />}
           </>
         )}
 

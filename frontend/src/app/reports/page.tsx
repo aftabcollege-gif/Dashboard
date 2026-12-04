@@ -22,7 +22,7 @@ export default function ReportsPage() {
   const [schedBusy, setSchedBusy] = useState(false);
 
   const load = () => {
-    apiFetch("/dashboards").then((d) => { setDashboards(d); if (d[0] && !sDashId) setSDashId(d[0].id); }).catch(() => {});
+    apiFetch("/dashboards").then((d) => { setDashboards(d); if (d[0] && !sDashId) setSDashId(d[0].id); }).catch((err: any) => showToast(err?.message || "خطا در دریافت گزارش‌ها"));
     apiFetch("/exports/scheduled-reports").then(setSchedules).catch(() => {});
   };
 

@@ -28,7 +28,7 @@ export default function EtlPage() {
   const [creatingEtl, setCreatingEtl] = useState(false);
 
   const load = () => {
-    apiFetch("/etl/monitor").then(setMonitor).catch(() => {});
+    apiFetch("/etl/monitor").then(setMonitor).catch((err: any) => showToast(err?.message || "خطا در بارگذاری وضعیت ETL"));
     apiFetch("/data-sources").then((s) => { setSources(s); if (s[0] && !sourceId) setSourceId(s[0].id); }).catch(() => {});
     apiFetch("/datasets").then((d) => { setDatasets(d); if (d[0] && !targetDsId) setTargetDsId(d[0].id); }).catch(() => {});
   };

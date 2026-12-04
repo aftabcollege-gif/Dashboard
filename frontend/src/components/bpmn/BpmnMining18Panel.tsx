@@ -5,24 +5,39 @@ import { AlertTriangle, Check, Play, Sparkles, X } from "lucide-react";
 import BpmnModelerCanvas, { BpmnStepOverlay } from "@/components/bpmn/BpmnModelerCanvas";
 import AnnotationLayerPanel from "@/components/analytics/AnnotationLayerPanel";
 import { apiFetch } from "@/lib/api";
-import { formatBIValue } from "@/lib/chart-registry";
+import { formatBIValue, resolveNumberAbbreviation } from "@/lib/chart-registry";
 import { useBi } from "@/lib/context";
 
 export default function BpmnMining18Panel() {
-  const { locale, showToast } = useBi();
+  const { locale, showToast, preferences } = useBi();
   const isFa = locale === "fa";
+  const abbreviate = resolveNumberAbbreviation(undefined, undefined, preferences.abbreviate_numbers);
 
   const [processes, setProcesses] = useState<any[]>([]);
   const [selectedProcId, setSelectedProcId] = useState("");
+  const [sourceMode, setSourceMode] = useState<"" | "live_instances" | "offline_dataset" | "external_db">("");
+  const [dataSources, setDataSources] = useState<any[]>([]);
+  const [datasets, setDatasets] = useState<any[]>([]);
+  const [extSourceId, setExtSourceId] = useState("");
+  const [extTableOrQuery, setExtTableOrQuery] = useState("");
+  const [offlineDatasetId, setOfflineDatasetId] = useState("");
   const [procDetail, setProcDetail] = useState<any | null>(null);
   const [mining, setMining] = useState<any | null>(null);
   const [running, setRunning] = useState(false);
 
   const loadList = async () => {
     try {
-      const list = await apiFetch<any[]>("/processes");
-      setProcesses(list);
-      if (list[0]?.id && !selectedProcId) {
+      const [list, srcs, ds] = await Promise.all([
+        apiFetch<any[]>("/processes"),
+        apiFetch<any[]>("/data-sources").catch(() => []),
+        apiFetch<any[]>("/datasets").catch(() => []),
+      ]);
+      setProcesses(list || []);
+      setDataSources(srcs || []);
+      setDatasets(ds || []);
+      if (srcs?.[0]?.id && !extSourceId) setExtSourceId(srcs[0].id);
+      if (ds?.[0]?.id && !offlineDatasetId) setOfflineDatasetId(ds[0].id);
+      if (list?.[0]?.id && !selectedProcId) {
         setSelectedProcId(list[0].id);
       }
     } catch {
@@ -43,8 +58,45 @@ export default function BpmnMining18Panel() {
           res = latest;
         }
       }
-      if (!res) {
-        res = await apiFetch<any>(`/processes/${pid}/analyze`, { method: "POST", body: JSON.stringify({}) });
+      if (!res || forceRun) {
+        if (forceRun && sourceMode === "external_db" && extSourceId && extTableOrQuery.trim()) {
+          await apiFetch(`/processes/${pid}/dataset-link`, {
+            method: "POST",
+            body: JSON.stringify({
+              source_mode: "external_db",
+              data_source_id: extSourceId,
+              table_or_query: extTableOrQuery.trim(),
+              column_mapping: det?.dataset_links?.[0]?.column_mapping || {
+                activity: "step_name",
+                case_id: "request_id",
+                wait_hours: "wait_hours",
+                sla_hours: "sla_hours",
+                actor: "assignee_name",
+                status: "status",
+              },
+            }),
+          });
+        } else if (forceRun && sourceMode === "offline_dataset" && offlineDatasetId) {
+          await apiFetch(`/processes/${pid}/dataset-link`, {
+            method: "POST",
+            body: JSON.stringify({
+              source_mode: "offline_dataset",
+              dataset_id: offlineDatasetId,
+              column_mapping: det?.dataset_links?.[0]?.column_mapping || {
+                activity: "step_name",
+                case_id: "request_id",
+                wait_hours: "wait_hours",
+                sla_hours: "sla_hours",
+                actor: "assignee_name",
+                status: "status",
+              },
+            }),
+          });
+        }
+        res = await apiFetch<any>(`/processes/${pid}/analyze`, {
+          method: "POST",
+          body: JSON.stringify(sourceMode ? { source_mode: sourceMode } : {}),
+        });
       }
       setMining(res);
     } catch (err: any) {
@@ -114,6 +166,61 @@ export default function BpmnMining18Panel() {
               </option>
             ))}
           </select>
+          <select
+            value={sourceMode}
+            onChange={(e) => setSourceMode(e.target.value as any)}
+            className="px-2.5 py-1.5 rounded-lg border bg-transparent"
+            style={{ borderColor: "var(--bi-border)" }}
+            title={isFa ? "حالت منبع داده" : "Source Mode"}
+          >
+            <option value="">{isFa ? "منبع: خودکار (بر اساس اتصال فرآیند)" : "Source: Auto"}</option>
+            <option value="live_instances">{isFa ? "نمونه‌های زنده فرآیند" : "Live Instances"}</option>
+            <option value="offline_dataset">{isFa ? "دیتاست / اکسل آفلاین" : "Offline Dataset"}</option>
+            <option value="external_db">{isFa ? "پایگاه‌داده آنلاین (SQL)" : "Online External DB"}</option>
+          </select>
+          {sourceMode === "offline_dataset" && datasets.length > 0 && (
+            <select
+              value={offlineDatasetId}
+              onChange={(e) => setOfflineDatasetId(e.target.value)}
+              className="px-2.5 py-1.5 rounded-lg border bg-transparent max-w-[200px]"
+              style={{ borderColor: "var(--bi-border)" }}
+            >
+              {datasets.map((d) => (
+                <option key={d.id} value={d.id}>{d.name}</option>
+              ))}
+            </select>
+          )}
+          {sourceMode === "external_db" && (
+            <>
+              <select
+                value={extSourceId}
+                onChange={(e) => setExtSourceId(e.target.value)}
+                className="px-2.5 py-1.5 rounded-lg border bg-transparent max-w-[180px]"
+                style={{ borderColor: "var(--bi-border)" }}
+              >
+                <option value="">{isFa ? "منبع آنلاین..." : "Data Source..."}</option>
+                {dataSources.map((s) => (
+                  <option key={s.id} value={s.id}>{s.name} ({s.source_type})</option>
+                ))}
+              </select>
+              <input
+                value={extTableOrQuery}
+                onChange={(e) => setExtTableOrQuery(e.target.value)}
+                placeholder={isFa ? "نام جدول یا SELECT..." : "Table or SELECT..."}
+                className="px-2.5 py-1.5 rounded-lg border bg-transparent min-w-[180px]"
+                style={{ borderColor: "var(--bi-border)" }}
+              />
+            </>
+          )}
+          {mining?.source_provenance?.source_mode && (
+            <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-blue-500/10 text-blue-600">
+              {mining.source_provenance.source_mode === "external_db"
+                ? (isFa ? `دیتابیس آنلاین (${mining.source_provenance.data_source_name || "SQL"})` : `External DB (${mining.source_provenance.data_source_name || "SQL"})`)
+                : mining.source_provenance.source_mode === "offline_dataset"
+                ? (isFa ? "دیتاست آفلاین" : "Offline Dataset")
+                : (isFa ? "فرآیند زنده" : "Live Instances")}
+            </span>
+          )}
         </div>
         <button
           type="button"
@@ -131,15 +238,15 @@ export default function BpmnMining18Panel() {
         <>
           <div className="grid grid-cols-2 md:grid-cols-6 gap-3 text-xs">
             {[
-              { label: isFa ? "کل پرونده‌ها" : "Total Cases", val: formatBIValue(totalCases, "number", 0, "", false) },
-              { label: isFa ? "کل رویدادها" : "Total Events", val: formatBIValue(totalRows, "number", 0, "", false) },
+              { label: isFa ? "کل پرونده‌ها" : "Total Cases", val: formatBIValue(totalCases, "number", 0, "", abbreviate) },
+              { label: isFa ? "کل رویدادها" : "Total Events", val: formatBIValue(totalRows, "number", 0, "", abbreviate) },
               {
                 label: isFa ? "نرخ انطباق BPMN" : "Conformance",
                 val: confRate != null ? `${confRate}%` : "N/A",
               },
               {
                 label: isFa ? "میانگین Lead Time (ساعت)" : "Avg Lead (h)",
-                val: pk.avg_lead_time_hours != null ? formatBIValue(pk.avg_lead_time_hours, "number", 2, "", false) : "N/A",
+                val: pk.avg_lead_time_hours != null ? formatBIValue(pk.avg_lead_time_hours, "number", 2, "", abbreviate) : "N/A",
               },
               {
                 label: isFa ? "نرخ پایبندی SLA" : "SLA Compliance",
@@ -147,7 +254,7 @@ export default function BpmnMining18Panel() {
               },
               {
                 label: isFa ? "حالات انحراف مسیر" : "Deviations",
-                val: formatBIValue((mining.deviations || []).length, "number", 0, "", false),
+                val: formatBIValue((mining.deviations || []).length, "number", 0, "", abbreviate),
               },
             ].map((k, idx) => (
               <div key={idx} className="bi-card p-3">

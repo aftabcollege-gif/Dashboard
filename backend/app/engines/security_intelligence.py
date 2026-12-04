@@ -23,23 +23,129 @@ from sqlalchemy.orm import Session
 
 from app.core.permissions import permission_resolver
 from app.core.rls_cls import build_data_security_context, build_security_projection_and_where
+from app.core.security import decrypt_secret
+from app.core.tenant import get_data_source_for_org, get_dataset_for_org
+from app.engines.connectors import DataConnectorEngine, validate_readonly_sql
 from app.engines.security_classifier import (
     CATEGORY_LABEL_MAP,
     classify_security_text,
     load_custom_security_rules,
 )
-from app.engines.warehouse import warehouse
-from app.models.data import Dataset
+from app.engines.warehouse import sanitize_identifier, warehouse
+from app.models.data import DataSource, DataSourceCredential, Dataset
 from app.models.identity import User
 from app.models.intelligence import (
     SecurityAlert,
     SecurityAlertRule,
     SecurityClassificationRule,
     SecurityCollector,
+    SecurityDataSourceConnection,
     SecurityEvent,
     SecurityIncident,
     SecurityUnparsedEvent,
 )
+
+# 14 Canonical Standard Security Fields for Smart + Manual Data Source Mapping
+STANDARD_SECURITY_14_FIELDS: list[dict[str, Any]] = [
+    {
+        "key": "timestamp",
+        "label_fa": "زمان رویداد",
+        "label_en": "Event Timestamp",
+        "required": True,
+        "aliases": ["event_time", "timestamp", "@timestamp", "detected_at", "logged_at", "time", "ts", "occurred_at", "event_date", "created_at", "date", "تاریخ", "زمان"],
+    },
+    {
+        "key": "src_ip",
+        "label_fa": "آی‌پی مبدا",
+        "label_en": "Source IP",
+        "required": False,
+        "aliases": ["src_ip", "source_ip", "src", "client_ip", "remote_ip", "sourceip", "آی پی مبدا", "مبدا"],
+    },
+    {
+        "key": "dst_ip",
+        "label_fa": "آی‌پی مقصد",
+        "label_en": "Destination IP",
+        "required": False,
+        "aliases": ["dst_ip", "dest_ip", "destination_ip", "dst", "server_ip", "target_ip", "آی پی مقصد", "مقصد"],
+    },
+    {
+        "key": "username",
+        "label_fa": "نام کاربری",
+        "label_en": "Username",
+        "required": False,
+        "aliases": ["username", "user", "account", "actor", "user_name", "principal", "کاربر", "نام کاربری"],
+    },
+    {
+        "key": "hostname",
+        "label_fa": "نام میزبان / سرور",
+        "label_en": "Hostname / Endpoint",
+        "required": False,
+        "aliases": ["hostname", "host", "computer_name", "endpoint", "asset", "server", "میزبان", "نام سیستم"],
+    },
+    {
+        "key": "event_type",
+        "label_fa": "نوع رویداد",
+        "label_en": "Event Type",
+        "required": False,
+        "aliases": ["event_type", "category", "type", "event_name", "event", "نوع رویداد", "نوع"],
+    },
+    {
+        "key": "severity",
+        "label_fa": "شدت رویداد",
+        "label_en": "Severity",
+        "required": False,
+        "aliases": ["severity", "level", "priority", "risk", "شدت", "اولویت"],
+    },
+    {
+        "key": "action",
+        "label_fa": "اقدام امنیتی",
+        "label_en": "Action",
+        "required": False,
+        "aliases": ["action", "disposition", "decision", "اقدام", "عملکرد"],
+    },
+    {
+        "key": "protocol",
+        "label_fa": "پروتکل شبکه",
+        "label_en": "Protocol",
+        "required": False,
+        "aliases": ["protocol", "proto", "transport", "پروتکل"],
+    },
+    {
+        "key": "port",
+        "label_fa": "پورت شبکه",
+        "label_en": "Port",
+        "required": False,
+        "aliases": ["port", "dst_port", "dest_port", "src_port", "target_port", "پورت"],
+    },
+    {
+        "key": "device",
+        "label_fa": "نام دستگاه / سنسور",
+        "label_en": "Device / Sensor",
+        "required": False,
+        "aliases": ["device", "device_name", "sensor", "vendor", "product", "appliance", "دستگاه", "تجهیز"],
+    },
+    {
+        "key": "threat_name",
+        "label_fa": "نام تهدید / امضا",
+        "label_en": "Threat / Signature Name",
+        "required": False,
+        "aliases": ["threat_name", "threat", "signature", "alert_name", "rule_name", "تهدید", "نام تهدید"],
+    },
+    {
+        "key": "malware_type",
+        "label_fa": "نوع بدافزار",
+        "label_en": "Malware Type",
+        "required": False,
+        "aliases": ["malware_type", "malware", "malware_family", "virus_type", "threat_family", "بدافزار", "نوع بدافزار"],
+    },
+    {
+        "key": "event_description",
+        "label_fa": "توضیحات رویداد / وضعیت",
+        "label_en": "Event Description / Status",
+        "required": False,
+        "aliases": ["event_description", "description", "message", "msg", "result", "outcome", "status", "status_text", "detail", "شرح", "وضعیت", "توضیحات"],
+    },
+]
 
 # Explicit Connector Support Matrix (Rule 5 Honesty)
 SECURITY_CONNECTOR_CATALOG: list[dict[str, Any]] = [
@@ -52,6 +158,16 @@ SECURITY_CONNECTOR_CATALOG: list[dict[str, Any]] = [
         "tested": True,
         "supported_formats": ["jsonl", "ndjson", "syslog_kv", "text_log"],
         "requirements_fa": "آماده دریافت فایل، بسته JSONL یا خط‌های Syslog/KV از طریق API امن.",
+    },
+    {
+        "id": "registered_db_and_datasets",
+        "name": "Registered Database & Uploaded Excel/CSV Security Connectors",
+        "name_fa": "اتصال مستقیم به پایگاه‌داده (PostgreSQL/MySQL/SQLite) و فایل‌های اکسل/CSV",
+        "status": "implemented_tested",
+        "status_fa": "پیاده‌سازی‌شده و آزمایش‌شده (عملیاتی — نگاشت ۱۴ فیلد)",
+        "tested": True,
+        "supported_formats": ["sqlite", "postgresql", "mysql", "mariadb", "xlsx", "csv", "dataset"],
+        "requirements_fa": "استخراج مستقیم خواندنی با پیش‌نمایش ستون‌ها، نگاشت هوشمند+دستی ۱۴ فیلد استاندارد و جداسازی آنلاین/آفلاین.",
     },
     {
         "id": "defender_edr",
@@ -282,6 +398,12 @@ def parse_single_security_record(
     username = str(obj.get("username") or obj.get("user") or obj.get("account") or obj.get("actor") or "").strip()
     hostname = str(obj.get("hostname") or obj.get("host") or obj.get("computer_name") or obj.get("endpoint") or "").strip()
     threat_name = str(obj.get("threat_name") or obj.get("threat") or obj.get("signature") or obj.get("malware") or "").strip()
+    malware_type = str(obj.get("malware_type") or obj.get("malware_family") or obj.get("virus_type") or "").strip()[:120]
+    event_description = str(
+        obj.get("event_description") or obj.get("message") or obj.get("msg") or obj.get("description") or obj.get("status_text") or ""
+    ).strip()
+    if not raw_result and event_description:
+        raw_result = event_description[:240]
     file_path = str(obj.get("file_path") or obj.get("path") or obj.get("target_file") or "").strip()
     file_hash = str(obj.get("file_hash") or obj.get("sha256") or obj.get("md5") or obj.get("hash") or "").strip()
     rule_name = str(obj.get("rule_name") or obj.get("rule") or obj.get("alert_rule") or "").strip()
@@ -295,24 +417,27 @@ def parse_single_security_record(
         "vendor", "device_vendor", "product", "device_product", "app", "device", "device_name", "sensor",
         "event_type", "category", "type", "severity", "level", "action", "disposition", "decision",
         "result", "outcome", "status", "src_ip", "source_ip", "src", "src_port", "source_port",
-        "dst_ip", "dest_ip", "destination_ip", "dst", "dst_port", "dest_port", "protocol", "proto",
+        "dst_ip", "dest_ip", "destination_ip", "dst", "dst_port", "dest_port", "port", "protocol", "proto",
         "username", "user", "account", "actor", "hostname", "host", "computer_name", "endpoint",
-        "threat_name", "threat", "signature", "malware", "file_path", "path", "target_file",
+        "threat_name", "threat", "signature", "malware", "malware_type", "malware_family", "virus_type",
+        "event_description", "description", "message", "msg", "status_text",
+        "file_path", "path", "target_file",
         "file_hash", "sha256", "md5", "hash", "rule_name", "rule", "alert_rule", "policy_name", "policy",
     }
     extra = {k: v for k, v in obj.items() if k not in known_keys}
 
     dedup_basis = "|".join([
         event_dt.isoformat(), vendor, product, device, event_type or "generic",
-        action, src_ip, dst_ip, username, hostname, rule_name, file_hash, raw_msg[:300]
+        action, src_ip, dst_ip, username, hostname, rule_name, file_hash, malware_type, raw_msg[:300]
     ])
     dedup_hash = hashlib.sha256(dedup_basis.encode("utf-8")).hexdigest()
 
     # Bilingual NLP/Regex 15-category & status extraction
     nlp_text = " ".join([
         raw_result,
-        str(obj.get("message") or obj.get("msg") or obj.get("description") or obj.get("status_text") or ""),
+        event_description,
         threat_name,
+        malware_type,
         rule_name,
         product,
         raw_msg[:600],
@@ -320,7 +445,7 @@ def parse_single_security_record(
     cls_res = classify_security_text(
         nlp_text,
         action=action,
-        threat_name=threat_name,
+        threat_name=threat_name or malware_type,
         rule_name=rule_name,
         event_type=event_type,
         custom_rules=custom_rules,
@@ -343,11 +468,12 @@ def parse_single_security_record(
         "src_ip": src_ip,
         "src_port": _safe_int(obj.get("src_port") or obj.get("source_port")),
         "dst_ip": dst_ip,
-        "dst_port": _safe_int(obj.get("dst_port") or obj.get("dest_port")),
+        "dst_port": _safe_int(obj.get("dst_port") or obj.get("dest_port") or obj.get("port")),
         "protocol": protocol,
         "username": username,
         "hostname": hostname,
         "threat_name": threat_name,
+        "malware_type": malware_type,
         "file_path": file_path,
         "file_hash": file_hash,
         "rule_name": rule_name,
@@ -395,6 +521,7 @@ def _sync_security_warehouse(db: Session, org_id: str) -> None:
             "username": r.username,
             "hostname": r.hostname,
             "threat_name": r.threat_name,
+            "malware_type": r.malware_type or "",
             "threat_category": r.threat_category,
             "threat_status": r.threat_status,
             "software_name": r.software_name,
@@ -588,6 +715,20 @@ def get_security_overview(db: Session, org_id: str, hours: int = 168) -> dict[st
     if stale_collectors:
         honesty_notes.append(f"هشدار جمع‌آورنده: {', '.join(stale_collectors)} بیش از ۲۴ ساعت است که داده‌ای دریافت نکرده است.")
 
+    malware_counts = Counter(ev.malware_type for ev in events if ev.malware_type)
+    src_mode_counts = Counter(
+        ((ev.extra_json or {}).get("source_provenance") or {}).get("source_mode") or "collector_stream"
+        for ev in events
+    )
+    active_ds_connections = (
+        db.query(SecurityDataSourceConnection)
+        .filter(
+            SecurityDataSourceConnection.organization_id == org_id,
+            SecurityDataSourceConnection.is_deleted == False,
+        )
+        .count()
+    )
+
     return {
         "window_hours": hours,
         "total_events": len(events),
@@ -601,6 +742,11 @@ def get_security_overview(db: Session, org_id: str, hours: int = 168) -> dict[st
         },
         "severity_breakdown": dict(sev_counts),
         "vendor_breakdown": dict(vendor_counts),
+        "malware_type_breakdown": [
+            {"malware_type": k, "count": c} for k, c in malware_counts.most_common(12)
+        ],
+        "source_mode_breakdown": dict(src_mode_counts),
+        "source_connections_count": active_ds_connections,
         "threat_category_breakdown": [
             {"key": k, "label_fa": CATEGORY_LABEL_MAP.get(k, k), "count": c}
             for k, c in cat_counts.most_common()
@@ -681,6 +827,7 @@ def query_security_events_page(
             "username": r.username,
             "hostname": r.hostname,
             "threat_name": r.threat_name,
+            "malware_type": r.malware_type or "",
             "threat_category": r.threat_category or "other_security_event",
             "threat_category_fa": CATEGORY_LABEL_MAP.get(r.threat_category or "other_security_event", r.threat_category or ""),
             "threat_status": r.threat_status or "requires_review",
@@ -691,6 +838,7 @@ def query_security_events_page(
             "file_hash": r.file_hash,
             "rule_name": r.rule_name,
             "policy_name": r.policy_name,
+            "source_provenance": (r.extra_json or {}).get("source_provenance"),
             "raw_message_accessible": can_view_raw,
             "raw_message": r.raw_message if can_view_raw else None,
         }
@@ -1058,3 +1206,444 @@ def classify_security_dataset(
         "status_breakdown": dict(status_counter),
         "samples": samples,
     }
+
+
+def _decrypt_data_source_creds(db: Session, data_source_id: str) -> dict[str, Any]:
+    cred = (
+        db.query(DataSourceCredential)
+        .filter(DataSourceCredential.data_source_id == data_source_id)
+        .first()
+    )
+    if not cred or not cred.encrypted_payload:
+        return {}
+    try:
+        loaded = json.loads(decrypt_secret(cred.encrypted_payload))
+        return loaded if isinstance(loaded, dict) else {}
+    except Exception:
+        return {}
+
+
+def suggest_security_field_mapping(columns: list[dict[str, Any]] | list[str]) -> dict[str, Any]:
+    """Smart + deterministic alias scorer mapping source columns to the 14 standard security fields."""
+    col_names: list[str] = []
+    for c in columns:
+        if isinstance(c, dict):
+            n = str(c.get("name") or c.get("column_name") or "").strip()
+        else:
+            n = str(c).strip()
+        if n:
+            col_names.append(n)
+
+    def _norm(s: str) -> str:
+        return re.sub(r"[\s_\-.]+", "", s.strip().lower())
+
+    candidates: list[tuple[float, int, str, str]] = []
+    for f_idx, field in enumerate(STANDARD_SECURITY_14_FIELDS):
+        fkey = field["key"]
+        aliases = [fkey] + list(field.get("aliases") or [])
+        for col in col_names:
+            cn = _norm(col)
+            cl = col.strip().lower()
+            best_sc = 0.0
+            for a_idx, al in enumerate(aliases):
+                an = _norm(al)
+                al_l = al.strip().lower()
+                if cl == al_l or cn == an:
+                    sc = 1.0 if a_idx == 0 else 0.94
+                elif an and (an in cn or cn in an) and len(an) >= 4:
+                    sc = 0.72
+                else:
+                    sc = 0.0
+                if sc > best_sc:
+                    best_sc = sc
+            if best_sc >= 0.7:
+                candidates.append((best_sc, f_idx, fkey, col))
+
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    mapping: dict[str, str] = {}
+    confidence: dict[str, float] = {}
+    used_cols: set[str] = set()
+    for sc, _f_idx, fkey, col in candidates:
+        if fkey in mapping or col in used_cols:
+            continue
+        mapping[fkey] = col
+        confidence[fkey] = round(sc, 2)
+        used_cols.add(col)
+
+    unmapped = [f["key"] for f in STANDARD_SECURITY_14_FIELDS if f["key"] not in mapping]
+    return {
+        "mapping": mapping,
+        "confidence": confidence,
+        "matched_count": len(mapping),
+        "total_fields": len(STANDARD_SECURITY_14_FIELDS),
+        "unmapped_standard_fields": unmapped,
+    }
+
+
+def list_available_security_sources(db: Session, user: User) -> dict[str, Any]:
+    """Return accessible online DataSources and offline/warehouse Datasets for Security Intel."""
+    can_view_ds = permission_resolver.resolve(db, user, "data_source", "*", "view").allowed
+    can_view_dataset = permission_resolver.resolve(db, user, "dataset", "*", "view").allowed
+
+    online_sources: list[dict[str, Any]] = []
+    if can_view_ds:
+        rows = (
+            db.query(DataSource)
+            .filter(DataSource.organization_id == user.organization_id)
+            .order_by(DataSource.created_at.desc())
+            .all()
+        )
+        for ds in rows:
+            st = (ds.source_type or "").lower()
+            if st in ("postgresql", "mysql", "mariadb", "sqlite", "mongodb", "rest_api", "graphql"):
+                online_sources.append(
+                    {
+                        "id": ds.id,
+                        "name": ds.name,
+                        "source_type": ds.source_type,
+                        "health_status": ds.health_status,
+                        "read_only": ds.read_only,
+                        "last_tested_at": ds.last_tested_at.isoformat() if ds.last_tested_at else None,
+                    }
+                )
+
+    offline_datasets: list[dict[str, Any]] = []
+    if can_view_dataset:
+        drows = (
+            db.query(Dataset)
+            .filter(Dataset.organization_id == user.organization_id)
+            .order_by(Dataset.created_at.desc())
+            .all()
+        )
+        for d in drows:
+            if not permission_resolver.resolve(db, user, "dataset", d.id, "view").allowed:
+                continue
+            offline_datasets.append(
+                {
+                    "id": d.id,
+                    "name": d.name,
+                    "source_type": d.source_mode,
+                    "row_count": d.row_count,
+                    "warehouse_table": d.warehouse_table,
+                }
+            )
+
+    return {
+        "online_data_sources": online_sources,
+        "offline_datasets": offline_datasets,
+        "standard_fields": STANDARD_SECURITY_14_FIELDS,
+    }
+
+
+def inspect_security_source(
+    db: Session,
+    user: User,
+    *,
+    source_mode: str,
+    data_source_id: Optional[str] = None,
+    dataset_id: Optional[str] = None,
+    table_or_view: str = "",
+    sql_query: str = "",
+    preview_limit: int = 25,
+) -> dict[str, Any]:
+    """Inspect tables, columns & sample rows from a registered online DB or offline Dataset (zero fake fallback)."""
+    lim = max(1, min(int(preview_limit), 100))
+
+    if source_mode == "online_db":
+        if not data_source_id:
+            raise ValueError("برای منبع آنلاین انتخاب شناسه DataSource الزامی است.")
+        src = get_data_source_for_org(db, data_source_id, user.organization_id)
+        if not permission_resolver.resolve(db, user, "data_source", src.id, "view").allowed:
+            raise PermissionError("دسترسی مشاهده منبع داده مجاز نیست.")
+        if not permission_resolver.resolve(db, user, "data_source", src.id, "execute_query").allowed:
+            raise PermissionError("دسترسی اجرای کوئری روی منبع داده مجاز نیست.")
+
+        creds = _decrypt_data_source_creds(db, src.id)
+        tables: list[dict[str, Any]] = []
+        try:
+            tables = DataConnectorEngine.list_tables_and_columns(
+                src.source_type, src.config_json or {}, creds
+            )
+        except Exception as exc:
+            if not (sql_query or "").strip() and not (table_or_view or "").strip():
+                raise ValueError(f"اتصال و دریافت فهرست جداول منبع آنلاین ناموفق بود: {exc}") from exc
+
+        selected_table = (table_or_view or "").strip()
+        if not selected_table and not (sql_query or "").strip() and tables:
+            selected_table = tables[0]["table_name"]
+
+        columns: list[dict[str, Any]] = []
+        sample_rows: list[dict[str, Any]] = []
+        clean_sql = (sql_query or "").strip()
+
+        if clean_sql:
+            st = (src.source_type or "").lower()
+            dialect = (
+                "sqlite" if st == "sqlite"
+                else "postgres" if st == "postgresql"
+                else "mysql" if st in ("mysql", "mariadb")
+                else "duckdb"
+            )
+            validate_readonly_sql(clean_sql, dialect=dialect)
+            df = DataConnectorEngine.extract_dataframe(
+                src.source_type, src.config_json or {}, creds, query=clean_sql, max_rows=lim
+            )
+        elif selected_table:
+            safe_tbl = sanitize_identifier(selected_table)
+            df = DataConnectorEngine.extract_dataframe(
+                src.source_type, src.config_json or {}, creds, table_name=safe_tbl, max_rows=lim
+            )
+        else:
+            df = DataConnectorEngine.extract_dataframe(
+                src.source_type, src.config_json or {}, creds, max_rows=lim
+            )
+
+        columns = [
+            {"name": str(c), "type": str(df[c].dtype)}
+            for c in df.columns
+        ]
+        sample_rows = [
+            {str(k): (None if (v is None or (isinstance(v, float) and math.isnan(v))) else (v.isoformat() if hasattr(v, "isoformat") else str(v) if not isinstance(v, (int, float, bool)) else v)) for k, v in row.items()}
+            for row in df.head(lim).to_dict(orient="records")
+        ]
+        suggested = suggest_security_field_mapping(columns)
+        return {
+            "source_mode": "online_db",
+            "source_name": src.name,
+            "source_type": src.source_type,
+            "tables": tables,
+            "selected_table": selected_table,
+            "columns": columns,
+            "sample_rows": sample_rows,
+            "suggested_mapping": suggested["mapping"],
+            "confidence": suggested["confidence"],
+            "matched_count": suggested["matched_count"],
+            "unmapped_standard_fields": suggested["unmapped_standard_fields"],
+        }
+
+    if source_mode == "offline_dataset":
+        if not dataset_id:
+            raise ValueError("برای منبع آفلاین انتخاب دیتاست الزامی است.")
+        ds = get_dataset_for_org(db, dataset_id, user.organization_id)
+        if not permission_resolver.resolve(db, user, "dataset", ds.id, "view").allowed:
+            raise PermissionError("دسترسی مشاهده دیتاست مجاز نیست.")
+        if not warehouse.table_exists(ds.warehouse_table):
+            raise ValueError("جدول انبار داده برای این دیتاست موجود نیست.")
+
+        sec_ctx = build_data_security_context(db, user, ds.id)
+        cols_meta = warehouse.describe_table(ds.warehouse_table)
+        sub_sql, params, vis_cols = build_security_projection_and_where(ds.warehouse_table, cols_meta, sec_ctx)
+        res = warehouse.execute_query(f"SELECT * FROM ({sub_sql}) AS _sec_insp LIMIT {lim}", params, limit=lim)
+        columns = [
+            {"name": c["column_name"], "type": c["column_type"]}
+            for c in cols_meta
+            if c["column_name"] in vis_cols
+        ]
+        sample_rows = [
+            {str(k): (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in row.items()}
+            for row in (res.get("rows") or [])
+        ]
+        suggested = suggest_security_field_mapping(columns)
+        return {
+            "source_mode": "offline_dataset",
+            "source_name": ds.name,
+            "source_type": ds.source_mode,
+            "tables": [],
+            "selected_table": ds.warehouse_table,
+            "columns": columns,
+            "sample_rows": sample_rows,
+            "suggested_mapping": suggested["mapping"],
+            "confidence": suggested["confidence"],
+            "matched_count": suggested["matched_count"],
+            "unmapped_standard_fields": suggested["unmapped_standard_fields"],
+        }
+
+    raise ValueError("source_mode باید یکی از online_db یا offline_dataset باشد.")
+
+
+def sync_security_source_connection(
+    db: Session,
+    user: User,
+    conn: SecurityDataSourceConnection,
+    *,
+    max_rows: int = 5000,
+) -> dict[str, Any]:
+    """Extract, map across 14 fields, deduplicate, quarantine invalid rows, and tag provenance."""
+    now_utc = datetime.now(timezone.utc)
+    if not conn.is_active or conn.is_deleted:
+        raise ValueError("این اتصال منبع داده غیرفعال یا حذف شده است.")
+
+    raw_rows: list[dict[str, Any]] = []
+    source_label = ""
+    try:
+        if conn.source_mode == "online_db":
+            if not conn.data_source_id:
+                raise ValueError("شناسه DataSource آنلاین ثبت نشده است.")
+            src = get_data_source_for_org(db, conn.data_source_id, user.organization_id)
+            if not permission_resolver.resolve(db, user, "data_source", src.id, "view").allowed:
+                raise PermissionError("دسترسی مشاهده منبع داده آنلاین مجاز نیست.")
+            if not permission_resolver.resolve(db, user, "data_source", src.id, "execute_query").allowed:
+                raise PermissionError("دسترسی اجرای کوئری روی منبع داده آنلاین مجاز نیست.")
+            creds = _decrypt_data_source_creds(db, src.id)
+            clean_sql = (conn.sql_query or "").strip()
+            clean_tbl = (conn.table_or_view or "").strip()
+            if clean_sql:
+                st = (src.source_type or "").lower()
+                dialect = (
+                    "sqlite" if st == "sqlite"
+                    else "postgres" if st == "postgresql"
+                    else "mysql" if st in ("mysql", "mariadb")
+                    else "duckdb"
+                )
+                validate_readonly_sql(clean_sql, dialect=dialect)
+                df = DataConnectorEngine.extract_dataframe(
+                    src.source_type, src.config_json or {}, creds, query=clean_sql, max_rows=max_rows
+                )
+            elif clean_tbl:
+                df = DataConnectorEngine.extract_dataframe(
+                    src.source_type, src.config_json or {}, creds, table_name=sanitize_identifier(clean_tbl), max_rows=max_rows
+                )
+            else:
+                df = DataConnectorEngine.extract_dataframe(
+                    src.source_type, src.config_json or {}, creds, max_rows=max_rows
+                )
+            raw_rows = df.to_dict(orient="records")
+            source_label = f"{src.name} ({src.source_type})"
+        elif conn.source_mode == "offline_dataset":
+            if not conn.dataset_id:
+                raise ValueError("شناسه دیتاست آفلاین ثبت نشده است.")
+            ds = get_dataset_for_org(db, conn.dataset_id, user.organization_id)
+            if not permission_resolver.resolve(db, user, "dataset", ds.id, "view").allowed:
+                raise PermissionError("دسترسی مشاهده دیتاست مجاز نیست.")
+            if not warehouse.table_exists(ds.warehouse_table):
+                raise ValueError("جدول انبار داده این دیتاست یافت نشد.")
+            sec_ctx = build_data_security_context(db, user, ds.id)
+            cols_meta = warehouse.describe_table(ds.warehouse_table)
+            sub_sql, params, _ = build_security_projection_and_where(ds.warehouse_table, cols_meta, sec_ctx)
+            safe_lim = max(1, min(int(max_rows), 25000))
+            res = warehouse.execute_query(f"SELECT * FROM ({sub_sql}) AS _sec_sync LIMIT {safe_lim}", params, limit=safe_lim)
+            raw_rows = res.get("rows") or []
+            source_label = f"{ds.name} ({ds.source_mode})"
+        else:
+            raise ValueError(f"نوع اتصال ناشناخته: {conn.source_mode}")
+    except Exception as exc:
+        conn.status = "error"
+        conn.last_error = str(exc)[:1000]
+        db.commit()
+        raise ValueError(f"خطا در استخراج از منبع داده ({conn.source_mode}): {exc}") from exc
+
+    mapping = dict(conn.field_mapping_json or {})
+    if not mapping.get("timestamp"):
+        raise ValueError("فیلد اجباری «زمان رویداد (timestamp)» در نگاشت تعریف نشده است.")
+
+    custom_rules = load_custom_security_rules(db, user.organization_id)
+    existing_hashes = {
+        h[0]
+        for h in db.query(SecurityEvent.dedup_hash)
+        .filter(SecurityEvent.organization_id == user.organization_id)
+        .all()
+    }
+
+    provenance = {
+        "connection_id": conn.id,
+        "connection_name": conn.name,
+        "source_mode": conn.source_mode,
+        "source_category": conn.source_category,
+        "source_label": source_label,
+        "data_source_id": conn.data_source_id,
+        "dataset_id": conn.dataset_id,
+        "table_or_view": conn.table_or_view,
+        "synced_at": now_utc.isoformat(),
+    }
+
+    ingested = 0
+    deduplicated = 0
+    unparsed = 0
+    unparsed_samples: list[dict[str, Any]] = []
+
+    def _clean_cell(val: Any) -> Any:
+        if val is None:
+            return ""
+        if isinstance(val, float) and math.isnan(val):
+            return ""
+        if hasattr(val, "isoformat"):
+            return val.isoformat()
+        return val
+
+    for idx, row in enumerate(raw_rows, start=1):
+        try:
+            mapped_obj: dict[str, Any] = {}
+            for std_field in STANDARD_SECURITY_14_FIELDS:
+                fkey = std_field["key"]
+                src_col = mapping.get(fkey)
+                if src_col and src_col in row:
+                    mapped_obj[fkey] = _clean_cell(row.get(src_col))
+            # Provide helpful defaults for vendor/product if device was mapped
+            if not mapped_obj.get("event_type"):
+                mapped_obj["event_type"] = conn.source_category or "security_event"
+            # Preserve unmapped raw columns cleanly inside extra
+            for rk, rv in row.items():
+                if rk not in mapped_obj:
+                    mapped_obj[f"src_{rk}"] = _clean_cell(rv)
+
+            norm = parse_single_security_record(mapped_obj, default_tz="UTC", custom_rules=custom_rules)
+            # Ensure provenance does not alter deduplication across syncs, attach to extra_json
+            if norm["dedup_hash"] in existing_hashes:
+                deduplicated += 1
+                continue
+            existing_hashes.add(norm["dedup_hash"])
+            norm["extra_json"] = {**(norm.get("extra_json") or {}), "source_provenance": provenance}
+            ev = SecurityEvent(
+                organization_id=user.organization_id,
+                collector_id=None,
+                ingested_at=now_utc,
+                **norm,
+            )
+            db.add(ev)
+            ingested += 1
+        except Exception as exc:
+            unparsed += 1
+            raw_line = json.dumps(
+                {k: _clean_cell(v) for k, v in row.items()},
+                ensure_ascii=False,
+            )
+            db.add(
+                SecurityUnparsedEvent(
+                    organization_id=user.organization_id,
+                    collector_id=None,
+                    source_name=f"[{conn.source_mode}] {conn.name}",
+                    line_number=idx,
+                    raw_line=raw_line[:4000],
+                    parse_error=str(exc),
+                    retry_count=0,
+                    status="quarantined",
+                )
+            )
+            if len(unparsed_samples) < 10:
+                unparsed_samples.append({"row": idx, "error": str(exc)})
+
+    conn.status = "synced"
+    conn.last_synced_at = now_utc
+    conn.last_synced_count = ingested
+    conn.last_error = f"{unparsed} ردیف قرنطینه شد" if unparsed > 0 else ""
+    conn.provenance_json = provenance
+    db.commit()
+
+    try:
+        _sync_security_warehouse(db, user.organization_id)
+    except Exception:
+        pass
+
+    return {
+        "connection_id": conn.id,
+        "source_mode": conn.source_mode,
+        "source_label": source_label,
+        "received": len(raw_rows),
+        "ingested": ingested,
+        "deduplicated": deduplicated,
+        "unparsed_quarantined": unparsed,
+        "unparsed_samples": unparsed_samples,
+        "status": conn.status,
+        "provenance": provenance,
+    }
+

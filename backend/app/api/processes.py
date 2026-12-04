@@ -14,21 +14,25 @@ from sqlalchemy.orm import Session
 from app.api.deps import enforce_permission, get_client_ip, get_current_user
 from app.config import settings
 from app.core.audit import record_audit
+from app.core.tenant import get_data_source_for_org, get_dataset_for_org
 from app.core.validation import validate_formula_ast_only
 from app.database import db_session_scope, get_db
 from app.engines.annotations import (
     approve_causation_layer,
     create_annotation_layer,
     revert_annotation_layer,
+    update_annotation_layer,
 )
 from app.engines.bpmn_manager import (
     clone_version_to_draft,
     compare_process_versions,
     create_process_with_initial_version,
+    import_process_from_graph_payload,
     parse_and_validate_bpmn_xml,
     publish_process_version,
     sync_process_version_graph,
 )
+from app.engines.connectors import validate_readonly_sql
 from app.engines.image_to_bpmn import (
     apply_extraction_review_to_process,
     run_image_to_bpmn_extraction,
@@ -37,6 +41,7 @@ from app.engines.image_to_bpmn import (
 from app.engines.job_runner import create_job, launch_background_job
 from app.engines.process_mining_v13 import (
     BOTTLENECK_ALLOWED_VARS,
+    inspect_external_db_for_process_mining,
     preview_bottleneck_formula,
     run_process_mining_v13,
     save_confirmed_step_mappings,
@@ -167,6 +172,32 @@ class ApproveCausationRequest(BaseModel):
 
 class RevertAnnotationRequest(BaseModel):
     reason: str = Field(default="بازگشت به وضعیت قبلی", max_length=1000)
+
+
+class AnnotationUpdateRequest(BaseModel):
+    title: Optional[str] = Field(default=None, min_length=2, max_length=240)
+    layer_type: Optional[str] = Field(default=None, min_length=2, max_length=48)
+    payload: Optional[dict[str, Any]] = None
+    reason: str = Field(..., min_length=3, max_length=1500)
+    impact_preview: Optional[dict[str, Any]] = None
+
+
+class ImportGraphRequest(BaseModel):
+    name: str = Field(..., min_length=2, max_length=220)
+    category: str = Field(default="عملیاتی", max_length=96)
+    description: str = Field(default="", max_length=2000)
+    nodes: list[dict[str, Any]] = Field(default_factory=list)
+    flows: list[dict[str, Any]] = Field(default_factory=list)
+    lanes: list[dict[str, Any]] = Field(default_factory=list)
+    bpmn_xml: Optional[str] = None
+    linked_dataset_id: Optional[str] = None
+    column_mapping: dict[str, Any] = Field(default_factory=dict)
+
+
+class ExternalDbInspectRequest(BaseModel):
+    data_source_id: str
+    table_or_query: str = ""
+    preview_limit: int = Field(default=25, ge=1, le=100)
 
 
 def _get_org_process(db: Session, org_id: str, process_id: str) -> ProcessDefinition:
@@ -573,10 +604,92 @@ def list_annotations(
             "before": a.before_json,
             "after": a.after_json,
             "impact_preview": a.impact_preview_json,
+            "parent_annotation_id": a.parent_annotation_id,
             "created_at": a.created_at,
         }
         for a in rows
     ]
+
+
+@router.post("/import-from-graph")
+def import_process_from_graph(
+    body: ImportGraphRequest,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    enforce_permission(db, user, "process_intel", "*", "design", ip_address=get_client_ip(request))
+    if body.linked_dataset_id:
+        get_dataset_for_org(db, body.linked_dataset_id, user.organization_id)
+    try:
+        proc, ver = import_process_from_graph_payload(
+            db,
+            organization_id=user.organization_id,
+            user_id=user.id,
+            name=body.name,
+            nodes=body.nodes,
+            flows=body.flows,
+            lanes=body.lanes,
+            bpmn_xml=body.bpmn_xml,
+            category=body.category,
+            description=body.description,
+            linked_dataset_id=body.linked_dataset_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    if body.linked_dataset_id and body.column_mapping:
+        db.add(
+            ProcessDatasetLink(
+                organization_id=user.organization_id,
+                process_id=proc.id,
+                process_version_id=ver.id,
+                source_mode="offline_dataset",
+                dataset_id=body.linked_dataset_id,
+                column_mapping_json=body.column_mapping,
+                provenance_json={"imported_from": "dashboard_bpmn", "by": user.username},
+            )
+        )
+        db.commit()
+
+    record_audit(
+        db,
+        user.organization_id,
+        "process_imported_from_graph",
+        "process_definition",
+        resource_id=proc.id,
+        user_id=user.id,
+        username=user.username,
+        ip_address=get_client_ip(request),
+        details={"name": proc.name, "nodes_count": len(body.nodes), "flows_count": len(body.flows)},
+    )
+    return {
+        "process": {"id": proc.id, "name": proc.name, "code": proc.code, "status": proc.status},
+        "version": {"id": ver.id, "version_number": ver.version_number, "status": ver.status, "bpmn_xml": ver.bpmn_xml},
+    }
+
+
+@router.post("/external-db/inspect")
+def inspect_process_external_db(
+    body: ExternalDbInspectRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    enforce_permission(db, user, "process_intel", "*", "manage_mapping")
+    try:
+        return inspect_external_db_for_process_mining(
+            db,
+            user=user,
+            data_source_id=body.data_source_id,
+            table_or_query=body.table_or_query,
+            preview_limit=body.preview_limit,
+        )
+    except PermissionError as pe:
+        raise HTTPException(status_code=403, detail=str(pe))
+    except ValueError as ve:
+        raise HTTPException(status_code=422, detail=str(ve))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"خطا در بازرسی پایگاه‌داده آنلاین: {exc}")
 
 
 @router.post("/annotations")
@@ -671,6 +784,48 @@ def revert_annotation(
     return {"id": updated.id, "status": updated.status}
 
 
+@router.put("/annotations/{annotation_id}")
+def update_annotation(
+    annotation_id: str,
+    body: AnnotationUpdateRequest,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    layer = (
+        db.query(AnalyticalAnnotationLayer)
+        .filter(
+            AnalyticalAnnotationLayer.id == annotation_id,
+            AnalyticalAnnotationLayer.organization_id == user.organization_id,
+        )
+        .first()
+    )
+    if not layer:
+        raise HTTPException(status_code=404, detail="لایه تحلیلی یافت نشد.")
+    scope = "security_log" if layer.domain == "security_log" else "process_intel"
+    enforce_permission(db, user, scope, "*", "edit_analytics", ip_address=get_client_ip(request))
+    try:
+        new_layer = update_annotation_layer(
+            db,
+            layer=layer,
+            title=body.title,
+            layer_type=body.layer_type,
+            payload=body.payload,
+            reason=body.reason,
+            impact_preview_json=body.impact_preview,
+            user_id=user.id,
+            username=user.username,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    return {
+        "id": new_layer.id,
+        "parent_annotation_id": new_layer.parent_annotation_id,
+        "version_number": new_layer.version_number,
+        "status": new_layer.status,
+    }
+
+
 @router.get("/{process_id}")
 def get_process_detail(process_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     enforce_permission(db, user, "process_intel", "*", "view")
@@ -734,6 +889,11 @@ def get_process_detail(process_id: str, user: User = Depends(get_current_user), 
         .limit(30)
         .all()
     )
+    active_validation = (
+        parse_and_validate_bpmn_xml(active_ver.bpmn_xml)
+        if active_ver and active_ver.bpmn_xml
+        else None
+    )
     return {
         "process": {
             "id": proc.id,
@@ -764,6 +924,16 @@ def get_process_detail(process_id: str, user: User = Depends(get_current_user), 
             "status": active_ver.status,
             "is_immutable": active_ver.is_immutable,
             "bpmn_xml": active_ver.bpmn_xml,
+            "validation": {
+                "valid": active_validation["valid"],
+                "publishable": active_validation.get("publishable", True),
+                "errors": active_validation["errors"],
+                "structural_errors": active_validation.get("structural_errors") or [],
+                "warnings": active_validation["warnings"],
+                "issues": active_validation.get("issues") or [],
+            }
+            if active_validation
+            else None,
         }
         if active_ver
         else None,
@@ -797,6 +967,7 @@ def get_process_detail(process_id: str, user: User = Depends(get_current_user), 
                 "source_mode": lk.source_mode,
                 "dataset_id": lk.dataset_id,
                 "data_source_id": lk.data_source_id,
+                "table_or_query": lk.table_or_query,
                 "column_mapping": lk.column_mapping_json,
                 "is_confirmed": lk.is_confirmed,
                 "confirmed_at": lk.confirmed_at,
@@ -878,7 +1049,14 @@ def get_process_version_detail(
         "is_immutable": ver.is_immutable,
         "changelog": ver.changelog,
         "bpmn_xml": ver.bpmn_xml,
-        "validation": {"valid": parsed["valid"], "errors": parsed["errors"], "warnings": parsed["warnings"]},
+        "validation": {
+            "valid": parsed["valid"],
+            "publishable": parsed.get("publishable", True),
+            "errors": parsed["errors"],
+            "structural_errors": parsed.get("structural_errors") or [],
+            "warnings": parsed["warnings"],
+            "issues": parsed.get("issues") or [],
+        },
     }
 
 
@@ -919,7 +1097,19 @@ def update_draft_version_xml(
             db.commit()
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
-    return {"version_id": ver.id, "validation": {"valid": parsed["valid"], "warnings": parsed["warnings"]}, "activities_count": len(parsed["activities"]), "flows_count": len(parsed["flows"])}
+    return {
+        "version_id": ver.id,
+        "validation": {
+            "valid": parsed["valid"],
+            "publishable": parsed.get("publishable", True),
+            "errors": parsed["errors"],
+            "structural_errors": parsed.get("structural_errors") or [],
+            "warnings": parsed["warnings"],
+            "issues": parsed.get("issues") or [],
+        },
+        "activities_count": len(parsed["activities"]),
+        "flows_count": len(parsed["flows"]),
+    }
 
 
 @router.post("/{process_id}/versions/{version_id}/publish")
@@ -994,6 +1184,30 @@ def create_or_update_dataset_link(
 ):
     enforce_permission(db, user, "process_intel", "*", "manage_mapping", ip_address=get_client_ip(request))
     proc = _get_org_process(db, user.organization_id, process_id)
+    if body.source_mode == "external_db":
+        if not body.data_source_id:
+            raise HTTPException(status_code=422, detail="در حالت آنلاین انتخاب پایگاه‌داده ثبت‌شده الزامی است.")
+        src = get_data_source_for_org(db, body.data_source_id, user.organization_id)
+        enforce_permission(db, user, "data_source", src.id, "view")
+        if not (body.table_or_query or "").strip():
+            raise HTTPException(status_code=422, detail="نام جدول یا کوئری خواندنی (SELECT) الزامی است.")
+        import re as _re
+        if _re.match(r"^\s*(SELECT|WITH)\b", body.table_or_query.strip(), _re.I):
+            st = (src.source_type or "").lower()
+            dialect = (
+                "sqlite" if st == "sqlite"
+                else "postgres" if st == "postgresql"
+                else "mysql" if st in ("mysql", "mariadb")
+                else "duckdb"
+            )
+            try:
+                validate_readonly_sql(body.table_or_query.strip(), dialect=dialect)
+            except Exception as exc:
+                raise HTTPException(status_code=422, detail=f"کوئری باید فقط خواندنی (SELECT) باشد: {exc}")
+    elif body.source_mode == "offline_dataset" and body.dataset_id:
+        ds = get_dataset_for_org(db, body.dataset_id, user.organization_id)
+        enforce_permission(db, user, "dataset", ds.id, "view")
+
     link = ProcessDatasetLink(
         organization_id=user.organization_id,
         process_id=proc.id,
@@ -1010,7 +1224,13 @@ def create_or_update_dataset_link(
         proc.linked_dataset_id = body.dataset_id
     db.commit()
     db.refresh(link)
-    return {"link_id": link.id, "source_mode": link.source_mode, "dataset_id": link.dataset_id}
+    return {
+        "link_id": link.id,
+        "source_mode": link.source_mode,
+        "dataset_id": link.dataset_id,
+        "data_source_id": link.data_source_id,
+        "table_or_query": link.table_or_query,
+    }
 
 
 @router.get("/{process_id}/step-mappings/suggest")
@@ -1033,7 +1253,12 @@ def suggest_process_step_mappings(
     ver = db.query(ProcessVersion).filter(ProcessVersion.id == (process_version_id or link.process_version_id or proc.active_version_id)).first()
     if not ver:
         raise HTTPException(status_code=404, detail="نسخه مدل BPMN یافت نشد.")
-    return suggest_step_mappings(db, user=user, process_version=ver, link=link)
+    try:
+        return suggest_step_mappings(db, user=user, process_version=ver, link=link)
+    except PermissionError as pe:
+        raise HTTPException(status_code=403, detail=str(pe))
+    except ValueError as ve:
+        raise HTTPException(status_code=422, detail=str(ve))
 
 
 @router.post("/{process_id}/step-mappings/confirm")
@@ -1099,6 +1324,8 @@ def analyze_process_endpoint(
             link=link,
             source_mode=body.source_mode,
         )
+    except PermissionError as pe:
+        raise HTTPException(status_code=403, detail=str(pe))
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     return res

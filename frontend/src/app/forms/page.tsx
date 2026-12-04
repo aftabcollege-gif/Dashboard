@@ -2,11 +2,14 @@
 
 import React, { useEffect, useMemo, useState } from "react";
 import {
+  ArrowDown,
+  ArrowUp,
   CheckCircle2,
   ClipboardList,
   Copy,
   Database,
   Download,
+  Edit3,
   FilePlus2,
   Lock,
   Plus,
@@ -15,6 +18,7 @@ import {
   Send,
   Shield,
   Sparkles,
+  Star,
   Trash2,
 } from "lucide-react";
 import AppShell from "@/components/layout/AppShell";
@@ -130,6 +134,7 @@ export default function FormsPage() {
   const [builderBusy, setBuilderBusy] = useState(false);
   const [processes, setProcesses] = useState<any[]>([]);
   const [datasets, setDatasets] = useState<any[]>([]);
+  const [dataSources, setDataSources] = useState<any[]>([]);
   const [linkProcessId, setLinkProcessId] = useState("");
   const [linkStepId, setLinkStepId] = useState("");
 
@@ -146,6 +151,8 @@ export default function FormsPage() {
   const [subTotal, setSubTotal] = useState(0);
   const [subSearch, setSubSearch] = useState("");
   const [syncResult, setSyncResult] = useState<any | null>(null);
+  const [editingSubId, setEditingSubId] = useState<string | null>(null);
+  const [editingSubData, setEditingSubData] = useState<Record<string, any>>({});
 
   // ACL & Audit state
   const [aclRules, setAclRules] = useState<any[]>([]);
@@ -183,9 +190,9 @@ export default function FormsPage() {
       setLastTrackingCode(null);
       setDraftSubmissionId(null);
 
-      // Load lookup datasets for lookup_dataset fields
+      // Load lookup datasets or online data sources for lookup_dataset fields
       for (const fld of d.fields || []) {
-        if (fld.field_type === "lookup_dataset" && fld.lookup_config?.dataset_id) {
+        if (fld.field_type === "lookup_dataset" && (fld.lookup_config?.dataset_id || fld.lookup_config?.data_source_id)) {
           try {
             const opts = await apiFetch<any[]>(`/forms/${fid}/lookup/${encodeURIComponent(fld.field_key)}`);
             setLookupOptions((prev) => ({ ...prev, [fld.field_key]: opts }));
@@ -237,6 +244,7 @@ export default function FormsPage() {
     loadForms();
     apiFetch<any[]>("/processes").then(setProcesses).catch(() => {});
     apiFetch<any[]>("/datasets").then(setDatasets).catch(() => {});
+    apiFetch<any[]>("/data-sources").then(setDataSources).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -438,6 +446,47 @@ export default function FormsPage() {
     }
   };
 
+  const handleDeleteForm = async () => {
+    if (!selectedFormId) return;
+    if (typeof window !== "undefined" && !window.confirm(isFa ? "آیا از حذف این فرم اطمینان دارید؟" : "Delete this form?")) {
+      return;
+    }
+    try {
+      await apiFetch(`/forms/${selectedFormId}`, { method: "DELETE" });
+      showToast(isFa ? "فرم با موفقیت حذف شد." : "Form deleted.");
+      setSelectedFormId("");
+      setFormDetail(null);
+      await loadForms();
+    } catch (err: any) {
+      showToast(err?.message || "خطا در حذف فرم");
+    }
+  };
+
+  const moveBuilderField = (idx: number, delta: -1 | 1) => {
+    const target = idx + delta;
+    if (target < 0 || target >= fields.length) return;
+    const next = [...fields];
+    const [item] = next.splice(idx, 1);
+    next.splice(target, 0, item);
+    setFields(next);
+    setSelectedFieldIdx(target);
+  };
+
+  const handleSaveEditedSubmission = async () => {
+    if (!selectedFormId || !editingSubId) return;
+    try {
+      await apiFetch(`/forms/${selectedFormId}/submissions/${editingSubId}`, {
+        method: "PUT",
+        body: JSON.stringify({ data: editingSubData }),
+      });
+      setEditingSubId(null);
+      await loadSubmissions(selectedFormId, subSearch);
+      showToast(isFa ? "ثبت ویرایش و در تاریخچه ممیزی ذخیره شد." : "Submission updated.");
+    } catch (err: any) {
+      showToast(parseApiFieldErrors(err).summary);
+    }
+  };
+
   const handleDeleteSubmission = async (sid: string) => {
     if (!selectedFormId) return;
     try {
@@ -521,6 +570,16 @@ export default function FormsPage() {
               >
                 <FilePlus2 className="w-3.5 h-3.5" />
                 {isFa ? "فرم جدید" : "New Form"}
+              </button>
+            )}
+            {perms.can_delete && selectedFormId && (
+              <button
+                type="button"
+                onClick={handleDeleteForm}
+                className="px-2.5 py-1.5 rounded-lg border border-red-500/40 text-red-500 text-xs font-semibold flex items-center gap-1"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                {isFa ? "حذف فرم" : "Delete Form"}
               </button>
             )}
           </div>
@@ -628,7 +687,7 @@ export default function FormsPage() {
                         className="w-full px-3 py-2 rounded-lg border bg-transparent"
                         style={{ borderColor: err ? "#ef4444" : "var(--bi-border)" }}
                       />
-                    ) : f.field_type === "select" || f.field_type === "radio" ? (
+                    ) : f.field_type === "select" ? (
                       <select
                         value={String(val)}
                         onChange={(e) => setVal(e.target.value)}
@@ -643,6 +702,47 @@ export default function FormsPage() {
                           </option>
                         ))}
                       </select>
+                    ) : f.field_type === "radio" ? (
+                      <div className="flex flex-wrap gap-3 py-1.5">
+                        {(f.options || []).map((o: any, oi: number) => (
+                          <label key={oi} className="flex items-center gap-1.5 cursor-pointer">
+                            <input
+                              type="radio"
+                              name={`fld-radio-${f.field_key}`}
+                              checked={String(val) === String(o.value)}
+                              onChange={() => setVal(o.value)}
+                            />
+                            <span>{o.label}</span>
+                          </label>
+                        ))}
+                      </div>
+                    ) : f.field_type === "multiselect" ? (
+                      <div className="flex flex-wrap gap-2 py-1">
+                        {(f.options || []).map((o: any, oi: number) => {
+                          const arr = Array.isArray(val) ? val : [];
+                          const checked = arr.includes(o.value);
+                          return (
+                            <label
+                              key={oi}
+                              className={`px-2.5 py-1 rounded-full border cursor-pointer flex items-center gap-1.5 ${
+                                checked ? "bg-blue-500/15 border-blue-500 text-blue-600 font-semibold" : ""
+                              }`}
+                              style={!checked ? { borderColor: "var(--bi-border)" } : undefined}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) => {
+                                  if (e.target.checked) setVal([...arr, o.value]);
+                                  else setVal(arr.filter((x: any) => x !== o.value));
+                                }}
+                                className="hidden"
+                              />
+                              <span>{o.label}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
                     ) : f.field_type === "lookup_dataset" ? (
                       <select
                         value={String(val)}
@@ -650,18 +750,77 @@ export default function FormsPage() {
                         className="w-full px-3 py-2 rounded-lg border bg-transparent"
                         style={{ borderColor: err ? "#ef4444" : "var(--bi-border)" }}
                       >
-                        <option value="">{isFa ? "انتخاب از لیست دیتاست..." : "Select from dataset..."}</option>
+                        <option value="">{isFa ? "انتخاب از منبع متصل..." : "Select from connected source..."}</option>
                         {(lookupOptions[f.field_key] || []).map((o: any, oi: number) => (
                           <option key={oi} value={o.value}>
                             {o.label}
                           </option>
                         ))}
                       </select>
-                    ) : f.field_type === "checkbox" || f.field_type === "switch" ? (
-                      <label className="flex items-center gap-2 py-2">
+                    ) : f.field_type === "checkbox" ? (
+                      <label className="flex items-center gap-2 py-2 cursor-pointer">
                         <input type="checkbox" checked={Boolean(val)} onChange={(e) => setVal(e.target.checked)} />
-                        <span>{f.help_text || (isFa ? "بله / فعال" : "Yes")}</span>
+                        <span>{f.help_text || (isFa ? "بله / تایید" : "Yes")}</span>
                       </label>
+                    ) : f.field_type === "switch" ? (
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={Boolean(val)}
+                        onClick={() => setVal(!Boolean(val))}
+                        className={`px-3 py-1.5 rounded-full border font-semibold flex items-center gap-2 ${
+                          val ? "bg-emerald-600 text-white border-emerald-600" : ""
+                        }`}
+                        style={!val ? { borderColor: "var(--bi-border)" } : undefined}
+                      >
+                        <span className={`w-2.5 h-2.5 rounded-full ${val ? "bg-white" : "bg-slate-400"}`} />
+                        <span>{val ? (isFa ? "فعال (بله)" : "ON") : (isFa ? "غیرفعال (خیر)" : "OFF")}</span>
+                      </button>
+                    ) : f.field_type === "rating" ? (
+                      <div className="flex items-center gap-1 py-1.5">
+                        {[1, 2, 3, 4, 5].map((starVal) => (
+                          <button
+                            key={starVal}
+                            type="button"
+                            onClick={() => setVal(starVal)}
+                            className="p-1"
+                            title={`${starVal}/5`}
+                          >
+                            <Star
+                              className={`w-5 h-5 ${
+                                Number(val || 0) >= starVal ? "fill-amber-400 text-amber-400" : "text-slate-400"
+                              }`}
+                            />
+                          </button>
+                        ))}
+                        <span className="text-[11px] font-mono ms-2">{Number(val || 0)}/5</span>
+                      </div>
+                    ) : f.field_type === "slider" ? (
+                      <div className="flex items-center gap-3 py-1.5">
+                        <input
+                          type="range"
+                          min={Number(f.validation_rules?.min ?? 0)}
+                          max={Number(f.validation_rules?.max ?? 100)}
+                          value={Number(val === "" ? (f.validation_rules?.min ?? 0) : val)}
+                          onChange={(e) => setVal(Number(e.target.value))}
+                          className="flex-1"
+                        />
+                        <span className="font-mono font-bold px-2 py-0.5 rounded bg-slate-500/15">
+                          {val === "" ? (f.validation_rules?.min ?? 0) : val}
+                        </span>
+                      </div>
+                    ) : f.field_type === "signature" ? (
+                      <div className="space-y-1">
+                        <input
+                          type="text"
+                          value={String(val)}
+                          onChange={(e) => setVal(e.target.value)}
+                          placeholder={isFa ? "نام و امضای تایید دیجیتال خود را وارد کنید..." : "Type digital signature..."}
+                          {...buildAriaProps(`fld-${f.field_key}`, err)}
+                          className="w-full px-3 py-2 rounded-lg border border-dashed bg-transparent italic font-serif"
+                          style={{ borderColor: err ? "#ef4444" : "var(--bi-border)" }}
+                        />
+                      </div>
                     ) : f.field_type === "file" ? (
                       <div className="space-y-1">
                         <input
@@ -686,13 +845,20 @@ export default function FormsPage() {
                             ? "number"
                             : f.field_type === "date"
                             ? "date"
+                            : f.field_type === "time"
+                            ? "time"
+                            : f.field_type === "datetime"
+                            ? "datetime-local"
                             : f.field_type === "email"
                             ? "email"
+                            : f.field_type === "phone"
+                            ? "tel"
                             : f.field_type === "url"
                             ? "url"
                             : "text"
                         }
-                        dir={f.field_type === "national_id" || f.field_type === "jalali_date" || f.field_type === "email" ? "ltr" : undefined}
+                        step={f.field_type === "decimal" || f.field_type === "percent" ? "any" : undefined}
+                        dir={f.field_type === "national_id" || f.field_type === "jalali_date" || f.field_type === "email" || f.field_type === "url" || f.field_type === "phone" ? "ltr" : undefined}
                         placeholder={f.placeholder || (f.field_type === "jalali_date" ? "1405/08/25" : "")}
                         value={String(val)}
                         onChange={(e) => setVal(e.target.value)}
@@ -863,16 +1029,38 @@ export default function FormsPage() {
                         </div>
                       </div>
                       {isDraftForm && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setFields((prev) => prev.filter((_, i) => i !== idx));
-                          }}
-                          className="p-1 text-red-500"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        <div className="flex items-center gap-0.5" onClick={(e) => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            onClick={() => moveBuilderField(idx, -1)}
+                            className="p-1 rounded hover:bg-slate-500/15 disabled:opacity-30"
+                            title={isFa ? "انتقال به بالا" : "Move Up"}
+                          >
+                            <ArrowUp className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === fields.length - 1}
+                            onClick={() => moveBuilderField(idx, 1)}
+                            className="p-1 rounded hover:bg-slate-500/15 disabled:opacity-30"
+                            title={isFa ? "انتقال به پایین" : "Move Down"}
+                          >
+                            <ArrowDown className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setFields((prev) => prev.filter((_, i) => i !== idx));
+                              if (selectedFieldIdx >= fields.length - 1) {
+                                setSelectedFieldIdx(Math.max(0, fields.length - 2));
+                              }
+                            }}
+                            className="p-1 text-red-500"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       )}
                     </div>
                   ))}
@@ -995,56 +1183,138 @@ export default function FormsPage() {
                     )}
 
                     {activeField.field_type === "lookup_dataset" && (
-                      <div className="col-span-2 grid grid-cols-3 gap-2">
-                        <select
-                          disabled={!isDraftForm}
-                          value={activeField.lookup_config?.dataset_id || ""}
-                          onChange={(e) => {
-                            const next = [...fields];
-                            next[selectedFieldIdx] = {
-                              ...activeField,
-                              lookup_config: { ...(activeField.lookup_config || {}), dataset_id: e.target.value },
-                            };
-                            setFields(next);
-                          }}
-                          className="px-2 py-1.5 rounded border bg-transparent"
-                          style={{ borderColor: "var(--bi-border)" }}
-                        >
-                          <option value="">{isFa ? "انتخاب دیتاست" : "Dataset"}</option>
-                          {datasets.map((d) => (
-                            <option key={d.id} value={d.id}>{d.name}</option>
-                          ))}
-                        </select>
-                        <input
-                          disabled={!isDraftForm}
-                          placeholder="label_column"
-                          value={activeField.lookup_config?.label_column || ""}
-                          onChange={(e) => {
-                            const next = [...fields];
-                            next[selectedFieldIdx] = {
-                              ...activeField,
-                              lookup_config: { ...(activeField.lookup_config || {}), label_column: e.target.value },
-                            };
-                            setFields(next);
-                          }}
-                          className="px-2 py-1.5 rounded border bg-transparent"
-                          style={{ borderColor: "var(--bi-border)" }}
-                        />
-                        <input
-                          disabled={!isDraftForm}
-                          placeholder="value_column"
-                          value={activeField.lookup_config?.value_column || ""}
-                          onChange={(e) => {
-                            const next = [...fields];
-                            next[selectedFieldIdx] = {
-                              ...activeField,
-                              lookup_config: { ...(activeField.lookup_config || {}), value_column: e.target.value },
-                            };
-                            setFields(next);
-                          }}
-                          className="px-2 py-1.5 rounded border bg-transparent"
-                          style={{ borderColor: "var(--bi-border)" }}
-                        />
+                      <div className="col-span-2 space-y-2 p-2.5 rounded border" style={{ borderColor: "var(--bi-border)" }}>
+                        <div className="grid grid-cols-3 gap-2">
+                          <select
+                            disabled={!isDraftForm}
+                            value={activeField.lookup_config?.source_type || (activeField.lookup_config?.data_source_id ? "data_source" : "dataset")}
+                            onChange={(e) => {
+                              const next = [...fields];
+                              next[selectedFieldIdx] = {
+                                ...activeField,
+                                lookup_config: { ...(activeField.lookup_config || {}), source_type: e.target.value },
+                              };
+                              setFields(next);
+                            }}
+                            className="px-2 py-1.5 rounded border bg-transparent"
+                            style={{ borderColor: "var(--bi-border)" }}
+                          >
+                            <option value="dataset">{isFa ? "دیتاست BI آفلاین" : "Offline BI Dataset"}</option>
+                            <option value="data_source">{isFa ? "پایگاه‌داده آنلاین (Data Source)" : "Online Data Source"}</option>
+                          </select>
+
+                          {(activeField.lookup_config?.source_type || (activeField.lookup_config?.data_source_id ? "data_source" : "dataset")) === "data_source" ? (
+                            <select
+                              disabled={!isDraftForm}
+                              value={activeField.lookup_config?.data_source_id || ""}
+                              onChange={(e) => {
+                                const next = [...fields];
+                                next[selectedFieldIdx] = {
+                                  ...activeField,
+                                  lookup_config: { ...(activeField.lookup_config || {}), source_type: "data_source", data_source_id: e.target.value },
+                                };
+                                setFields(next);
+                              }}
+                              className="col-span-2 px-2 py-1.5 rounded border bg-transparent"
+                              style={{ borderColor: "var(--bi-border)" }}
+                            >
+                              <option value="">{isFa ? "انتخاب پایگاه‌داده آنلاین..." : "Select Data Source..."}</option>
+                              {dataSources.map((src) => (
+                                <option key={src.id} value={src.id}>{src.name} ({src.source_type})</option>
+                              ))}
+                            </select>
+                          ) : (
+                            <select
+                              disabled={!isDraftForm}
+                              value={activeField.lookup_config?.dataset_id || ""}
+                              onChange={(e) => {
+                                const next = [...fields];
+                                next[selectedFieldIdx] = {
+                                  ...activeField,
+                                  lookup_config: { ...(activeField.lookup_config || {}), source_type: "dataset", dataset_id: e.target.value },
+                                };
+                                setFields(next);
+                              }}
+                              className="col-span-2 px-2 py-1.5 rounded border bg-transparent"
+                              style={{ borderColor: "var(--bi-border)" }}
+                            >
+                              <option value="">{isFa ? "انتخاب دیتاست" : "Dataset"}</option>
+                              {datasets.map((d) => (
+                                <option key={d.id} value={d.id}>{d.name}</option>
+                              ))}
+                            </select>
+                          )}
+                        </div>
+                        {(activeField.lookup_config?.source_type || (activeField.lookup_config?.data_source_id ? "data_source" : "dataset")) === "data_source" && (
+                          <div className="grid grid-cols-2 gap-2">
+                            <input
+                              disabled={!isDraftForm}
+                              dir="ltr"
+                              placeholder="table_name (e.g. branches)"
+                              value={activeField.lookup_config?.table_name || ""}
+                              onChange={(e) => {
+                                const next = [...fields];
+                                next[selectedFieldIdx] = {
+                                  ...activeField,
+                                  lookup_config: { ...(activeField.lookup_config || {}), table_name: e.target.value },
+                                };
+                                setFields(next);
+                              }}
+                              className="px-2 py-1.5 rounded border bg-transparent font-mono"
+                              style={{ borderColor: "var(--bi-border)" }}
+                            />
+                            <input
+                              disabled={!isDraftForm}
+                              dir="ltr"
+                              placeholder="SELECT id, title FROM ... (optional)"
+                              value={activeField.lookup_config?.sql_query || ""}
+                              onChange={(e) => {
+                                const next = [...fields];
+                                next[selectedFieldIdx] = {
+                                  ...activeField,
+                                  lookup_config: { ...(activeField.lookup_config || {}), sql_query: e.target.value },
+                                };
+                                setFields(next);
+                              }}
+                              className="px-2 py-1.5 rounded border bg-transparent font-mono"
+                              style={{ borderColor: "var(--bi-border)" }}
+                            />
+                          </div>
+                        )}
+                        <div className="grid grid-cols-2 gap-2">
+                          <input
+                            disabled={!isDraftForm}
+                            dir="ltr"
+                            placeholder="label_column"
+                            value={activeField.lookup_config?.label_column || ""}
+                            onChange={(e) => {
+                              const next = [...fields];
+                              next[selectedFieldIdx] = {
+                                ...activeField,
+                                lookup_config: { ...(activeField.lookup_config || {}), label_column: e.target.value },
+                              };
+                              setFields(next);
+                            }}
+                            className="px-2 py-1.5 rounded border bg-transparent font-mono"
+                            style={{ borderColor: "var(--bi-border)" }}
+                          />
+                          <input
+                            disabled={!isDraftForm}
+                            dir="ltr"
+                            placeholder="value_column"
+                            value={activeField.lookup_config?.value_column || ""}
+                            onChange={(e) => {
+                              const next = [...fields];
+                              next[selectedFieldIdx] = {
+                                ...activeField,
+                                lookup_config: { ...(activeField.lookup_config || {}), value_column: e.target.value },
+                              };
+                              setFields(next);
+                            }}
+                            className="px-2 py-1.5 rounded border bg-transparent font-mono"
+                            style={{ borderColor: "var(--bi-border)" }}
+                          />
+                        </div>
                       </div>
                     )}
                   </div>
@@ -1129,13 +1399,31 @@ export default function FormsPage() {
                       <td className="py-2 px-2 text-center font-mono text-[11px]">{String(s.submitted_at || s.created_at).slice(0, 16)}</td>
                       <td className="py-2 px-2 max-w-md truncate font-mono text-[11px]">{JSON.stringify(s.data)}</td>
                       <td className="py-2 px-2 text-center">
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteSubmission(s.id)}
-                          className="p-1 text-red-500 hover:bg-red-500/10 rounded"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        <div className="flex items-center justify-center gap-1">
+                          {perms.can_edit_submission && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingSubId(s.id);
+                                setEditingSubData({ ...(s.data || {}) });
+                              }}
+                              className="p-1 text-blue-500 hover:bg-blue-500/10 rounded"
+                              title={isFa ? "ویرایش ثبت" : "Edit Submission"}
+                            >
+                              <Edit3 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {perms.can_delete_submission && (
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteSubmission(s.id)}
+                              className="p-1 text-red-500 hover:bg-red-500/10 rounded"
+                              title={isFa ? "حذف ثبت" : "Delete Submission"}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -1149,6 +1437,40 @@ export default function FormsPage() {
                 </tbody>
               </table>
             </div>
+
+            {editingSubId && (
+              <div className="bi-card p-4 space-y-3 border border-blue-500/40">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-sm">{isFa ? "ویرایش ثبت انتخاب‌شده" : "Edit Submission"}</span>
+                  <button type="button" onClick={() => setEditingSubId(null)} className="text-xs underline">
+                    {isFa ? "بستن" : "Close"}
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {fields.map((f) => (
+                    <div key={f.field_key}>
+                      <label className="block font-semibold mb-1">{f.label}</label>
+                      <input
+                        value={editingSubData[f.field_key] === undefined || editingSubData[f.field_key] === null ? "" : String(editingSubData[f.field_key])}
+                        onChange={(e) => setEditingSubData((prev) => ({ ...prev, [f.field_key]: e.target.value }))}
+                        className="w-full px-2.5 py-1.5 rounded border bg-transparent"
+                        style={{ borderColor: "var(--bi-border)" }}
+                      />
+                    </div>
+                  ))}
+                </div>
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={handleSaveEditedSubmission}
+                    className="px-4 py-1.5 rounded-lg text-white font-semibold"
+                    style={{ background: "var(--bi-primary)" }}
+                  >
+                    {isFa ? "ذخیره تغییرات" : "Save Changes"}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
 

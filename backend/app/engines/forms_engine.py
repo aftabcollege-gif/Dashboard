@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
+import math
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,6 +17,8 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.core.permissions import PermissionResolver
 from app.core.rls_cls import build_data_security_context, build_security_cte_sql, is_safe_column_ident
+from app.core.security import decrypt_secret
+from app.core.tenant import get_data_source_for_org
 from app.core.validation import (
     FIELD_KEY_RE,
     SLUG_RE,
@@ -22,9 +26,10 @@ from app.core.validation import (
     validate_form_submission_payload,
     validate_formula_ast_only,
 )
-from app.engines.warehouse import warehouse
+from app.engines.connectors import DataConnectorEngine, validate_readonly_sql
+from app.engines.warehouse import sanitize_identifier, warehouse
 from app.models.common import gen_uuid
-from app.models.data import Dataset, DatasetField
+from app.models.data import DataSource, DataSourceCredential, Dataset, DatasetField
 from app.models.forms import (
     FormAuditLog,
     FormDefinition,
@@ -863,3 +868,76 @@ def lookup_dataset_options(
     )
     res = warehouse.execute_query(sql, params, limit=100)
     return [{"value": str(r["v"]), "label": str(r["l"] or r["v"])} for r in res["rows"]]
+
+
+def lookup_external_datasource_options(
+    db: Session,
+    *,
+    user: User,
+    data_source_id: str,
+    table_name: str = "",
+    sql_query: str = "",
+    label_col: str,
+    value_col: str,
+    search: str = "",
+) -> list[dict[str, str]]:
+    if not is_safe_column_ident(label_col) or not is_safe_column_ident(value_col):
+        return []
+    src = get_data_source_for_org(db, data_source_id, user.organization_id)
+    cred_row = (
+        db.query(DataSourceCredential)
+        .filter(DataSourceCredential.data_source_id == src.id)
+        .first()
+    )
+    creds: dict[str, Any] = {}
+    if cred_row and cred_row.encrypted_payload:
+        try:
+            loaded = json.loads(decrypt_secret(cred_row.encrypted_payload))
+            if isinstance(loaded, dict):
+                creds = loaded
+        except Exception:
+            creds = {}
+
+    clean_sql = (sql_query or "").strip()
+    clean_tbl = (table_name or "").strip()
+    if clean_sql:
+        st = (src.source_type or "").lower()
+        dialect = (
+            "sqlite" if st == "sqlite"
+            else "postgres" if st == "postgresql"
+            else "mysql" if st in ("mysql", "mariadb")
+            else "duckdb"
+        )
+        validate_readonly_sql(clean_sql, dialect=dialect)
+        df = DataConnectorEngine.extract_dataframe(
+            src.source_type, src.config_json or {}, creds, query=clean_sql, max_rows=500
+        )
+    elif clean_tbl:
+        df = DataConnectorEngine.extract_dataframe(
+            src.source_type, src.config_json or {}, creds, table_name=sanitize_identifier(clean_tbl), max_rows=500
+        )
+    else:
+        return []
+
+    if value_col not in df.columns or label_col not in df.columns:
+        return []
+
+    search_low = search.strip().lower()
+    seen: set[str] = set()
+    out: list[dict[str, str]] = []
+    for row in df.to_dict(orient="records"):
+        rv = row.get(value_col)
+        rl = row.get(label_col)
+        if rv is None or (isinstance(rv, float) and math.isnan(rv)):
+            continue
+        sv = str(rv).strip()
+        sl = str(rl if rl is not None and not (isinstance(rl, float) and math.isnan(rl)) else sv).strip()
+        if not sv or sv in seen:
+            continue
+        if search_low and search_low not in sl.lower() and search_low not in sv.lower():
+            continue
+        seen.add(sv)
+        out.append({"value": sv, "label": sl or sv})
+        if len(out) >= 100:
+            break
+    return out

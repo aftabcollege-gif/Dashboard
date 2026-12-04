@@ -3,7 +3,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import * as echarts from "echarts";
 import { ArrowDownRight, ArrowUpRight, Search } from "lucide-react";
-import { formatBIValue } from "@/lib/chart-registry";
+import { formatBIExactTooltip, formatBIValue, resolveNumberAbbreviation } from "@/lib/chart-registry";
 import { useBi } from "@/lib/context";
 import BpmnProcessViewer from "@/components/charts/BpmnProcessViewer";
 import type { BpmnAnalyticsPayload } from "@/types/bi";
@@ -15,6 +15,7 @@ interface Props {
   styleConfig?: Record<string, any>;
   vizConfig?: Record<string, any>;
   visualSpec?: Record<string, any>;
+  dashboardSettings?: Record<string, any>;
   onPointClick?: (field: string, value: any) => void;
   chartInstanceRef?: React.MutableRefObject<echarts.ECharts | null>;
   widgetId?: string;
@@ -76,6 +77,7 @@ function StandardWidgetRenderer({
   styleConfig = {},
   vizConfig = {},
   visualSpec = {},
+  dashboardSettings,
   onPointClick,
   chartInstanceRef,
   bpmnAnalytics,
@@ -138,7 +140,7 @@ function StandardWidgetRenderer({
   const numFmt = styleConfig.number_format || "number";
   const decimals = Number(styleConfig.decimals ?? 0);
   const unit = styleConfig.unit || "";
-  const abbreviate = Boolean(styleConfig.abbreviate ?? preferences.abbreviate_numbers ?? false);
+  const abbreviate = resolveNumberAbbreviation(styleConfig, dashboardSettings, preferences.abbreviate_numbers);
   const palette: string[] =
     (Array.isArray(styleConfig.colors) && styleConfig.colors.length > 0
       ? styleConfig.colors
@@ -285,7 +287,9 @@ function StandardWidgetRenderer({
             >
               <div className="flex justify-between text-xs font-medium">
                 <span>{label}</span>
-                <span>{formatBIValue(actual, numFmt, decimals, unit, true)} ({pct}%)</span>
+                <span title={formatBIExactTooltip(actual, numFmt, decimals, unit)}>
+                  {formatBIValue(actual, numFmt, decimals, unit, abbreviate)} ({pct}%)
+                </span>
               </div>
               <div className="h-2.5 rounded-full bg-slate-500/20 overflow-hidden">
                 <div className="h-full rounded-full transition-all" style={{ width: `${pct}%`, background: barColor }} />
@@ -325,8 +329,11 @@ function StandardWidgetRenderer({
             >
             <div className="flex justify-between text-xs font-medium gap-2">
               <span className="truncate">{it.lbl}</span>
-              <span className="shrink-0 text-[11px]">
-                {formatBIValue(it.actual, numFmt, decimals, unit, true)} / {formatBIValue(it.tgt, numFmt, decimals, unit, true)} ({it.achievedPct}%)
+              <span
+                className="shrink-0 text-[11px]"
+                title={`${formatBIExactTooltip(it.actual, numFmt, decimals, unit)} / ${formatBIExactTooltip(it.tgt, numFmt, decimals, unit)}`}
+              >
+                {formatBIValue(it.actual, numFmt, decimals, unit, abbreviate)} / {formatBIValue(it.tgt, numFmt, decimals, unit, abbreviate)} ({it.achievedPct}%)
               </span>
             </div>
             <div className="relative h-5 rounded-md overflow-hidden flex bg-slate-500/15">
@@ -467,14 +474,18 @@ function StandardWidgetRenderer({
                       <td
                         key={cv}
                         className="px-2.5 py-1.5 text-end"
+                        title={formatBIExactTooltip(cellVal, numFmt, decimals, unit)}
                         style={{ backgroundColor: bgOpacity ? `rgba(37, 99, 235, ${bgOpacity})` : undefined }}
                       >
-                        {formatBIValue(cellVal, numFmt, decimals, unit, true)}
+                        {formatBIValue(cellVal, numFmt, decimals, unit, abbreviate)}
                       </td>
                     );
                   })}
-                  <td className="px-2.5 py-1.5 text-end font-bold">
-                    {formatBIValue(rowTotal, numFmt, decimals, unit, true)}
+                  <td
+                    className="px-2.5 py-1.5 text-end font-bold"
+                    title={formatBIExactTooltip(rowTotal, numFmt, decimals, unit)}
+                  >
+                    {formatBIValue(rowTotal, numFmt, decimals, unit, abbreviate)}
                   </td>
                 </tr>
               );
@@ -600,6 +611,7 @@ function EChartsCanvas(props: {
     props.yField, props.secField, props.palette, props.textColor, props.mutedColor,
     props.lineWidth, props.showLegend, props.showTooltip, props.dataLabels,
     props.isDark, props.isMobile, props.locale, props.styleConfig,
+    props.abbreviate, props.numFmt, props.decimals, props.unit,
   ]);
 
   useEffect(() => {
@@ -652,6 +664,13 @@ function buildEChartsOption(ctx: {
           : "axis",
         confine: true,
         textStyle: { fontFamily, fontSize: isMobile ? 11 : 12 },
+        valueFormatter: (val: any) => {
+          if (typeof val === "number") return formatBIExactTooltip(val, numFmt, decimals, unit);
+          if (Array.isArray(val)) {
+            return val.map((x) => (typeof x === "number" ? formatBIExactTooltip(x, numFmt, decimals, unit) : String(x ?? ""))).join(" | ");
+          }
+          return String(val ?? "—");
+        },
       }
     : { show: false };
 
@@ -671,7 +690,7 @@ function buildEChartsOption(ctx: {
   };
   const yAxisLabel = {
     ...axisLabel,
-    formatter: (v: number) => formatBIValue(v, "number", 0, "", true),
+    formatter: (v: number) => formatBIValue(v, numFmt, decimals, "", abbreviate),
   };
   const compactGrid = {
     left: isMobile ? 6 : 12,
@@ -1132,7 +1151,7 @@ function buildEChartsOption(ctx: {
       color: palette,
       tooltip: {
         trigger: "item",
-        formatter: (p: any) => `${p.name}: ${formatBIValue(p.value?.[2], numFmt, decimals, unit, true)}`,
+        formatter: (p: any) => `${p.name}: ${formatBIExactTooltip(p.value?.[2], numFmt, decimals, unit)}`,
       },
       grid: { left: 36, right: 20, top: 20, bottom: 28 },
       xAxis: { type: "value", name: "Longitude", min: 44, max: 62, axisLabel, splitLine },

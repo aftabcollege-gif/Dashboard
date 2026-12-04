@@ -31,9 +31,9 @@ export default function DashboardsListPage() {
         const merged = authStatus?.environment === "vercel-preview-demo" ? mergeDemoDashboardList(list) : list;
         setDashboards(merged);
       })
-      .catch(() => {});
+      .catch((err: any) => showToast(err?.message || "خطا در دریافت لیست داشبوردها"));
     apiFetch<any[]>("/datasets").then(setDatasets).catch(() => {});
-  }, [authStatus?.environment]);
+  }, [authStatus?.environment, showToast]);
 
   useEffect(() => {
     if (user) load();

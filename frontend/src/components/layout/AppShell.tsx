@@ -27,6 +27,7 @@ import {
   X,
 } from "lucide-react";
 import { apiFetch, setStoredToken } from "@/lib/api";
+import ErrorBoundary from "@/components/common/ErrorBoundary";
 import { isDemoPreviewMode } from "@/lib/demoStore";
 import { useBi } from "@/lib/context";
 import { APP_VERSION } from "@/lib/version";
@@ -487,8 +488,10 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
           { href: "/process-intelligence", label: t("processIntelligence"), icon: Workflow },
         ]
       : []),
-    ...(hasScopeAccess("form", "view") || hasScopeAccess("form", "submit")
+    ...(hasScopeAccess("form", "create") || hasScopeAccess("form", "edit")
       ? [{ href: "/forms", label: t("formsBuilder"), icon: ClipboardList }]
+      : hasScopeAccess("form", "submit") || hasScopeAccess("form", "view")
+      ? [{ href: "/forms", label: t("dataEntryForms"), icon: ClipboardList }]
       : []),
     ...(hasScopeAccess("security_log", "view")
       ? [{ href: "/security-intel", label: t("securityIntel"), icon: ShieldAlert }]
@@ -664,7 +667,9 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
               )}
             </div>
           )}
-          {children}
+          <ErrorBoundary locale={locale}>
+            {children}
+          </ErrorBoundary>
         </main>
       </div>
     </div>

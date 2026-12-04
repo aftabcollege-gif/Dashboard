@@ -60,8 +60,12 @@ export default function SettingsPage() {
   };
 
   const handleMfaSetup = async () => {
-    const res = await apiFetch<{ secret: string; provisioning_uri: string }>("/auth/mfa/setup", { method: "POST" });
-    setMfaSetup(res);
+    try {
+      const res = await apiFetch<{ secret: string; provisioning_uri: string }>("/auth/mfa/setup", { method: "POST" });
+      setMfaSetup(res);
+    } catch (err: any) {
+      showToast(err?.message || "MFA setup failed");
+    }
   };
 
   const handleMfaConfirm = async (e: React.FormEvent) => {
@@ -140,7 +144,7 @@ export default function SettingsPage() {
                   checked={preferences.abbreviate_numbers}
                   onChange={(e) => updatePreferences({ abbreviate_numbers: e.target.checked })}
                 />
-                <span>{isFa ? "خلاصه‌سازی اعداد (K / M)" : "Abbreviate Numbers (K/M)"}</span>
+                <span>{isFa ? "خلاصه‌سازی اعداد (K / M) — پیش‌فرض: نمایش دقیق" : "Abbreviate Numbers (K/M) — Default: Exact"}</span>
               </label>
             </div>
           </div>

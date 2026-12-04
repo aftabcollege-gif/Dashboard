@@ -1,13 +1,30 @@
 """Centralized Semantic Versioning & Release Continuity Metadata for NexusBI Enterprise."""
 
 APP_NAME = "Enterprise Intelligence BI Platform"
-APP_VERSION = "1.3.0"
-PREVIOUS_VERSION = "1.2.0"
-API_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
+PREVIOUS_VERSION = "1.3.0"
+API_VERSION = "1.4.0"
 RELEASE_DATE = "2026-11-16"
-SCHEMA_HEAD_TARGET = "0008_enterprise_platform_v13"
+SCHEMA_HEAD_TARGET = "0009_platform_v14_completion"
 
 RELEASE_NOTES = [
+    {
+        "version": "1.4.0",
+        "date": "2026-11-16",
+        "title_fa": "تکمیل اتصال منابع داده امنیت (۱۴ فیلد)، حالت آنلاین external_db کاوش فرآیند، یکپارچه‌سازی BPMN، فرم‌ها و سخت‌سازی خطایابی",
+        "title_en": "14-Field Security Data Source Mapping, Process Mining Online DB Mode, Full BPMN Validation & Studio, Form Lifecycle & Platform Hardening",
+        "breaking_changes": [],
+        "migrations": ["0009_platform_v14_completion (additive; preserves all existing v1.0–v1.3 data)"],
+        "upgrade_notes_fa": "ارتقای کاملاً افزایشی از نسخه ۱.۳.۰؛ جدول اتصالات منابع داده امنیت، نوع بدافزار و تاریخچه ویرایش حاشیه‌نویسی‌های تحلیلی بدون هیچ تغییر مخربی اضافه می‌شوند.",
+        "rollback_notes_fa": "بازگشت امن با اجرای `alembic downgrade 0008_enterprise_platform_v13` بدون دست‌زدن به داده‌های قبلی.",
+        "highlights_fa": [
+            "اتصال چندگانه منابع داده به هوش امنیت (دیتابیس آنلاین با پیش‌نمایش و اکسل/CSV آفلاین) با نگاشت هوشمند و دستی ۱۴ فیلد استاندارد، تفکیک شفاف آنلاین/آفلاین و حذف/بازیابی امن",
+            "پیاده‌سازی کامل حالت آنلاین (external_db) در موتور کاوش فرآیند ۱۸ شاخص با استخراج مستقیم و امن SQL خواندنی بدون بازگشت جعلی به داده پیش‌فرض",
+            "ارتقای ویرایشگر BPMN با Undo/Redo، ذخیره خودکار، پنل ویژگی‌ها، اعتبارسنجی ساختاری گراف (گره‌های دسترس‌ناپذیر، بن‌بست، گیت‌وی ناقص، حلقه بدون خروج و جریان تکراری) و انتقال مدل نمودار داشبورد به استودیو",
+            "تکمیل چرخه فرم‌های پویا شامل حذف امن فرم، جابه‌جایی ترتیب فیلدها، ویرایش ثبت‌های موجود، Lookup مستقیم از دیتابیس آنلاین و جداسازی دسترسی ثبت‌کننده",
+            "دامنه سه‌سطحی نمایش اعداد (سراسری کاربر / داشبورد / ویجت) با نمایش عدد دقیق در Tooltip، ErrorBoundary سراسری و هر ویجت و مدیریت صریح کدهای خطا و وضعیت بارگذاری",
+        ],
+    },
     {
         "version": "1.3.0",
         "date": "2026-11-16",

@@ -43,6 +43,37 @@ export const CHART_REGISTRY: ChartTypeMeta[] = [
   { id: "matrix", label: "Matrix", labelFa: "جدول ماتریسی", category: "KPI & Table", requiresSeries: true },
 ];
 
+export type NumberDisplayMode = "inherit" | "exact" | "abbreviate";
+
+export function resolveNumberAbbreviation(
+  widgetStyle?: Record<string, any> | null,
+  dashboardSettings?: Record<string, any> | null,
+  userPrefAbbreviate?: boolean | null
+): boolean {
+  const wMode = widgetStyle?.abbreviate_mode as NumberDisplayMode | undefined;
+  if (wMode === "exact") return false;
+  if (wMode === "abbreviate") return true;
+  if (typeof widgetStyle?.abbreviate === "boolean") {
+    return widgetStyle.abbreviate;
+  }
+  const dMode = dashboardSettings?.number_display_mode as NumberDisplayMode | undefined;
+  if (dMode === "exact") return false;
+  if (dMode === "abbreviate") return true;
+  if (typeof dashboardSettings?.abbreviate_numbers === "boolean") {
+    return dashboardSettings.abbreviate_numbers;
+  }
+  return Boolean(userPrefAbbreviate ?? false);
+}
+
+export function formatBIExactTooltip(
+  raw: any,
+  fmt: string = "number",
+  decimals: number = 0,
+  unit: string = ""
+): string {
+  return formatBIValue(raw, fmt, decimals, unit, false);
+}
+
 export function formatBIValue(
   raw: any,
   fmt: string = "number",
@@ -54,6 +85,10 @@ export function formatBIValue(
   const num = Number(raw);
   if (Number.isNaN(num)) return String(raw);
 
+  if (abbreviate && Math.abs(num) >= 1_000_000_000) {
+    const val = (num / 1_000_000_000).toFixed(Math.max(1, decimals));
+    return fmt === "currency" ? `$${val}B` : `${val}B ${unit}`.trim();
+  }
   if (abbreviate && Math.abs(num) >= 1_000_000) {
     const val = (num / 1_000_000).toFixed(Math.max(1, decimals));
     return fmt === "currency" ? `$${val}M` : `${val}M ${unit}`.trim();

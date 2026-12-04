@@ -211,6 +211,7 @@ export default function BpmnProcessViewer({
   const [layoutDirty, setLayoutDirty] = useState<boolean>(false);
   const [savingLayout, setSavingLayout] = useState<boolean>(false);
   const [exportingDrill, setExportingDrill] = useState<boolean>(false);
+  const [openingStudio, setOpeningStudio] = useState<boolean>(false);
 
   // Bottleneck formula editor state
   const [ruleName, setRuleName] = useState<string>("فرمول سفارشی گلوگاه");
@@ -304,6 +305,47 @@ export default function BpmnProcessViewer({
       }),
     };
   }, [rawGraph, customPositions]);
+
+  const handleOpenInStudio = async () => {
+    setOpeningStudio(true);
+    try {
+      const res = await apiFetch<{ process: { id: string } }>("/processes/import-from-graph", {
+        method: "POST",
+        body: JSON.stringify({
+          name: graph.processName || (isFa ? "فرآیند استخراج‌شده از داشبورد" : "Imported Dashboard Process"),
+          bpmn_xml: bpmnConfig.bpmn_xml || undefined,
+          nodes: graph.nodes.map((n) => ({
+            id: n.id,
+            label: n.label,
+            type: n.type === "task" ? "userTask" : n.type,
+            x: n.x,
+            y: n.y,
+          })),
+          flows: graph.edges.map((e) => ({
+            source: e.source,
+            target: e.target,
+            label: e.label || "",
+          })),
+          linked_dataset_id: datasetId || undefined,
+          column_mapping: {
+            activity: mapping.step_field,
+            case_id: mapping.request_id_field || "request_id",
+            wait_hours: mapping.wait_field || "wait_hours",
+            sla_hours: mapping.sla_field || "sla_hours",
+            actor: mapping.assignee_field || "assignee_name",
+            status: mapping.status_field || "status",
+          },
+        }),
+      });
+      if (typeof window !== "undefined" && res?.process?.id) {
+        window.location.href = `/process-studio?processId=${encodeURIComponent(res.process.id)}`;
+      }
+    } catch (err: any) {
+      showToast(err?.message || (isFa ? "خطا در ارسال مدل به استودیو BPMN" : "Failed to open in BPMN Studio"));
+    } finally {
+      setOpeningStudio(false);
+    }
+  };
 
   const handleSaveLayout = async (reset: boolean = false) => {
     if (!datasetId) return;
@@ -1210,6 +1252,19 @@ export default function BpmnProcessViewer({
               <option value="max_wait">{isFa ? "بر اساس حداکثر زمان انتظار" : "Max Wait Time"}</option>
               <option value="pending_count">{isFa ? "بر اساس تعداد در کارتابل" : "Pending Count"}</option>
             </select>
+          )}
+
+          {!publicShareToken && (
+            <button
+              type="button"
+              disabled={openingStudio}
+              onClick={handleOpenInStudio}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-blue-500/40 text-blue-600 dark:text-blue-400 text-[11px] font-semibold hover:bg-blue-500/10 disabled:opacity-50"
+              title={isFa ? "ساخت/تکمیل مدل رسمی BPMN 2.0 از همین جریان در استودیو" : "Open & edit this process in BPMN Studio"}
+            >
+              <GitBranch className="w-3.5 h-3.5" />
+              {openingStudio ? "..." : isFa ? "ویرایش در استودیو BPMN" : "Open in BPMN Studio"}
+            </button>
           )}
 
           {datasetId && !publicShareToken && (

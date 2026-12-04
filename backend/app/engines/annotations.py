@@ -149,3 +149,85 @@ def revert_annotation_layer(
         details={"domain": layer.domain, "target_ref_id": layer.target_ref_id, "reason": revert_reason},
     )
     return layer
+
+
+def update_annotation_layer(
+    db: Session,
+    *,
+    layer: AnalyticalAnnotationLayer,
+    title: Optional[str] = None,
+    layer_type: Optional[str] = None,
+    payload: Optional[dict[str, Any]] = None,
+    reason: str = "",
+    impact_preview_json: Optional[dict[str, Any]] = None,
+    user_id: str,
+    username: str,
+) -> AnalyticalAnnotationLayer:
+    """Non-destructively edit an annotation by superseding the prior version & linking version_number + 1."""
+    if layer.status != "active":
+        raise ValueError("فقط لایه‌های تحلیلی فعال قابل ویرایش هستند.")
+    if layer_type is not None and layer_type not in VALID_LAYER_TYPES:
+        raise ValueError(f"نوع لایه نامعتبر است: {layer_type}")
+    clean_reason = (reason or "").strip()
+    if len(clean_reason) < 3:
+        raise ValueError("ثبت دلیل تغییر تحلیلی (حداقل ۳ کاراکتر) الزامی است.")
+
+    max_ver = (
+        db.query(AnalyticalAnnotationLayer)
+        .filter(
+            AnalyticalAnnotationLayer.organization_id == layer.organization_id,
+            AnalyticalAnnotationLayer.domain == layer.domain,
+            AnalyticalAnnotationLayer.target_ref_id == layer.target_ref_id,
+        )
+        .order_by(AnalyticalAnnotationLayer.version_number.desc())
+        .first()
+    )
+    next_ver = (max_ver.version_number if max_ver else layer.version_number) + 1
+
+    prev_snapshot = {
+        "title": layer.title,
+        "layer_type": layer.layer_type,
+        "payload": layer.payload_json,
+    }
+    layer.status = "superseded"
+
+    new_payload = payload if payload is not None else dict(layer.payload_json or {})
+    new_layer = AnalyticalAnnotationLayer(
+        organization_id=layer.organization_id,
+        domain=layer.domain,
+        target_ref_id=layer.target_ref_id,
+        layer_type=layer_type or layer.layer_type,
+        version_number=next_ver,
+        status="active",
+        title=(title.strip() if title is not None else layer.title),
+        payload_json=new_payload,
+        is_approved_causation=False,
+        approval_evidence="",
+        reason=clean_reason,
+        before_json=prev_snapshot,
+        after_json={
+            "title": (title.strip() if title is not None else layer.title),
+            "layer_type": layer_type or layer.layer_type,
+            "payload": new_payload,
+        },
+        impact_preview_json=impact_preview_json if impact_preview_json is not None else (layer.impact_preview_json or {}),
+        parent_annotation_id=layer.id,
+        created_by=user_id,
+    )
+    db.add(new_layer)
+    db.commit()
+    db.refresh(new_layer)
+
+    record_audit(
+        db,
+        layer.organization_id,
+        "analytical_annotation_updated",
+        "analytical_annotation_layer",
+        resource_id=new_layer.id,
+        user_id=user_id,
+        username=username,
+        before_state=prev_snapshot,
+        after_state=new_layer.after_json,
+        details={"parent_annotation_id": layer.id, "version_number": next_ver, "reason": clean_reason},
+    )
+    return new_layer

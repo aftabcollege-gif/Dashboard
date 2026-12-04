@@ -46,7 +46,7 @@ export default function QueryBuilderPage() {
     apiFetch("/datasets").then((ds) => {
       setDatasets(ds);
       if (ds[0] && !selectedDsId) setSelectedDsId(ds[0].id);
-    }).catch(() => {});
+    }).catch((err: any) => showToast(err?.message || "خطا در بارگذاری دیتاست‌ها"));
     apiFetch("/dashboards").then((d) => {
       setDashboards(d);
       if (d[0] && !targetDashId) setTargetDashId(d[0].id);

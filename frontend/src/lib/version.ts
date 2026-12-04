@@ -1,7 +1,7 @@
-export const APP_VERSION = "1.3.0";
-export const PREVIOUS_VERSION = "1.2.0";
+export const APP_VERSION = "1.4.0";
+export const PREVIOUS_VERSION = "1.3.0";
 export const RELEASE_DATE = "2026-11-16";
-export const SCHEMA_VERSION = "0008_enterprise_platform_v13";
+export const SCHEMA_VERSION = "0009_platform_v14_completion";
 
 export interface ReleaseNoteEntry {
   version: string;
@@ -16,6 +16,25 @@ export interface ReleaseNoteEntry {
 }
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
+  {
+    version: "1.4.0",
+    date: "2026-11-16",
+    titleFa: "اتصال ۱۴فیلدی منابع داده امنیت، حالت آنلاین external_db کاوش فرآیند، اعتبارسنجی ساختاری BPMN و سخت‌سازی خطایابی",
+    titleEn: "14-Field Security Data Source Mapping, Process Mining Online DB Mode, Full BPMN Validation & Studio, Form Lifecycle & Hardening",
+    migrations: ["0009_platform_v14_completion (افزایشی بدون حذف داده و سازگار با نسخه ۱.۳.۰)"],
+    breakingChanges: [],
+    upgradeNotesFa:
+      "ارتقای افزایشی مستقیم روی نسخه ۱.۳.۰؛ جدول اتصالات منابع داده امنیت، فیلد نوع بدافزار و تاریخچه زنجیره‌ای حاشیه‌نویسی اضافه می‌شوند.",
+    rollbackNotesFa:
+      "در صورت نیاز به بازگشت، اجرای `alembic downgrade 0008_enterprise_platform_v13` بدون حذف داده‌های قبلی انجام می‌شود.",
+    highlightsFa: [
+      "اتصال همزمان چندین منبع داده آنلاین (PostgreSQL/MySQL/SQLite) و آفلاین (Excel/CSV) به هوش امنیت با نگاشت هوشمند+دستی ۱۴ فیلد استاندارد و بازبینی ردیف‌های قرنطینه",
+      "پیاده‌سازی واقعی حالت آنلاین (external_db) در موتور کاوش فرآیند با کوئری خواندنی امن و عدم بازگشت خاموش به داده جعلی",
+      "افزودن Undo/Redo، پنل ویژگی‌ها، Autosave، اعتبارسنجی دقیق گراف BPMN و دکمه انتقال به استودیو روی نمودارهای داشبورد",
+      "تکمیل حذف فرم، جابه‌جایی فیلدها، ویرایش ثبت‌های فرم و Lookup مستقیم از دیتابیس آنلاین",
+      "کنترل سه‌سطحی نمایش اعداد (کاربر / داشبورد / ویجت) با عدد دقیق در Tooltip و ErrorBoundary مقاوم در کل داشبورد و صفحات",
+    ],
+  },
   {
     version: "1.3.0",
     date: "2026-11-16",

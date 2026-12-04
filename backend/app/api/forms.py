@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import enforce_permission, get_client_ip, get_current_user
 from app.config import settings
+from app.core.permissions import permission_resolver
 from app.core.validation import validate_form_submission_payload
 from app.database import get_db
 from app.engines.export_engine import export_to_csv_bytes, export_to_excel_bytes
@@ -23,6 +24,7 @@ from app.engines.forms_engine import (
     clone_form_version_to_draft,
     create_form_with_version,
     lookup_dataset_options,
+    lookup_external_datasource_options,
     publish_form_version,
     record_form_audit,
     save_form_attachment,
@@ -77,7 +79,7 @@ class PublishFormRequest(BaseModel):
 class FormPermissionRuleInput(BaseModel):
     subject_type: str = Field(..., pattern="^(user|role|group|org_unit)$")
     subject_id: str = Field(..., min_length=1, max_length=120)
-    action: str = Field(..., pattern="^(view|edit|publish|submit|view_submissions|edit_submission|delete_submission|export|manage_permissions)$")
+    action: str = Field(..., pattern="^(view|edit|delete|publish|submit|view_submissions|edit_submission|delete_submission|export|manage_permissions)$")
     effect: str = Field(default="allow", pattern="^(allow|deny)$")
     row_scope: str = Field(default="own_only", pattern="^(own_only|org_unit|all)$")
 
@@ -181,7 +183,10 @@ def _serialize_version_detail(db: Session, form: FormDefinition, ver: Optional[F
 
 @router.get("")
 def list_forms(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    enforce_permission(db, user, "form", "*", "view")
+    can_any_global = any(
+        permission_resolver.resolve(db, user, "form", "*", act).allowed
+        for act in ("view", "submit", "create", "edit", "view_submissions")
+    )
     forms = (
         db.query(FormDefinition)
         .filter(
@@ -199,7 +204,11 @@ def list_forms(user: User = Depends(get_current_user), db: Session = Depends(get
             continue
         can_view_subs, sub_scope = check_form_acl(db, user, fm, "view_submissions")
         can_edit, _ = check_form_acl(db, user, fm, "edit")
+        can_delete, _ = check_form_acl(db, user, fm, "delete")
         can_publish, _ = check_form_acl(db, user, fm, "publish")
+        can_edit_sub, _ = check_form_acl(db, user, fm, "edit_submission")
+        can_del_sub, _ = check_form_acl(db, user, fm, "delete_submission")
+        can_export, _ = check_form_acl(db, user, fm, "export")
         sub_count = (
             db.query(FormSubmission)
             .filter(FormSubmission.form_id == fm.id, FormSubmission.is_deleted == False, FormSubmission.status == "submitted")
@@ -227,11 +236,17 @@ def list_forms(user: User = Depends(get_current_user), db: Session = Depends(get
                     "can_view_submissions": can_view_subs,
                     "submission_scope": sub_scope,
                     "can_edit": can_edit,
+                    "can_delete": can_delete,
                     "can_publish": can_publish,
+                    "can_edit_submission": can_edit_sub,
+                    "can_delete_submission": can_del_sub,
+                    "can_export": can_export,
                 },
                 "updated_at": fm.updated_at,
             }
         )
+    if not can_any_global and not out:
+        enforce_permission(db, user, "form", "*", "view")
     return out
 
 
@@ -287,7 +302,11 @@ def get_form_detail(
 
     can_view_subs, sub_scope = check_form_acl(db, user, fm, "view_submissions")
     can_edit, _ = check_form_acl(db, user, fm, "edit")
+    can_delete, _ = check_form_acl(db, user, fm, "delete")
     can_publish, _ = check_form_acl(db, user, fm, "publish")
+    can_edit_sub, _ = check_form_acl(db, user, fm, "edit_submission")
+    can_del_sub, _ = check_form_acl(db, user, fm, "delete_submission")
+    can_export, _ = check_form_acl(db, user, fm, "export")
     can_manage_perms, _ = check_form_acl(db, user, fm, "manage_permissions")
 
     versions = (
@@ -332,11 +351,41 @@ def get_form_detail(
             "can_view_submissions": can_view_subs,
             "submission_scope": sub_scope,
             "can_edit": can_edit,
+            "can_delete": can_delete,
             "can_publish": can_publish,
+            "can_edit_submission": can_edit_sub,
+            "can_delete_submission": can_del_sub,
+            "can_export": can_export,
             "can_manage_permissions": can_manage_perms,
         },
         **schema_detail,
     }
+
+
+@router.delete("/{form_id}")
+def delete_form(
+    form_id: str,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    fm = _get_org_form(db, user.organization_id, form_id)
+    ok, _ = check_form_acl(db, user, fm, "delete")
+    if not ok:
+        raise HTTPException(status_code=403, detail="مجوز حذف این فرم را ندارید.")
+    fm.is_deleted = True
+    fm.deleted_at = datetime.now(timezone.utc)
+    db.commit()
+    record_form_audit(
+        db,
+        organization_id=user.organization_id,
+        action="form_deleted",
+        form_id=fm.id,
+        user=user,
+        before={"title": fm.title, "slug": fm.slug},
+        ip_address=get_client_ip(request),
+    )
+    return {"deleted": True, "form_id": fm.id}
 
 
 @router.put("/{form_id}/draft")
@@ -565,10 +614,31 @@ def lookup_form_field_options(
     if not fld or fld.field_type != "lookup_dataset":
         return []
     cfg = dict(fld.lookup_config_json or {})
-    ds_id = str(cfg.get("dataset_id") or "")
+    source_type = str(cfg.get("source_type") or ("data_source" if cfg.get("data_source_id") else "dataset"))
     label_col = str(cfg.get("label_column") or "")
     value_col = str(cfg.get("value_column") or label_col)
-    if not ds_id or not label_col:
+    if not label_col:
+        return []
+    if source_type == "data_source":
+        ds_src_id = str(cfg.get("data_source_id") or "")
+        if not ds_src_id:
+            return []
+        try:
+            return lookup_external_datasource_options(
+                db,
+                user=user,
+                data_source_id=ds_src_id,
+                table_name=str(cfg.get("table_name") or ""),
+                sql_query=str(cfg.get("sql_query") or ""),
+                label_col=label_col,
+                value_col=value_col,
+                search=q,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"خطا در دریافت گزینه‌ها از پایگاه‌داده آنلاین: {exc}")
+
+    ds_id = str(cfg.get("dataset_id") or "")
+    if not ds_id:
         return []
     return lookup_dataset_options(
         db,

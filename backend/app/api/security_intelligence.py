@@ -7,17 +7,23 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import enforce_permission, get_client_ip, get_current_user
 from app.core.audit import record_audit
-from app.core.tenant import get_dataset_for_org
+from app.core.tenant import get_data_source_for_org, get_dataset_for_org
 from app.database import get_db
+from app.engines.connectors import validate_readonly_sql
 from app.engines.security_classifier import THREAT_CATEGORIES
 from app.engines.security_intelligence import (
     SECURITY_CONNECTOR_CATALOG,
+    STANDARD_SECURITY_14_FIELDS,
     classify_security_dataset,
     enforce_collector_retention,
     evaluate_security_alerts,
     get_security_overview,
     ingest_security_batch,
+    inspect_security_source,
+    list_available_security_sources,
     query_security_events_page,
+    suggest_security_field_mapping,
+    sync_security_source_connection,
     triage_security_alert,
     update_incident_lifecycle,
 )
@@ -28,6 +34,7 @@ from app.models.intelligence import (
     SecurityAssetExposure,
     SecurityClassificationRule,
     SecurityCollector,
+    SecurityDataSourceConnection,
     SecurityIncident,
     SecurityUnparsedEvent,
     SecurityVulnerability,
@@ -784,3 +791,358 @@ def update_exposure_status(
     row.remediation_status = body.remediation_status
     db.commit()
     return {"id": row.id, "remediation_status": row.remediation_status}
+
+
+class SourceInspectBody(BaseModel):
+    source_mode: str = Field(..., pattern="^(online_db|offline_dataset)$")
+    data_source_id: Optional[str] = None
+    dataset_id: Optional[str] = None
+    table_or_view: str = ""
+    sql_query: str = ""
+    preview_limit: int = Field(25, ge=1, le=100)
+
+
+class SourceConnectionCreateBody(BaseModel):
+    name: str = Field(..., min_length=2, max_length=200)
+    source_mode: str = Field(..., pattern="^(online_db|offline_dataset)$")
+    source_category: str = Field(default="database", pattern="^(database|excel_csv|siem|firewall|antivirus|api|other)$")
+    data_source_id: Optional[str] = None
+    dataset_id: Optional[str] = None
+    table_or_view: str = ""
+    sql_query: str = ""
+    sheet_name: str = ""
+    field_mapping: dict[str, str] = Field(default_factory=dict)
+    mapping_confidence: dict[str, float] = Field(default_factory=dict)
+    is_active: bool = True
+
+
+class SourceConnectionUpdateBody(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=2, max_length=200)
+    source_category: Optional[str] = Field(default=None, pattern="^(database|excel_csv|siem|firewall|antivirus|api|other)$")
+    table_or_view: Optional[str] = None
+    sql_query: Optional[str] = None
+    sheet_name: Optional[str] = None
+    field_mapping: Optional[dict[str, str]] = None
+    mapping_confidence: Optional[dict[str, float]] = None
+    is_active: Optional[bool] = None
+
+
+def _serialize_source_connection(c: SecurityDataSourceConnection) -> dict[str, Any]:
+    return {
+        "id": c.id,
+        "name": c.name,
+        "source_mode": c.source_mode,
+        "source_category": c.source_category,
+        "data_source_id": c.data_source_id,
+        "dataset_id": c.dataset_id,
+        "table_or_view": c.table_or_view,
+        "sql_query": c.sql_query,
+        "sheet_name": c.sheet_name,
+        "field_mapping": c.field_mapping_json or {},
+        "mapping_confidence": c.mapping_confidence_json or {},
+        "provenance": c.provenance_json or {},
+        "status": c.status,
+        "is_active": c.is_active,
+        "is_deleted": c.is_deleted,
+        "deleted_at": c.deleted_at.isoformat() if c.deleted_at else None,
+        "last_synced_at": c.last_synced_at.isoformat() if c.last_synced_at else None,
+        "last_synced_count": c.last_synced_count,
+        "last_error": c.last_error,
+        "created_at": c.created_at.isoformat() if c.created_at else None,
+        "updated_at": c.updated_at.isoformat() if c.updated_at else None,
+    }
+
+
+@router.get("/field-schema")
+def get_security_field_schema(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    enforce_permission(db, user, "security_log", "*", "view")
+    return {
+        "standard_fields": STANDARD_SECURITY_14_FIELDS,
+        "total_fields": len(STANDARD_SECURITY_14_FIELDS),
+    }
+
+
+@router.get("/available-sources")
+def get_available_security_sources(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    enforce_permission(db, user, "security_log", "*", "view")
+    return list_available_security_sources(db, user)
+
+
+@router.post("/source-connections/inspect")
+def inspect_security_data_source(
+    body: SourceInspectBody,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    enforce_permission(db, user, "security_log", "*", "ingest")
+    try:
+        return inspect_security_source(
+            db,
+            user,
+            source_mode=body.source_mode,
+            data_source_id=body.data_source_id,
+            dataset_id=body.dataset_id,
+            table_or_view=body.table_or_view,
+            sql_query=body.sql_query,
+            preview_limit=body.preview_limit,
+        )
+    except PermissionError as pe:
+        raise HTTPException(status_code=403, detail=str(pe))
+    except ValueError as ve:
+        raise HTTPException(status_code=422, detail=str(ve))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"خطا در بازرسی منبع داده: {exc}")
+
+
+@router.get("/source-connections")
+def list_security_source_connections(
+    include_deleted: bool = False,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    enforce_permission(db, user, "security_log", "*", "view")
+    q = db.query(SecurityDataSourceConnection).filter(
+        SecurityDataSourceConnection.organization_id == user.organization_id
+    )
+    if not include_deleted:
+        q = q.filter(SecurityDataSourceConnection.is_deleted == False)
+    rows = q.order_by(SecurityDataSourceConnection.updated_at.desc()).all()
+    return [_serialize_source_connection(c) for c in rows]
+
+
+@router.post("/source-connections")
+def create_security_source_connection(
+    body: SourceConnectionCreateBody,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    enforce_permission(db, user, "security_log", "*", "ingest", ip_address=get_client_ip(request))
+    if body.source_mode == "online_db":
+        if not body.data_source_id:
+            raise HTTPException(status_code=422, detail="برای حالت آنلاین انتخاب DataSource الزامی است.")
+        src = get_data_source_for_org(db, body.data_source_id, user.organization_id)
+        enforce_permission(db, user, "data_source", src.id, "view")
+        if (body.sql_query or "").strip():
+            st = (src.source_type or "").lower()
+            dialect = (
+                "sqlite" if st == "sqlite"
+                else "postgres" if st == "postgresql"
+                else "mysql" if st in ("mysql", "mariadb")
+                else "duckdb"
+            )
+            try:
+                validate_readonly_sql(body.sql_query.strip(), dialect=dialect)
+            except Exception as exc:
+                raise HTTPException(status_code=422, detail=f"کوئری فقط باید خواندنی (SELECT) باشد: {exc}")
+    else:
+        if not body.dataset_id:
+            raise HTTPException(status_code=422, detail="برای حالت آفلاین انتخاب دیتاست الزامی است.")
+        ds = get_dataset_for_org(db, body.dataset_id, user.organization_id)
+        enforce_permission(db, user, "dataset", ds.id, "view")
+
+    if not body.field_mapping.get("timestamp"):
+        raise HTTPException(status_code=422, detail="نگاشت فیلد اجباری «زمان رویداد (timestamp)» الزامی است.")
+
+    valid_keys = {f["key"] for f in STANDARD_SECURITY_14_FIELDS}
+    clean_map = {k: str(v).strip() for k, v in body.field_mapping.items() if k in valid_keys and str(v).strip()}
+    clean_conf = {k: float(v) for k, v in body.mapping_confidence.items() if k in valid_keys}
+
+    conn = SecurityDataSourceConnection(
+        organization_id=user.organization_id,
+        name=body.name.strip(),
+        source_mode=body.source_mode,
+        source_category=body.source_category,
+        data_source_id=body.data_source_id if body.source_mode == "online_db" else None,
+        dataset_id=body.dataset_id if body.source_mode == "offline_dataset" else None,
+        table_or_view=body.table_or_view.strip(),
+        sql_query=body.sql_query.strip(),
+        sheet_name=body.sheet_name.strip(),
+        field_mapping_json=clean_map,
+        mapping_confidence_json=clean_conf,
+        provenance_json={"source_mode": body.source_mode, "source_category": body.source_category},
+        status="configured",
+        is_active=body.is_active,
+        created_by=user.id,
+    )
+    db.add(conn)
+    db.commit()
+    db.refresh(conn)
+    record_audit(
+        db, user.organization_id, "security_source_connection_created", "security_data_source_connection",
+        resource_id=conn.id, user_id=user.id, username=user.username, ip_address=get_client_ip(request),
+        details={"source_mode": conn.source_mode, "mapped_fields": len(clean_map)},
+    )
+    return _serialize_source_connection(conn)
+
+
+@router.put("/source-connections/{conn_id}")
+def update_security_source_connection(
+    conn_id: str,
+    body: SourceConnectionUpdateBody,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    enforce_permission(db, user, "security_log", "*", "ingest", ip_address=get_client_ip(request))
+    conn = (
+        db.query(SecurityDataSourceConnection)
+        .filter(
+            SecurityDataSourceConnection.id == conn_id,
+            SecurityDataSourceConnection.organization_id == user.organization_id,
+        )
+        .first()
+    )
+    if not conn or conn.is_deleted:
+        raise HTTPException(status_code=404, detail="اتصال منبع داده امنیتی یافت نشد.")
+
+    before_state = {"name": conn.name, "field_mapping": conn.field_mapping_json, "is_active": conn.is_active}
+    if body.name is not None:
+        conn.name = body.name.strip()
+    if body.source_category is not None:
+        conn.source_category = body.source_category
+    if body.table_or_view is not None:
+        conn.table_or_view = body.table_or_view.strip()
+    if body.sql_query is not None:
+        if body.sql_query.strip() and conn.source_mode == "online_db" and conn.data_source_id:
+            src = get_data_source_for_org(db, conn.data_source_id, user.organization_id)
+            st = (src.source_type or "").lower()
+            dialect = (
+                "sqlite" if st == "sqlite"
+                else "postgres" if st == "postgresql"
+                else "mysql" if st in ("mysql", "mariadb")
+                else "duckdb"
+            )
+            try:
+                validate_readonly_sql(body.sql_query.strip(), dialect=dialect)
+            except Exception as exc:
+                raise HTTPException(status_code=422, detail=f"کوئری فقط باید خواندنی باشد: {exc}")
+        conn.sql_query = body.sql_query.strip()
+    if body.sheet_name is not None:
+        conn.sheet_name = body.sheet_name.strip()
+    if body.field_mapping is not None:
+        if not body.field_mapping.get("timestamp"):
+            raise HTTPException(status_code=422, detail="فیلد اجباری timestamp قابل حذف نیست.")
+        valid_keys = {f["key"] for f in STANDARD_SECURITY_14_FIELDS}
+        conn.field_mapping_json = {
+            k: str(v).strip() for k, v in body.field_mapping.items() if k in valid_keys and str(v).strip()
+        }
+    if body.mapping_confidence is not None:
+        valid_keys = {f["key"] for f in STANDARD_SECURITY_14_FIELDS}
+        conn.mapping_confidence_json = {
+            k: float(v) for k, v in body.mapping_confidence.items() if k in valid_keys
+        }
+    if body.is_active is not None:
+        conn.is_active = body.is_active
+
+    db.commit()
+    db.refresh(conn)
+    after_state = {"name": conn.name, "field_mapping": conn.field_mapping_json, "is_active": conn.is_active}
+    record_audit(
+        db, user.organization_id, "security_source_connection_updated", "security_data_source_connection",
+        resource_id=conn.id, user_id=user.id, username=user.username, ip_address=get_client_ip(request),
+        before_state=before_state, after_state=after_state,
+    )
+    return _serialize_source_connection(conn)
+
+
+@router.delete("/source-connections/{conn_id}")
+def soft_delete_security_source_connection(
+    conn_id: str,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    enforce_permission(db, user, "security_log", "*", "ingest", ip_address=get_client_ip(request))
+    conn = (
+        db.query(SecurityDataSourceConnection)
+        .filter(
+            SecurityDataSourceConnection.id == conn_id,
+            SecurityDataSourceConnection.organization_id == user.organization_id,
+        )
+        .first()
+    )
+    if not conn or conn.is_deleted:
+        raise HTTPException(status_code=404, detail="اتصال منبع داده امنیتی یافت نشد.")
+    conn.is_deleted = True
+    conn.is_active = False
+    conn.deleted_at = datetime.now(timezone.utc)
+    conn.status = "disabled"
+    db.commit()
+    record_audit(
+        db, user.organization_id, "security_source_connection_deleted", "security_data_source_connection",
+        resource_id=conn.id, user_id=user.id, username=user.username, ip_address=get_client_ip(request),
+        details={"name": conn.name, "soft_delete": True},
+    )
+    return {"id": conn.id, "is_deleted": True, "status": "deleted"}
+
+
+@router.post("/source-connections/{conn_id}/restore")
+def restore_security_source_connection(
+    conn_id: str,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    enforce_permission(db, user, "security_log", "*", "ingest", ip_address=get_client_ip(request))
+    conn = (
+        db.query(SecurityDataSourceConnection)
+        .filter(
+            SecurityDataSourceConnection.id == conn_id,
+            SecurityDataSourceConnection.organization_id == user.organization_id,
+        )
+        .first()
+    )
+    if not conn:
+        raise HTTPException(status_code=404, detail="اتصال منبع داده امنیتی یافت نشد.")
+    conn.is_deleted = False
+    conn.is_active = True
+    conn.deleted_at = None
+    conn.status = "configured"
+    db.commit()
+    db.refresh(conn)
+    record_audit(
+        db, user.organization_id, "security_source_connection_restored", "security_data_source_connection",
+        resource_id=conn.id, user_id=user.id, username=user.username, ip_address=get_client_ip(request),
+    )
+    return _serialize_source_connection(conn)
+
+
+@router.post("/source-connections/{conn_id}/sync")
+def sync_security_source_connection_endpoint(
+    conn_id: str,
+    request: Request,
+    max_rows: int = Query(5000, ge=1, le=25000),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    enforce_permission(db, user, "security_log", "*", "ingest", ip_address=get_client_ip(request))
+    conn = (
+        db.query(SecurityDataSourceConnection)
+        .filter(
+            SecurityDataSourceConnection.id == conn_id,
+            SecurityDataSourceConnection.organization_id == user.organization_id,
+            SecurityDataSourceConnection.is_deleted == False,
+        )
+        .first()
+    )
+    if not conn:
+        raise HTTPException(status_code=404, detail="اتصال منبع داده امنیتی یافت نشد.")
+    try:
+        res = sync_security_source_connection(db, user, conn, max_rows=max_rows)
+    except PermissionError as pe:
+        raise HTTPException(status_code=403, detail=str(pe))
+    except ValueError as ve:
+        raise HTTPException(status_code=422, detail=str(ve))
+    record_audit(
+        db, user.organization_id, "security_source_connection_synced", "security_data_source_connection",
+        resource_id=conn.id, user_id=user.id, username=user.username, ip_address=get_client_ip(request),
+        details={
+            "source_mode": res["source_mode"],
+            "ingested": res["ingested"],
+            "deduplicated": res["deduplicated"],
+            "unparsed_quarantined": res["unparsed_quarantined"],
+        },
+    )
+    return res
+

@@ -31,6 +31,7 @@ import {
   X,
 } from "lucide-react";
 import Link from "next/link";
+import ErrorBoundary from "@/components/common/ErrorBoundary";
 import WidgetRenderer from "@/components/charts/WidgetRenderer";
 import GlobalFilterBar from "@/components/dashboard/GlobalFilterBar";
 import PropertiesPanel from "@/components/dashboard/PropertiesPanel";
@@ -60,6 +61,7 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
   const { locale, t, authStatus, themes, applyThemeTokens, showToast } = useBi();
 
   const [dash, setDash] = useState<DashboardDetail | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [allDashboards, setAllDashboards] = useState<{ id: string; title: string; is_template?: boolean }[]>([]);
   const [datasets, setDatasets] = useState<DatasetInfo[]>([]);
   const [activePageId, setActivePageId] = useState<string>("");
@@ -161,6 +163,7 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
   const workspaceDomRef = useRef<HTMLDivElement>(null);
 
   const loadDashboard = useCallback(async () => {
+    setLoadError(null);
     try {
       const localCreated = getDemoCreatedDashboards().find((x) => x.id === dashboardId) || null;
       const [d, dsList, savedState, dashList, namedLayoutList] = await Promise.all([
@@ -205,7 +208,9 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
       }
       if (dsList.length > 0 && !newWDs) setNewWDs(dsList[0].id);
     } catch (err: any) {
-      showToast(err.message);
+      const msg = err?.message || (locale === "fa" ? "خطا در بارگذاری داشبورد" : "Failed to load dashboard");
+      setLoadError(msg);
+      showToast(msg);
     }
   }, [dashboardId]);
 
@@ -924,6 +929,36 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
     a.click();
   };
 
+  if (loadError && !dash) {
+    return (
+      <div className="p-8 flex flex-col items-center justify-center gap-3 text-center">
+        <div className="bi-card max-w-md w-full p-6 space-y-3 border border-red-500/30">
+          <div className="text-sm font-bold text-red-500">
+            {locale === "fa" ? "خطا در بارگذاری داشبورد" : "Dashboard Load Error"}
+          </div>
+          <p className="text-xs" style={{ color: "var(--bi-muted)" }}>{loadError}</p>
+          <div className="flex items-center justify-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => loadDashboard()}
+              className="px-4 py-1.5 rounded-lg text-xs font-semibold text-white"
+              style={{ background: "var(--bi-primary)" }}
+            >
+              {locale === "fa" ? "تلاش مجدد" : "Retry"}
+            </button>
+            <Link
+              href="/dashboards"
+              className="px-4 py-1.5 rounded-lg border text-xs font-semibold"
+              style={{ borderColor: "var(--bi-border)" }}
+            >
+              {locale === "fa" ? "بازگشت به فهرست" : "Back to Dashboards"}
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (!dash) {
     return <div className="p-8 text-sm opacity-70">{locale === "fa" ? "در حال بارگذاری داشبورد..." : "Loading Dashboard Workspace..."}</div>;
   }
@@ -1127,7 +1162,9 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
                     apiFetch(`/dashboards/widgets/${w.id}/switch-chart`, {
                       method: "POST",
                       body: JSON.stringify({ target_chart_type: nextChart }),
-                    }).catch(() => {});
+                    }).catch((err: any) => {
+                      showToast(err?.message || (locale === "fa" ? "تغییر موقت است و در سرور ذخیره نشد" : "Temporary switch failed to persist"));
+                    });
                   }
                   showToast(locale === "fa" ? `ویجت به ${nextChart} تبدیل شد` : `Widget converted to ${nextChart}`);
                 }}
@@ -1224,28 +1261,47 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
 
         {/* Widget Body */}
         <div className={`flex-1 min-h-0 ${isCompactMetric ? "px-2.5 py-2" : "p-2.5 sm:p-3"}`}>
-          {wd?.error ? (
-            <div className="h-full flex items-center justify-center text-xs text-red-500 text-center p-2">
-              {wd.error}
-            </div>
-          ) : (
-            <WidgetRenderer
-              chartType={effType}
-              columns={wd?.columns || []}
-              rows={wd?.rows || []}
-              styleConfig={customStyle}
-              vizConfig={w.config.visualization}
-              visualSpec={w.query.visual_spec}
-              onPointClick={(field, val) => handleWidgetPointClick(w, field, val)}
-              widgetId={w.id}
-              datasetId={w.dataset_id || undefined}
-              activeFilters={compiledActiveFilters}
-              crossFilters={crossFilters}
-              bpmnAnalytics={wd?.bpmn_analytics}
-              onProcessSelect={(proc) => handleBpmnProcessSelect(w, proc)}
-              onFieldMappingOverride={(ov) => handleBpmnFieldOverride(w, ov)}
-            />
-          )}
+          <ErrorBoundary
+            compact
+            locale={locale}
+            title={w.title}
+            onRetry={() => executeSingleWidget(w, drillStates[w.id] || [], false)}
+          >
+            {wd?.error ? (
+              <div className="h-full flex flex-col items-center justify-center gap-2 text-xs text-red-500 text-center p-2">
+                <span>{wd.error}</span>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    executeSingleWidget(w, drillStates[w.id] || [], false);
+                  }}
+                  className="px-2.5 py-1 rounded border text-[11px] font-semibold"
+                  style={{ borderColor: "var(--bi-border)", color: "var(--bi-text)" }}
+                >
+                  {locale === "fa" ? "تلاش مجدد" : "Retry"}
+                </button>
+              </div>
+            ) : (
+              <WidgetRenderer
+                chartType={effType}
+                columns={wd?.columns || []}
+                rows={wd?.rows || []}
+                styleConfig={customStyle}
+                vizConfig={w.config.visualization}
+                visualSpec={w.query.visual_spec}
+                dashboardSettings={dash.settings}
+                onPointClick={(field, val) => handleWidgetPointClick(w, field, val)}
+                widgetId={w.id}
+                datasetId={w.dataset_id || undefined}
+                activeFilters={compiledActiveFilters}
+                crossFilters={crossFilters}
+                bpmnAnalytics={wd?.bpmn_analytics}
+                onProcessSelect={(proc) => handleBpmnProcessSelect(w, proc)}
+                onFieldMappingOverride={(ov) => handleBpmnFieldOverride(w, ov)}
+              />
+            )}
+          </ErrorBoundary>
         </div>
 
         {/* Descriptive Narrative & Source Provenance Footer */}
@@ -1475,6 +1531,43 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
                   {locale === "fa" ? `قالب: ${th.name}` : th.name}
                 </option>
               ))}
+            </select>
+          )}
+
+          {/* Dashboard-wide Number Display Scope (User -> Dashboard -> Widget) */}
+          {dash.permissions.edit && (
+            <select
+              aria-label={locale === "fa" ? "حالت نمایش اعداد داشبورد" : "Dashboard Number Format"}
+              value={String(dash.settings?.number_display_mode || "inherit")}
+              onChange={async (e) => {
+                const mode = e.target.value as "inherit" | "exact" | "abbreviate";
+                const nextSettings = { ...(dash.settings || {}), number_display_mode: mode };
+                setDash((prev) => (prev ? { ...prev, settings: nextSettings } : prev));
+                try {
+                  await apiFetch(`/dashboards/${dash.id}`, {
+                    method: "PUT",
+                    body: JSON.stringify({ settings_json: nextSettings }),
+                  });
+                  showToast(
+                    locale === "fa"
+                      ? mode === "exact"
+                        ? "اعداد داشبورد روی حالت دقیق تنظیم شدند."
+                        : mode === "abbreviate"
+                        ? "اعداد داشبورد روی حالت خلاصه (K/M) تنظیم شدند."
+                        : "اعداد داشبورد تابع تنظیمات کاربر است."
+                      : `Dashboard numbers set to ${mode}`
+                  );
+                } catch (err: any) {
+                  showToast(err?.message || "Failed to update dashboard number setting");
+                }
+              }}
+              className="px-2 py-1.5 rounded-lg border text-xs font-medium"
+              style={{ background: "var(--bi-surface)", color: "var(--bi-text)", borderColor: "var(--bi-border)" }}
+              title={locale === "fa" ? "فرمت نمایش اعداد در کل داشبورد" : "Dashboard-level number display mode"}
+            >
+              <option value="inherit">{locale === "fa" ? "اعداد: ارث‌بری از کاربر" : "Numbers: Inherit User"}</option>
+              <option value="exact">{locale === "fa" ? "اعداد: دقیق کامل" : "Numbers: Exact"}</option>
+              <option value="abbreviate">{locale === "fa" ? "اعداد: خلاصه (K/M)" : "Numbers: K/M"}</option>
             </select>
           )}
 

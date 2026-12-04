@@ -624,6 +624,7 @@ class AnalyticalAnnotationLayer(Base, TimestampMixin):
     before_json: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     after_json: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     impact_preview_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    parent_annotation_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     created_by: Mapped[Optional[str]] = mapped_column(
         String(64), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )

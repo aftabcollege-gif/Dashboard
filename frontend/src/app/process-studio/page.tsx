@@ -36,6 +36,8 @@ export default function ProcessStudioPage() {
   const [versionXml, setVersionXml] = useState<string>("");
   const [versionEditable, setVersionEditable] = useState<boolean>(false);
   const [versionWarnings, setVersionWarnings] = useState<string[]>([]);
+  const [versionErrors, setVersionErrors] = useState<string[]>([]);
+  const [versionIssues, setVersionIssues] = useState<any[]>([]);
   const [diffResult, setDiffResult] = useState<any | null>(null);
   const [diffTargetVerId, setDiffTargetVerId] = useState<string>("");
 
@@ -66,7 +68,13 @@ export default function ProcessStudioPage() {
 
   // Step mapping & dynamic bottleneck AST rule state
   const [datasets, setDatasets] = useState<any[]>([]);
+  const [dataSources, setDataSources] = useState<any[]>([]);
+  const [linkSourceMode, setLinkSourceMode] = useState<"offline_dataset" | "external_db">("offline_dataset");
   const [linkDatasetId, setLinkDatasetId] = useState("");
+  const [extDataSourceId, setExtDataSourceId] = useState("");
+  const [extTableName, setExtTableName] = useState("");
+  const [extSqlQuery, setExtSqlQuery] = useState("");
+  const [extInspectResult, setExtInspectResult] = useState<any | null>(null);
   const [colActivity, setColActivity] = useState("step_name");
   const [colCase, setColCase] = useState("request_id");
   const [colWait, setColWait] = useState("wait_hours");
@@ -100,9 +108,14 @@ export default function ProcessStudioPage() {
 
   const loadDatasets = async () => {
     try {
-      const ds = await apiFetch<any[]>("/datasets");
-      setDatasets(ds);
-      if (ds[0] && !linkDatasetId) setLinkDatasetId(ds[0].id);
+      const [ds, srcs] = await Promise.all([
+        apiFetch<any[]>("/datasets").catch(() => []),
+        apiFetch<any[]>("/data-sources").catch(() => []),
+      ]);
+      setDatasets(ds || []);
+      setDataSources(srcs || []);
+      if (ds?.[0] && !linkDatasetId) setLinkDatasetId(ds[0].id);
+      if (srcs?.[0] && !extDataSourceId) setExtDataSourceId(srcs[0].id);
     } catch {
       // ignore
     }
@@ -117,6 +130,12 @@ export default function ProcessStudioPage() {
         setSelectedVersionId(d.active_version.id);
         setVersionXml(d.active_version.bpmn_xml || "");
         setVersionEditable(!d.active_version.is_immutable);
+        setVersionWarnings(d.active_version.validation?.warnings || []);
+        setVersionErrors([
+          ...(d.active_version.validation?.errors || []),
+          ...(d.active_version.validation?.structural_errors || []),
+        ]);
+        setVersionIssues(d.active_version.validation?.issues || []);
       }
       if (d.versions?.length >= 2) {
         setDiffTargetVerId(d.versions[1].id);
@@ -126,7 +145,21 @@ export default function ProcessStudioPage() {
       setDiffResult(null);
       if (d.dataset_links?.[0]) {
         const lk = d.dataset_links[0];
-        if (lk.dataset_id) setLinkDatasetId(lk.dataset_id);
+        if (lk.source_mode === "external_db") {
+          setLinkSourceMode("external_db");
+          if (lk.data_source_id) setExtDataSourceId(lk.data_source_id);
+          const tq = String(lk.table_or_query || "");
+          if (/^select\s+/i.test(tq.trim())) {
+            setExtSqlQuery(tq);
+            setExtTableName("");
+          } else {
+            setExtTableName(tq);
+            setExtSqlQuery("");
+          }
+        } else {
+          setLinkSourceMode("offline_dataset");
+          if (lk.dataset_id) setLinkDatasetId(lk.dataset_id);
+        }
         const m = lk.column_mapping || {};
         if (m.activity) setColActivity(m.activity);
         if (m.case_id) setColCase(m.case_id);
@@ -141,7 +174,9 @@ export default function ProcessStudioPage() {
   };
 
   useEffect(() => {
-    loadProcesses();
+    const sp = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+    const preferProcId = sp?.get("processId") || undefined;
+    loadProcesses(preferProcId);
     loadDatasets();
   }, []);
 
@@ -157,6 +192,11 @@ export default function ProcessStudioPage() {
       setVersionXml(v.bpmn_xml || "");
       setVersionEditable(!v.is_immutable);
       setVersionWarnings(v.validation?.warnings || []);
+      setVersionErrors([
+        ...(v.validation?.errors || []),
+        ...(v.validation?.structural_errors || []),
+      ]);
+      setVersionIssues(v.validation?.issues || []);
     } catch (err: any) {
       showToast(err.message);
     }
@@ -201,6 +241,11 @@ export default function ProcessStudioPage() {
       });
       setVersionXml(xml);
       setVersionWarnings(res.validation?.warnings || []);
+      setVersionErrors([
+        ...(res.validation?.errors || []),
+        ...(res.validation?.structural_errors || []),
+      ]);
+      setVersionIssues(res.validation?.issues || []);
       showToast(isFa ? "پیش‌نویس BPMN با موفقیت ذخیره شد." : "Draft BPMN saved.");
       await loadDetail(selectedId);
     } catch (err: any) {
@@ -347,15 +392,55 @@ export default function ProcessStudioPage() {
     }
   };
 
+  const handleInspectExternalDb = async () => {
+    if (!extDataSourceId) {
+      showToast(isFa ? "ابتدا یک منبع داده آنلاین انتخاب کنید." : "Select an online data source first.");
+      return;
+    }
+    setMappingBusy(true);
+    try {
+      const res = await apiFetch<any>("/processes/external-db/inspect", {
+        method: "POST",
+        body: JSON.stringify({
+          data_source_id: extDataSourceId,
+          table_or_query: extSqlQuery.trim() || extTableName.trim() || "",
+        }),
+      });
+      setExtInspectResult(res);
+      if (!extTableName.trim() && res.selected_table_or_query && !extSqlQuery.trim()) {
+        setExtTableName(res.selected_table_or_query);
+      }
+      const sugg = res.suggested_column_mapping || {};
+      if (sugg.activity) setColActivity(sugg.activity);
+      if (sugg.case_id) setColCase(sugg.case_id);
+      if (sugg.wait_hours) setColWait(sugg.wait_hours);
+      if (sugg.sla_hours) setColSla(sugg.sla_hours);
+      if (sugg.actor) setColActor(sugg.actor);
+      if (sugg.status) setColStatus(sugg.status);
+      showToast(isFa ? "ستون‌های منبع آنلاین بازرسی و نگاشت پیشنهادی اعمال شد." : "External DB inspected.");
+    } catch (err: any) {
+      showToast(err?.message || "خطا در بازرسی منبع آنلاین");
+    } finally {
+      setMappingBusy(false);
+    }
+  };
+
   const handleLinkAndSuggestMappings = async () => {
-    if (!selectedId || !linkDatasetId) return;
+    if (!selectedId) return;
+    if (linkSourceMode === "offline_dataset" && !linkDatasetId) return;
+    if (linkSourceMode === "external_db" && (!extDataSourceId || (!extTableName.trim() && !extSqlQuery.trim()))) {
+      showToast(isFa ? "منبع داده آنلاین و نام جدول یا کوئری SELECT را وارد کنید." : "Specify data source and table or SELECT query.");
+      return;
+    }
     setMappingBusy(true);
     try {
       const linkRes = await apiFetch<any>(`/processes/${selectedId}/dataset-link`, {
         method: "POST",
         body: JSON.stringify({
-          source_mode: "offline_dataset",
-          dataset_id: linkDatasetId,
+          source_mode: linkSourceMode,
+          dataset_id: linkSourceMode === "offline_dataset" ? linkDatasetId : undefined,
+          data_source_id: linkSourceMode === "external_db" ? extDataSourceId : undefined,
+          table_or_query: linkSourceMode === "external_db" ? (extSqlQuery.trim() || extTableName.trim()) : undefined,
           process_version_id: selectedVersionId || undefined,
           column_mapping: {
             activity: colActivity,
@@ -606,6 +691,18 @@ export default function ProcessStudioPage() {
               )}
             </div>
 
+            {versionErrors.length > 0 && (
+              <div className="p-3 rounded-lg border border-red-500/50 bg-red-500/10 text-xs space-y-1">
+                <div className="font-semibold flex items-center gap-1 text-red-600">
+                  <XCircle className="w-4 h-4" />
+                  {isFa ? "خطاهای ساختاری مانع انتشار رسمی BPMN:" : "Publish-Blocking BPMN Structural Errors:"}
+                </div>
+                {versionErrors.map((eMsg, idx) => (
+                  <div key={idx}>• {eMsg}</div>
+                ))}
+              </div>
+            )}
+
             {versionWarnings.length > 0 && (
               <div className="p-3 rounded-lg border border-amber-400/50 bg-amber-500/10 text-xs space-y-1">
                 <div className="font-semibold flex items-center gap-1 text-amber-600">
@@ -659,6 +756,7 @@ export default function ProcessStudioPage() {
               bpmnXml={versionXml}
               editable={versionEditable}
               height={540}
+              validationIssues={versionIssues}
               onSaveXml={handleSaveDraftXml}
               isFa={isFa}
             />
@@ -974,21 +1072,104 @@ export default function ProcessStudioPage() {
                 {isFa ? "اتصال دیتاست و نگاشت گام‌های BPMN به فایل داده" : "Dataset Link & BPMN Step Mapping"}
               </div>
               <div className="grid grid-cols-2 gap-2">
-                <div className="col-span-2">
-                  <label className="block font-semibold mb-1">{isFa ? "مجموعه‌داده (Dataset)" : "Dataset"}</label>
-                  <select
-                    value={linkDatasetId}
-                    onChange={(e) => setLinkDatasetId(e.target.value)}
-                    className="w-full px-2.5 py-1.5 rounded border bg-transparent"
-                    style={{ borderColor: "var(--bi-border)" }}
+                <div className="col-span-2 flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setLinkSourceMode("offline_dataset")}
+                    className={`flex-1 py-1.5 rounded border font-semibold ${
+                      linkSourceMode === "offline_dataset" ? "text-white" : ""
+                    }`}
+                    style={{
+                      background: linkSourceMode === "offline_dataset" ? "var(--bi-primary)" : "transparent",
+                      borderColor: "var(--bi-border)",
+                    }}
                   >
-                    {datasets.map((ds) => (
-                      <option key={ds.id} value={ds.id}>
-                        {ds.name} ({ds.row_count} ردیف)
-                      </option>
-                    ))}
-                  </select>
+                    {isFa ? "فایل / دیتاست آفلاین" : "Offline Dataset"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLinkSourceMode("external_db")}
+                    className={`flex-1 py-1.5 rounded border font-semibold ${
+                      linkSourceMode === "external_db" ? "text-white" : ""
+                    }`}
+                    style={{
+                      background: linkSourceMode === "external_db" ? "var(--bi-primary)" : "transparent",
+                      borderColor: "var(--bi-border)",
+                    }}
+                  >
+                    {isFa ? "پایگاه‌داده آنلاین (SQL)" : "Online External DB"}
+                  </button>
                 </div>
+
+                {linkSourceMode === "offline_dataset" ? (
+                  <div className="col-span-2">
+                    <label className="block font-semibold mb-1">{isFa ? "مجموعه‌داده (Dataset)" : "Dataset"}</label>
+                    <select
+                      value={linkDatasetId}
+                      onChange={(e) => setLinkDatasetId(e.target.value)}
+                      className="w-full px-2.5 py-1.5 rounded border bg-transparent"
+                      style={{ borderColor: "var(--bi-border)" }}
+                    >
+                      {datasets.map((ds) => (
+                        <option key={ds.id} value={ds.id}>
+                          {ds.name} ({ds.row_count} ردیف)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                ) : (
+                  <div className="col-span-2 space-y-2 p-2.5 rounded border" style={{ borderColor: "var(--bi-border)" }}>
+                    <div>
+                      <label className="block font-semibold mb-1">{isFa ? "منبع داده آنلاین (Data Source)" : "Data Source"}</label>
+                      <select
+                        value={extDataSourceId}
+                        onChange={(e) => setExtDataSourceId(e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded border bg-transparent"
+                        style={{ borderColor: "var(--bi-border)" }}
+                      >
+                        <option value="">{isFa ? "انتخاب منبع داده..." : "Select Data Source..."}</option>
+                        {dataSources.map((src) => (
+                          <option key={src.id} value={src.id}>
+                            {src.name} ({src.source_type})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        value={extTableName}
+                        onChange={(e) => setExtTableName(e.target.value)}
+                        placeholder={isFa ? "نام جدول (مثلاً process_logs)" : "Table name"}
+                        className="px-2 py-1 rounded border bg-transparent"
+                        style={{ borderColor: "var(--bi-border)" }}
+                      />
+                      <button
+                        type="button"
+                        disabled={mappingBusy || !extDataSourceId}
+                        onClick={handleInspectExternalDb}
+                        className="px-2.5 py-1 rounded border font-semibold"
+                        style={{ borderColor: "var(--bi-primary)", color: "var(--bi-primary)" }}
+                      >
+                        {isFa ? "بازرسی جدول/کوئری" : "Inspect Schema"}
+                      </button>
+                    </div>
+                    <textarea
+                      rows={2}
+                      dir="ltr"
+                      value={extSqlQuery}
+                      onChange={(e) => setExtSqlQuery(e.target.value)}
+                      placeholder="SELECT case_id, step_name, wait_hours, assignee_name FROM process_events"
+                      className="w-full px-2 py-1 rounded border bg-transparent font-mono text-[11px]"
+                      style={{ borderColor: "var(--bi-border)" }}
+                    />
+                    {extInspectResult?.columns && (
+                      <div className="text-[11px]" style={{ color: "var(--bi-muted)" }}>
+                        {isFa ? "ستون‌های کشف‌شده:" : "Detected columns:"}{" "}
+                        {(extInspectResult.columns || []).map((c: any) => (typeof c === "string" ? c : c.name)).join(", ")}
+                      </div>
+                    )}
+                  </div>
+                )}
                 <div>
                   <label className="block mb-1">{isFa ? "ستون گام/مرحله" : "Step Column"}</label>
                   <input value={colActivity} onChange={(e) => setColActivity(e.target.value)} className="w-full px-2 py-1 rounded border bg-transparent" style={{ borderColor: "var(--bi-border)" }} />
@@ -1017,7 +1198,7 @@ export default function ProcessStudioPage() {
 
               <button
                 type="button"
-                disabled={mappingBusy || !linkDatasetId}
+                disabled={mappingBusy || (linkSourceMode === "offline_dataset" ? !linkDatasetId : !extDataSourceId)}
                 onClick={handleLinkAndSuggestMappings}
                 className="px-3 py-1.5 rounded-lg text-white font-semibold flex items-center gap-1.5"
                 style={{ background: "var(--bi-primary)" }}

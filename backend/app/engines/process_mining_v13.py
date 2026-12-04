@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import math
 import re
 import statistics
 from collections import Counter, defaultdict
@@ -9,19 +11,23 @@ from typing import Any, Optional
 
 from sqlalchemy.orm import Session
 
+from app.core.permissions import permission_resolver
 from app.core.rls_cls import (
     apply_cls_and_masking,
     build_data_security_context,
     build_security_cte_sql,
 )
+from app.core.security import decrypt_secret
+from app.core.tenant import get_data_source_for_org
 from app.core.validation import (
     normalize_persian_text,
     parse_flexible_date,
     safe_eval_arithmetic_ast,
     validate_formula_ast_only,
 )
-from app.engines.warehouse import warehouse
-from app.models.data import Dataset
+from app.engines.connectors import DataConnectorEngine, validate_readonly_sql
+from app.engines.warehouse import sanitize_identifier, warehouse
+from app.models.data import DataSource, DataSourceCredential, Dataset
 from app.models.identity import User
 from app.models.process_bpm import (
     AnalyticalAnnotationLayer,
@@ -123,6 +129,150 @@ def _sql_ts_expr(col: str) -> str:
     )
 
 
+def _decrypt_ds_creds(db: Session, data_source_id: str) -> dict[str, Any]:
+    cred = (
+        db.query(DataSourceCredential)
+        .filter(DataSourceCredential.data_source_id == data_source_id)
+        .first()
+    )
+    if not cred or not cred.encrypted_payload:
+        return {}
+    try:
+        loaded = json.loads(decrypt_secret(cred.encrypted_payload))
+        return loaded if isinstance(loaded, dict) else {}
+    except Exception:
+        return {}
+
+
+def _extract_external_db_df(
+    db: Session,
+    *,
+    user: User,
+    data_source_id: str,
+    table_or_query: str,
+    max_rows: int = 25000,
+):
+    src = get_data_source_for_org(db, data_source_id, user.organization_id)
+    if not permission_resolver.resolve(db, user, "data_source", src.id, "view").allowed:
+        raise PermissionError("دسترسی مشاهده این پایگاه‌داده مجاز نیست.")
+    if not permission_resolver.resolve(db, user, "data_source", src.id, "execute_query").allowed:
+        raise PermissionError("دسترسی اجرای کوئری روی این پایگاه‌داده مجاز نیست.")
+
+    creds = _decrypt_ds_creds(db, src.id)
+    raw_tq = (table_or_query or "").strip()
+    if not raw_tq:
+        raise ValueError("برای حالت آنلاین، انتخاب نام جدول یا نوشتن کوئری خواندنی (SELECT) الزامی است.")
+
+    st = (src.source_type or "").lower()
+    dialect = (
+        "sqlite" if st == "sqlite"
+        else "postgres" if st == "postgresql"
+        else "mysql" if st in ("mysql", "mariadb")
+        else "duckdb"
+    )
+    is_sql = bool(re.match(r"^\s*(SELECT|WITH)\b", raw_tq, re.I))
+    if is_sql:
+        validate_readonly_sql(raw_tq, dialect=dialect)
+        df = DataConnectorEngine.extract_dataframe(
+            src.source_type,
+            src.config_json or {},
+            creds,
+            query=raw_tq,
+            max_rows=max_rows,
+        )
+    else:
+        safe_tbl = sanitize_identifier(raw_tq)
+        df = DataConnectorEngine.extract_dataframe(
+            src.source_type,
+            src.config_json or {},
+            creds,
+            table_name=safe_tbl,
+            max_rows=max_rows,
+        )
+    return src, df
+
+
+def inspect_external_db_for_process_mining(
+    db: Session,
+    *,
+    user: User,
+    data_source_id: str,
+    table_or_query: str = "",
+    preview_limit: int = 25,
+) -> dict[str, Any]:
+    src = get_data_source_for_org(db, data_source_id, user.organization_id)
+    if not permission_resolver.resolve(db, user, "data_source", src.id, "view").allowed:
+        raise PermissionError("دسترسی مشاهده این پایگاه‌داده مجاز نیست.")
+    if not permission_resolver.resolve(db, user, "data_source", src.id, "execute_query").allowed:
+        raise PermissionError("دسترسی اجرای کوئری روی این پایگاه‌داده مجاز نیست.")
+
+    creds = _decrypt_ds_creds(db, src.id)
+    tables: list[dict[str, Any]] = []
+    try:
+        tables = DataConnectorEngine.list_tables_and_columns(
+            src.source_type, src.config_json or {}, creds
+        )
+    except Exception as exc:
+        if not (table_or_query or "").strip():
+            raise ValueError(f"خطا در اتصال و دریافت فهرست جداول پایگاه‌داده آنلاین: {exc}") from exc
+
+    target = (table_or_query or "").strip() or (tables[0]["table_name"] if tables else "")
+    columns: list[dict[str, Any]] = []
+    sample_rows: list[dict[str, Any]] = []
+    suggested_map: dict[str, str] = {}
+
+    if target:
+        _, df = _extract_external_db_df(
+            db, user=user, data_source_id=src.id, table_or_query=target, max_rows=max(1, min(preview_limit, 100))
+        )
+        columns = [{"name": str(c), "type": str(df[c].dtype)} for c in df.columns]
+        sample_rows = [
+            {
+                str(k): (
+                    None
+                    if (v is None or (isinstance(v, float) and math.isnan(v)))
+                    else (v.isoformat() if hasattr(v, "isoformat") else v)
+                )
+                for k, v in row.items()
+            }
+            for row in df.head(preview_limit).to_dict(orient="records")
+        ]
+        # Auto-suggest standard process mining columns
+        alias_map = {
+            "activity": ["step_name", "activity", "activity_name", "step", "task", "گام", "مرحله"],
+            "case_id": ["case_id", "request_code", "request_id", "case_code", "instance_id", "ticket_id", "پرونده", "شماره_درخواست"],
+            "timestamp": ["entered_at", "timestamp", "started_at", "event_time", "created_at", "تاریخ", "زمان"],
+            "wait_hours": ["wait_hours", "wait_time", "waiting_hours", "queue_hours", "مدت_انتظار"],
+            "processing_hours": ["processing_hours", "duration_hours", "work_hours", "service_hours"],
+            "sla_hours": ["sla_hours", "sla", "sla_target", "target_hours"],
+            "actor": ["assignee_name", "actor", "actor_name", "assignee", "owner", "کارشناس"],
+            "status": ["status", "state", "وضعیت"],
+            "rework_flag": ["is_rework", "rework", "rework_flag", "دوباره‌کاری"],
+            "process_name": ["process_name", "workflow_name", "process", "فرآیند"],
+        }
+        col_lows = {str(c["name"]).lower(): str(c["name"]) for c in columns}
+        for key, aliases in alias_map.items():
+            for al in aliases:
+                if al in col_lows:
+                    suggested_map[key] = col_lows[al]
+                    break
+                matched = next((orig for low, orig in col_lows.items() if al in low), None)
+                if matched:
+                    suggested_map[key] = matched
+                    break
+
+    return {
+        "data_source_id": src.id,
+        "data_source_name": src.name,
+        "source_type": src.source_type,
+        "tables": tables,
+        "selected_table_or_query": target,
+        "columns": columns,
+        "sample_rows": sample_rows,
+        "suggested_column_mapping": suggested_map,
+    }
+
+
 def suggest_step_mappings(
     db: Session,
     *,
@@ -168,6 +318,31 @@ def suggest_step_mappings(
                     excel_steps.append({"step_name": str(r["step_name"]), "row_count": int(r["cnt"])})
             except Exception:
                 excel_steps = []
+    elif link.source_mode == "external_db" and link.data_source_id:
+        col_map = dict(link.column_mapping_json or {})
+        step_col = col_map.get("activity") or col_map.get("step_name")
+        proc_col = col_map.get("process_name")
+        proc_filter = col_map.get("process_name_value")
+        if step_col:
+            _, df = _extract_external_db_df(
+                db,
+                user=user,
+                data_source_id=link.data_source_id,
+                table_or_query=link.table_or_query,
+                max_rows=25000,
+            )
+            if step_col not in df.columns:
+                raise ValueError(f"ستون گام «{step_col}» در خروجی پایگاه‌داده آنلاین یافت نشد.")
+            if proc_col and proc_filter and proc_col in df.columns:
+                pf_norm = normalize_persian_text(proc_filter)
+                df = df[df[proc_col].astype(str).map(normalize_persian_text) == pf_norm]
+            counts = Counter(
+                normalize_persian_text(str(v))
+                for v in df[step_col].dropna().tolist()
+                if normalize_persian_text(str(v))
+            )
+            for sname, cnt in counts.most_common(250):
+                excel_steps.append({"step_name": sname, "row_count": int(cnt)})
 
     existing_maps = {
         (m.excel_step_name, m.stable_step_id): m
@@ -506,8 +681,11 @@ def run_process_mining_v13(
     uncomputable: list[dict[str, str]] = []
     rows_events: list[dict[str, Any]] = []
     total_rows = 0
+    source_provenance: dict[str, Any] = {"source_mode": mode}
 
-    if mode == "offline_dataset" and link and link.dataset_id:
+    if mode == "offline_dataset":
+        if not (link and link.dataset_id):
+            raise ValueError("برای اجرای کاوش آفلاین، اتصال مجموعه‌داده (Dataset) الزامی است.")
         ds = (
             db.query(Dataset)
             .filter(Dataset.id == link.dataset_id, Dataset.organization_id == user.organization_id)
@@ -515,6 +693,7 @@ def run_process_mining_v13(
         )
         if not ds:
             raise ValueError("مجموعه‌داده متصل‌شده یافت نشد.")
+        source_provenance = {"source_mode": "offline_dataset", "dataset_id": ds.id, "dataset_name": ds.name}
         col_map = dict(link.column_mapping_json or {})
         step_col = col_map.get("activity") or col_map.get("step_name")
         if not step_col:
@@ -647,9 +826,148 @@ def run_process_mining_v13(
             }
             for r in step_rows
         }
+    elif mode == "external_db":
+        if not (link and link.data_source_id):
+            raise ValueError("برای اجرای کاوش آنلاین (external_db)، اتصال پایگاه‌داده ثبت‌شده الزامی است.")
+        col_map = dict(link.column_mapping_json or {})
+        step_col = col_map.get("activity") or col_map.get("step_name")
+        if not step_col:
+            raise ValueError("ستون نام گام/فعالیت در نگاشت پایگاه‌داده آنلاین مشخص نشده است.")
+
+        case_col = col_map.get("case_id")
+        ts_col = col_map.get("timestamp") or col_map.get("start_time")
+        wait_col = col_map.get("wait_hours")
+        proc_dur_col = col_map.get("processing_hours")
+        sla_col = col_map.get("sla_hours")
+        actor_col = col_map.get("actor")
+        status_col = col_map.get("status")
+        rework_col = col_map.get("rework_flag")
+        proc_col = col_map.get("process_name")
+        proc_filter = col_map.get("process_name_value")
+
+        try:
+            src, df = _extract_external_db_df(
+                db,
+                user=user,
+                data_source_id=link.data_source_id,
+                table_or_query=link.table_or_query,
+                max_rows=50000,
+            )
+        except PermissionError:
+            raise
+        except Exception as exc:
+            raise ValueError(f"خطا در اتصال و استخراج مستقیم از پایگاه‌داده آنلاین: {exc}") from exc
+
+        source_provenance = {
+            "source_mode": "external_db",
+            "data_source_id": src.id,
+            "data_source_name": src.name,
+            "source_type": src.source_type,
+            "table_or_query": link.table_or_query,
+        }
+
+        if step_col not in df.columns:
+            raise ValueError(f"ستون گام «{step_col}» در نتیجه پایگاه‌داده آنلاین یافت نشد.")
+
+        if not wait_col or wait_col not in df.columns:
+            uncomputable.append({"metric": "avg_wait_hours/median/p90", "reason_fa": "ستون مدت انتظار در خروجی پایگاه‌داده نگاشت نشده است.", "reason_en": "wait_hours column missing"})
+        if not proc_dur_col or proc_dur_col not in df.columns:
+            uncomputable.append({"metric": "avg_processing_hours", "reason_fa": "ستون مدت زمان پردازش در پایگاه‌داده آنلاین وجود ندارد.", "reason_en": "processing_hours column missing"})
+        if not case_col or case_col not in df.columns:
+            uncomputable.append({"metric": "lead_time_hours/conformance", "reason_fa": "ستون شناسه پرونده (case_id) نگاشت نشده است.", "reason_en": "case_id column missing"})
+
+        if proc_col and proc_filter and proc_col in df.columns:
+            pf_norm = normalize_persian_text(proc_filter)
+            df = df[df[proc_col].astype(str).map(normalize_persian_text) == pf_norm]
+
+        grouped_rows: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+        def _to_float(v: Any) -> Optional[float]:
+            if v is None or (isinstance(v, float) and math.isnan(v)) or v == "":
+                return None
+            try:
+                return float(v)
+            except Exception:
+                return None
+
+        for idx, row in enumerate(df.to_dict(orient="records")):
+            sname = normalize_persian_text(str(row.get(step_col) or ""))
+            if not sname:
+                continue
+            total_rows += 1
+            wait_v = _to_float(row.get(wait_col)) if wait_col and wait_col in row else None
+            proc_v = _to_float(row.get(proc_dur_col)) if proc_dur_col and proc_dur_col in row else None
+            sla_v = _to_float(row.get(sla_col)) if sla_col and sla_col in row else None
+            status_raw = str(row.get(status_col) or "").strip().lower() if status_col and status_col in row else ""
+            is_completed = status_raw in ("completed", "done", "closed", "approved", "تکمیل", "تکمیل‌شده", "پایان", "بسته") if status_col else True
+            rew_raw = str(row.get(rework_col) or "").strip().lower() if rework_col and rework_col in row else ""
+            is_rew = rew_raw in ("1", "true", "yes", "rework", "بله", "دوباره‌کاری")
+            actor_v = normalize_persian_text(str(row.get(actor_col) or "")) if actor_col and actor_col in row else ""
+            is_overdue = (
+                (wait_v is not None and sla_v is not None and wait_v > sla_v)
+                or ("تاخیر" in status_raw)
+                or ("overdue" in status_raw)
+            )
+
+            parsed_ts = None
+            if ts_col and ts_col in row and row.get(ts_col) is not None:
+                try:
+                    parsed_ts = parse_flexible_date(row.get(ts_col))
+                except Exception:
+                    parsed_ts = None
+
+            case_val = (
+                normalize_persian_text(str(row.get(case_col) or ""))
+                if case_col and case_col in row
+                else f"ROW_{idx + 1}"
+            )
+            ev_rec = {
+                "case_code": case_val or f"ROW_{idx + 1}",
+                "step_name": sname,
+                "ts": parsed_ts,
+                "actor": actor_v,
+                "wait_hours": wait_v,
+                "processing_hours": proc_v,
+                "sla_hours": sla_v,
+                "is_rework": is_rew,
+                "is_completed": is_completed,
+                "is_overdue": is_overdue,
+                "status": "completed" if is_completed else "pending",
+            }
+            grouped_rows[sname].append(ev_rec)
+            if case_col and case_col in row:
+                rows_events.append(ev_rec)
+
+        rows_events.sort(key=lambda r: (r["case_code"], r["ts"].isoformat() if hasattr(r.get("ts"), "isoformat") else str(r.get("ts") or "")))
+
+        step_sql_stats = {}
+        for sname, items in grouped_rows.items():
+            waits = [float(i["wait_hours"]) for i in items if i["wait_hours"] is not None]
+            procs = [float(i["processing_hours"]) for i in items if i["processing_hours"] is not None]
+            slas = [float(i["sla_hours"]) for i in items if i["sla_hours"] is not None]
+            pending = sum(1 for i in items if not i["is_completed"])
+            overdue = sum(1 for i in items if i["is_overdue"])
+            rew = sum(1 for i in items if i["is_rework"])
+            sw = sorted(waits)
+            p90 = sw[min(len(sw) - 1, int(0.9 * len(sw)))] if sw else None
+            step_sql_stats[sname] = {
+                "volume_count": len(items),
+                "pending_count": pending,
+                "completed_count": len(items) - pending,
+                "avg_wait_hours": round(sum(waits) / len(waits), 2) if waits else None,
+                "median_wait_hours": round(statistics.median(waits), 2) if waits else None,
+                "p90_wait_hours": round(p90, 2) if p90 is not None else None,
+                "max_wait_hours": round(max(waits), 2) if waits else None,
+                "avg_processing_hours": round(sum(procs) / len(procs), 2) if procs else None,
+                "sla_target_hours": round(sum(slas) / len(slas), 2) if slas else None,
+                "overdue_count": overdue,
+                "rework_count": rew,
+                "unique_actors": len({i["actor"] for i in items if i["actor"]}),
+            }
     else:
         # Live instances & events mode
         mode = "live_instances"
+        source_provenance = {"source_mode": "live_instances", "process_id": process.id}
         insts = (
             db.query(ProcessInstance)
             .filter(
@@ -926,7 +1244,8 @@ def run_process_mining_v13(
             "total_steps": len(step_results),
             "bottleneck_count": proc_kpis["bottleneck_count"],
             "deviations_count": len(deviations_list),
-            "rule_name": rule.name if rule else "فرمول پیش‌فرض امتیاز گلوگاه v1.3",
+            "rule_name": rule.name if rule else "فرمول پیش‌فرض امتیاز گلوگاه v1.4",
+            "source_provenance": source_provenance,
             "correlation_disclaimer_fa": "شاخص‌های آماری و ریشه‌های احتمالی صرفاً همبستگی آماری هستند مگر با لایه علیت تأییدشده ثبت شوند.",
         },
         kpis_json=proc_kpis,
@@ -1062,6 +1381,7 @@ def run_process_mining_v13(
         "process_id": process.id,
         "process_version_id": version.id if version else None,
         "source_mode": mode,
+        "source_provenance": source_provenance,
         "total_rows": total_rows,
         "total_cases": total_cases,
         "conformance_rate": conformance_rate,

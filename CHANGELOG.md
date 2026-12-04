@@ -5,6 +5,29 @@ Version numbers are synchronized across `backend/app/version.py`, `backend/app/m
 
 ---
 
+## [1.4.0] - 2026-11-16
+
+### Added & Upgraded
+- **Security Intelligence Multi-Source Data Connectors (`0009`):** Added `SecurityDataSourceConnection` + `SecurityEvent.malware_type`, live inspection of registered `DataSource` (PostgreSQL/MySQL/SQLite read-only) and DuckDB `Dataset` (with RLS/CLS enforcement), smart + manual 14-field mapper with confidence indicators, explicit Online vs Offline provenance, quarantine reporting, soft-delete + restore, and zero silent fallback when an online DB fails.
+- **Process Mining Online (`external_db`) Mode:** Real read-only execution and column/step inspection directly against external registered databases in `process_mining_v13.py` and `/processes/external-db/inspect` with zero mock/fallback masking.
+- **BPMN Studio & Graph Unification:** Added Undo/Redo, dirty/autosave tracking, element property inspector (`slaHours`, `conditionExpression`, `stableStepId`), structural BPMN graph diagnostics (unreachable nodes, dead ends, incomplete gateways, deadlocks, duplicate flows) enforced strictly on publish, and one-click `POST /processes/import-from-graph` from dashboard BPMN diagrams into `/process-studio`.
+- **Dynamic Forms Completion:** Added `DELETE /forms/{id}`, field Up/Down reordering, existing submission editing UI, DataSource lookup options (`dataset` or `data_source`), dedicated rendering for all 25 field types, and submit-only role navigation (`فرم‌های ورود اطلاعات`).
+- **Linked Analytical Annotations & Cross-Domain Integration:** Added `PUT /processes/annotations/{id}` creating immutable linked revision chains (`parent_annotation_id`) and integrated `AnnotationLayerPanel` into Process Intelligence and Security Correlation tabs.
+- **Number Formatting Inheritance, Error Boundaries & Hardening:** Added 3-level number formatting (`User -> Dashboard -> Widget`) fixing hardcoded `progress`/`bullet`/`yAxisLabel` rounding, exact numbers in tooltips, global + per-widget React `ErrorBoundary`, explicit HTTP error taxonomy (`401/403/409/413/422/429/Timeout/Offline/5xx`), and unified form validation.
+
+### Database Migrations & Backward Compatibility
+- **Migration:** `0009_platform_v14_completion` (strictly additive).
+- **Rollback Path:** `alembic downgrade 0008_enterprise_platform_v13`.
+
+---
+
+## [1.3.0] - 2026-11-16
+
+### Added & Upgraded
+- **BPMN 2.0 Designer, Image/PDF-to-BPMN Pipeline, 18-KPI Process Mining, Non-Destructive Analytical Annotation Layers & Dynamic Form Builder (`0008_enterprise_platform_v13`).**
+
+---
+
 ## [1.2.0] - 2026-11-16
 
 ### Added & Upgraded

@@ -9,6 +9,7 @@ import { useBi } from "@/lib/context";
 
 export default function DataSourcesPage() {
   const { user, locale, showToast } = useBi();
+  const isFa = locale === "fa";
   const [sources, setSources] = useState<any[]>([]);
   const [datasets, setDatasets] = useState<any[]>([]);
   const [supported, setSupported] = useState<{ databases: string[]; files: string[] }>({ databases: [], files: [] });
@@ -64,7 +65,7 @@ export default function DataSourcesPage() {
   const [compBusy, setCompBusy] = useState(false);
 
   const load = () => {
-    apiFetch("/data-sources").then(setSources).catch(() => {});
+    apiFetch("/data-sources").then(setSources).catch((err: any) => showToast(err?.message || "خطا در بارگذاری منابع داده"));
     apiFetch("/datasets").then(setDatasets).catch(() => {});
     apiFetch("/data-sources/supported-types").then(setSupported).catch(() => {});
     apiFetch("/data-sources/composite-datasets").then(setCompositeList).catch(() => {});
@@ -76,6 +77,10 @@ export default function DataSourcesPage() {
 
   const handleCreateSource = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (name.trim().length < 2) {
+      showToast(isFa ? "نام منبع داده حداقل ۲ کاراکتر باشد." : "Data source name min 2 chars.");
+      return;
+    }
     try {
       const cfg: any = {};
       if (sourceType === "sqlite") cfg.file_path = filePath;
