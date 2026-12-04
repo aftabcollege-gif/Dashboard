@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Optional
 from sqlalchemy import (
-    String, Boolean, Integer, Text, DateTime, ForeignKey, UniqueConstraint, JSON, Index
+    String, Boolean, Integer, Text, DateTime, ForeignKey, UniqueConstraint, JSON, Index, event
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.database import Base
@@ -59,6 +59,7 @@ class UserProfile(Base, TimestampMixin):
     locale: Mapped[str] = mapped_column(String(16), default="en", nullable=False)
     timezone: Mapped[str] = mapped_column(String(64), default="UTC", nullable=False)
     custom_attributes: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    preferences_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
 
     user: Mapped["User"] = relationship(back_populates="profile")
 
@@ -115,7 +116,14 @@ class DirectoryConnection(Base, TimestampMixin):
 
 class ExternalIdentity(Base, TimestampMixin):
     __tablename__ = "external_identities"
-    __table_args__ = (UniqueConstraint("provider_type", "external_id", name="uq_ext_provider_id"),)
+    __table_args__ = (
+        UniqueConstraint(
+            "directory_connection_id",
+            "provider_type",
+            "external_id",
+            name="uq_ext_conn_provider_id",
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=gen_uuid)
     user_id: Mapped[str] = mapped_column(
@@ -300,3 +308,22 @@ class AuditLog(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False, index=True
     )
+
+
+class SystemBootstrapState(Base):
+    __tablename__ = "system_bootstrap_state"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default="singleton")
+    completed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    bootstrapped_by: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+@event.listens_for(AuditLog, "before_update")
+def _prevent_audit_log_update(mapper, connection, target):
+    raise ValueError("AuditLog entries are immutable and cannot be modified")
+
+
+@event.listens_for(AuditLog, "before_delete")
+def _prevent_audit_log_delete(mapper, connection, target):
+    raise ValueError("AuditLog entries are immutable and cannot be deleted")

@@ -6,9 +6,11 @@ import { usePathname } from "next/navigation";
 import {
   Activity,
   BarChart3,
+  ClipboardList,
   Database,
   FileSpreadsheet,
   FolderKanban,
+  GitBranch,
   Home,
   Languages,
   Layers,
@@ -17,12 +19,18 @@ import {
   Menu,
   Palette,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Terminal,
+  Workflow,
   X,
 } from "lucide-react";
 import { apiFetch, setStoredToken } from "@/lib/api";
+import ErrorBoundary from "@/components/common/ErrorBoundary";
+import { isDemoPreviewMode } from "@/lib/demoStore";
 import { useBi } from "@/lib/context";
+import { APP_VERSION } from "@/lib/version";
 
 function InitialSetupScreen() {
   const { t, locale, setLocale, refreshUser, authStatus, showToast } = useBi();
@@ -72,7 +80,11 @@ function InitialSetupScreen() {
           setup_token: setupToken || undefined,
         }),
       });
-      setStoredToken(res.access_token);
+      if (isDemoPreviewMode()) {
+        setStoredToken(res.access_token);
+      } else {
+        setStoredToken(null);
+      }
       if (typeof window !== "undefined" && window.location.search.includes("setup_token")) {
         window.history.replaceState({}, "", window.location.pathname);
       }
@@ -248,11 +260,11 @@ function LoginScreen() {
       const res = await apiFetch("/auth/login", {
         method: "POST",
         body: JSON.stringify({
-          username,
+          username: username.trim(),
           password,
           auth_mode: authMode,
-          domain: authMode === "active_directory" ? domain : undefined,
-          mfa_code: mfaRequired ? mfaCode : undefined,
+          domain: authMode === "active_directory" ? domain.trim() : undefined,
+          mfa_code: mfaRequired ? mfaCode.replace(/[۰-۹]/g, (d) => String("۰۱۲۳۴۵۶۷۸۹".indexOf(d))).trim() : undefined,
         }),
       });
       if (res.mfa_required) {
@@ -260,7 +272,11 @@ function LoginScreen() {
         showToast("Enter your 6-digit MFA code");
         return;
       }
-      setStoredToken(res.access_token);
+      if (isDemoPreviewMode()) {
+        setStoredToken(res.access_token);
+      } else {
+        setStoredToken(null);
+      }
       await refreshUser();
     } catch (err: any) {
       setError(err.message || "Authentication failed");
@@ -376,7 +392,11 @@ function LoginScreen() {
               />
             </div>
           )}
-          {error && <div className="text-xs text-red-500 font-medium">{error}</div>}
+          {error && (
+            <div role="alert" aria-live="polite" className="text-xs text-red-500 font-medium">
+              {error}
+            </div>
+          )}
           <button
             type="submit"
             disabled={busy}
@@ -422,7 +442,7 @@ function LoginScreen() {
 }
 
 export default function AppShell({ children }: { children: React.ReactNode }) {
-  const { user, authStatus, loadingAuth, t, locale, setLocale, logout } = useBi();
+  const { user, authStatus, loadingAuth, t, locale, setLocale, logout, preferences, updatePreferences } = useBi();
   const pathname = usePathname();
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
@@ -442,9 +462,40 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     return <LoginScreen />;
   }
 
+  const hasScopeAccess = (resourceType: string, action: string = "view"): boolean => {
+    const ep = user?.effective_permissions;
+    if (!ep) return true;
+    if (ep.is_super_admin) return true;
+    const rolePerms: any[] = ep.role_permissions || [];
+    const resPerms: any[] = ep.resource_permissions || [];
+    const denied =
+      rolePerms.some((p) => p.resource_type === resourceType && p.action === action && p.effect === "deny") ||
+      resPerms.some((p) => p.resource_type === resourceType && p.action === action && p.effect === "deny");
+    if (denied) return false;
+    return (
+      rolePerms.some((p) => p.resource_type === resourceType && p.action === action && p.effect === "allow") ||
+      resPerms.some((p) => p.resource_type === resourceType && p.action === action && p.effect === "allow")
+    );
+  };
+
   const navItems = [
     { href: "/", label: t("home"), icon: Home },
     { href: "/dashboards", label: t("dashboards"), icon: FolderKanban },
+    { href: "/descriptive-builder", label: t("descriptiveBuilder"), icon: Sparkles },
+    ...(hasScopeAccess("process_intel", "view")
+      ? [
+          { href: "/process-studio", label: t("processStudio"), icon: GitBranch },
+          { href: "/process-intelligence", label: t("processIntelligence"), icon: Workflow },
+        ]
+      : []),
+    ...(hasScopeAccess("form", "create") || hasScopeAccess("form", "edit")
+      ? [{ href: "/forms", label: t("formsBuilder"), icon: ClipboardList }]
+      : hasScopeAccess("form", "submit") || hasScopeAccess("form", "view")
+      ? [{ href: "/forms", label: t("dataEntryForms"), icon: ClipboardList }]
+      : []),
+    ...(hasScopeAccess("security_log", "view")
+      ? [{ href: "/security-intel", label: t("securityIntel"), icon: ShieldAlert }]
+      : []),
     { href: "/data-sources", label: t("dataSources"), icon: Database },
     { href: "/datasets", label: t("datasets"), icon: Layers },
     { href: "/query-builder", label: t("queryBuilder"), icon: Terminal },
@@ -524,14 +575,26 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
               {user.profile?.region ? ` · ${user.profile.region}` : ""}
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
             <button
-              onClick={() => setLocale(locale === "en" ? "fa" : "en")}
+              onClick={() => updatePreferences({ locale: locale === "en" ? "fa" : "en" })}
               className="flex-1 py-1.5 px-2 rounded-lg border text-xs font-medium flex items-center justify-center gap-1 hover:opacity-80"
               style={{ borderColor: "var(--bi-border)" }}
             >
               <Languages className="w-3.5 h-3.5" />
               {locale === "en" ? "فارسی (RTL)" : "English (LTR)"}
+            </button>
+            <button
+              onClick={() =>
+                updatePreferences({
+                  density: preferences.density === "compact" ? "comfortable" : "compact",
+                })
+              }
+              title={locale === "fa" ? "تغییر تراکم نمایش" : "Toggle compact density"}
+              className="py-1.5 px-2 rounded-lg border text-[11px] font-medium hover:opacity-80"
+              style={{ borderColor: "var(--bi-border)" }}
+            >
+              {preferences.density === "compact" ? (locale === "fa" ? "فشرده" : "Compact") : (locale === "fa" ? "استاندارد" : "Normal")}
             </button>
             <button
               onClick={logout}
@@ -542,6 +605,15 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
               <LogOut className="w-3.5 h-3.5" />
             </button>
           </div>
+          <Link
+            href="/settings#about"
+            className="flex items-center justify-between px-2 py-1 rounded text-[10px] opacity-75 hover:opacity-100 transition"
+            style={{ color: "var(--bi-muted)" }}
+            title={locale === "fa" ? "درباره سامانه و یادداشت انتشار" : "About & Release Notes"}
+          >
+            <span>{locale === "fa" ? "نسخه سامانه" : "Platform Version"}</span>
+            <span className="font-mono font-bold">v{APP_VERSION}</span>
+          </Link>
         </div>
       </aside>
 
@@ -595,7 +667,9 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
               )}
             </div>
           )}
-          {children}
+          <ErrorBoundary locale={locale}>
+            {children}
+          </ErrorBoundary>
         </main>
       </div>
     </div>
