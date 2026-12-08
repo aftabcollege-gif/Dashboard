@@ -153,10 +153,25 @@ export default function SecurityAdminPage() {
 
   // AD Connections
   const [adConns, setAdConns] = useState<any[]>([]);
+  const [selectedAdId, setSelectedAdId] = useState<string>("");
   const [adSyncJobs, setAdSyncJobs] = useState<any[]>([]);
   const [adSearchQ, setAdSearchQ] = useState("");
   const [adPreview, setAdPreview] = useState<any>(null);
   const [adSyncResult, setAdSyncResult] = useState<any>(null);
+  const [showAdForm, setShowAdForm] = useState(false);
+  const [editingAdId, setEditingAdId] = useState<string | null>(null);
+  const [adFormName, setAdFormName] = useState("Corporate Active Directory");
+  const [adFormDomain, setAdFormDomain] = useState("");
+  const [adFormServerUrl, setAdFormServerUrl] = useState("ldap://");
+  const [adFormUseLdaps, setAdFormUseLdaps] = useState(false);
+  const [adFormBaseDn, setAdFormBaseDn] = useState("");
+  const [adFormBindDn, setAdFormBindDn] = useState("");
+  const [adFormBindPassword, setAdFormBindPassword] = useState("");
+  const [adFormMode, setAdFormMode] = useState<"ldap" | "mock_ad">("ldap");
+  const [adFormSyncPolicy, setAdFormSyncPolicy] = useState<"on_login" | "manual">("on_login");
+  const [adFormSelectedGroups, setAdFormSelectedGroups] = useState("");
+  const [adBusy, setAdBusy] = useState(false);
+  const [groupRoleDrafts, setGroupRoleDrafts] = useState<Record<string, string[]>>({});
 
   // RLS & CLS Policies
   const [policies, setPolicies] = useState<any[]>([]);
@@ -238,7 +253,13 @@ export default function SecurityAdminPage() {
     }
 
     if (groupsRes.status === "fulfilled") {
-      setGroups(asArray(groupsRes.value, "groups"));
+      const grpList = asArray(groupsRes.value, "groups");
+      setGroups(grpList);
+      const nextDrafts: Record<string, string[]> = {};
+      grpList.forEach((g: any) => {
+        nextDrafts[g.id] = Array.isArray(g.role_ids) ? g.role_ids : [];
+      });
+      setGroupRoleDrafts(nextDrafts);
     } else {
       errors.push({ section: isFa ? "گروه‌ها" : "Groups", message: errMessage(groupsRes.reason) });
     }
@@ -754,13 +775,117 @@ export default function SecurityAdminPage() {
     }
   };
 
-  const primaryAd = adConns[0];
+  const primaryAd = adConns.find((c) => c.id === selectedAdId) || adConns[0];
+
+  const resetAdForm = () => {
+    setEditingAdId(null);
+    setAdFormName("Corporate Active Directory");
+    setAdFormDomain("");
+    setAdFormServerUrl("ldap://");
+    setAdFormUseLdaps(false);
+    setAdFormBaseDn("");
+    setAdFormBindDn("");
+    setAdFormBindPassword("");
+    setAdFormMode("ldap");
+    setAdFormSyncPolicy("on_login");
+    setAdFormSelectedGroups("");
+  };
+
+  const openEditAdForm = (conn: any) => {
+    setEditingAdId(conn.id);
+    setAdFormName(conn.name || "Corporate Active Directory");
+    setAdFormDomain(conn.domain_name || "");
+    setAdFormServerUrl(conn.server_url || "");
+    setAdFormUseLdaps(Boolean(conn.use_ldaps));
+    setAdFormBaseDn(conn.base_dn || "");
+    setAdFormBindDn(conn.bind_dn || "");
+    setAdFormBindPassword("");
+    setAdFormMode(conn.directory_mode === "mock_ad" ? "mock_ad" : "ldap");
+    setAdFormSyncPolicy(conn.sync_policy === "manual" ? "manual" : "on_login");
+    setAdFormSelectedGroups(Array.isArray(conn.selected_groups) ? conn.selected_groups.join(", ") : "");
+    setShowAdForm(true);
+  };
+
+  const handleSaveAdConnection = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAdBusy(true);
+    try {
+      const selectedGroupsList = adFormSelectedGroups
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const payload: any = {
+        name: adFormName.trim(),
+        domain_name: adFormDomain.trim(),
+        server_url: adFormServerUrl.trim(),
+        use_ldaps: adFormUseLdaps,
+        base_dn: adFormBaseDn.trim(),
+        bind_dn: adFormBindDn.trim(),
+        directory_mode: adFormMode,
+        sync_policy: adFormSyncPolicy,
+        selected_groups: selectedGroupsList,
+      };
+      if (editingAdId) {
+        if (adFormBindPassword) payload.bind_password = adFormBindPassword;
+        await apiFetch(`/rbac/ad/connections/${editingAdId}`, {
+          method: "PUT",
+          body: JSON.stringify(payload),
+        });
+        notifySuccess(isFa ? "تنظیمات اتصال Active Directory به‌روزرسانی شد." : "AD connection updated.");
+      } else {
+        payload.bind_password = adFormBindPassword;
+        const created = await apiFetch<any>("/rbac/ad/connections", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        if (created?.id) setSelectedAdId(created.id);
+        notifySuccess(isFa ? "اتصال Active Directory با موفقیت ثبت شد. اکنون اتصال را تست و همگام‌سازی کنید." : "AD connection created.");
+      }
+      setShowAdForm(false);
+      resetAdForm();
+      await loadAll();
+    } catch (err) {
+      notifyError(err);
+    } finally {
+      setAdBusy(false);
+    }
+  };
+
+  const handleDeleteAdConnection = (conn: any) => {
+    askConfirm({
+      title: isFa ? `حذف اتصال دایرکتوری «${conn.name}»` : `Delete AD connection ${conn.name}`,
+      summary: isFa
+        ? "کاربران قبلاً همگام‌سازی‌شده باقی می‌مانند اما ورود با این دامنه متوقف می‌شود."
+        : "Existing synced users remain, but logins against this directory connection will stop.",
+      beforeText: `${conn.name} (${conn.domain_name})`,
+      afterText: isFa ? "حذف اتصال AD" : "Connection deleted",
+      danger: true,
+      onConfirm: async () => {
+        try {
+          await apiFetch(`/rbac/ad/connections/${conn.id}`, { method: "DELETE" });
+          if (selectedAdId === conn.id) setSelectedAdId("");
+          notifySuccess(isFa ? "اتصال Active Directory حذف شد." : "AD connection deleted.");
+          await loadAll();
+        } catch (err) {
+          notifyError(err);
+        }
+      },
+    });
+  };
 
   const handleTestAd = async () => {
     if (!primaryAd) return;
     try {
       const res = await apiFetch<any>(`/rbac/ad/connections/${primaryAd.id}/test`, { method: "POST" });
-      notifySuccess(res.ok ? `اتصال برقرار شد: ${res.message}` : `خطا: ${res.error}`);
+      if (res.ok) {
+        notifySuccess(
+          isFa
+            ? `اتصال به دامنه ${res.domain || primaryAd.domain_name} برقرار شد (${res.mode || primaryAd.directory_mode}).`
+            : `Connected: ${res.message || res.domain}`
+        );
+      } else {
+        notifyError(res.error || "AD test failed");
+      }
     } catch (err) {
       notifyError(err);
     }
@@ -786,6 +911,23 @@ export default function SecurityAdminPage() {
           ? `همگام‌سازی AD انجام شد: ${res.users_imported} جدید، ${res.users_updated} به‌روزرسانی، ${res.users_deactivated} غیرفعال`
           : `AD Synced`
       );
+      await loadAll();
+    } catch (err) {
+      notifyError(err);
+    }
+  };
+
+  const handleSaveGroupRoles = async (grp: any) => {
+    try {
+      const roleIds = groupRoleDrafts[grp.id] || [];
+      await apiFetch(`/rbac/groups/${grp.id}/roles`, {
+        method: "PUT",
+        body: JSON.stringify({
+          role_ids: roleIds,
+          reason: `نگاشت نقش برای گروه ${grp.name}`,
+        }),
+      });
+      notifySuccess(isFa ? `نقش‌های گروه «${grp.name}» ذخیره شد و دسترسی کاربران این گروه به‌روزرسانی گردید.` : `Saved roles for ${grp.name}`);
       await loadAll();
     } catch (err) {
       notifyError(err);
@@ -1851,104 +1993,422 @@ export default function SecurityAdminPage() {
         {/* TAB 3: ACTIVE DIRECTORY */}
         {tab === "ad" && (
           <div className="space-y-4 text-xs">
-            {primaryAd ? (
-              <div className="bi-card p-5 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h2 className="text-sm font-bold">
-                      {primaryAd.name} ({primaryAd.domain_name})
-                    </h2>
-                    <p className="opacity-75">
-                      {isFa ? "حالت" : "Mode"}: <b>{primaryAd.directory_mode}</b> · {primaryAd.server_url} · Base DN:{" "}
-                      <code>{primaryAd.base_dn}</code>
-                    </p>
-                  </div>
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      onClick={handleTestAd}
-                      className="px-3 py-1.5 rounded border font-semibold"
+            <div className="bi-card p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-bold flex items-center gap-2">
+                    <Server className="w-4 h-4 text-blue-500" />
+                    {isFa ? "اتصال به Active Directory / LDAP سازمانی" : "Enterprise Active Directory / LDAP Connections"}
+                  </h2>
+                  <p className="opacity-75 mt-0.5">
+                    {isFa
+                      ? "کاربران دایرکتوری بدون ذخیره رمز عبور در سیستم، مستقیماً با نام کاربری و رمز ویندوزی خود وارد می‌شوند."
+                      : "Domain users authenticate directly against Active Directory; domain passwords are never stored in NexusBI."}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {adConns.length > 1 && (
+                    <select
+                      value={primaryAd?.id || ""}
+                      onChange={(e) => {
+                        setSelectedAdId(e.target.value);
+                        setAdPreview(null);
+                        setAdSyncResult(null);
+                      }}
+                      className="px-2.5 py-1.5 rounded border bg-transparent"
                       style={{ borderColor: "var(--bi-border)" }}
                     >
-                      {isFa ? "تست اتصال AD" : "Test AD Bind"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleSyncAd}
-                      className="px-3 py-1.5 rounded text-white font-semibold flex items-center gap-1"
-                      style={{ background: "var(--bi-primary)" }}
-                    >
-                      <RefreshCw className="w-3.5 h-3.5" /> {isFa ? "همگام‌سازی فوری کاربران و گروه‌ها" : "Sync Now"}
-                    </button>
-                  </div>
-                </div>
-
-                {adSyncResult && (
-                  <div className="p-3 rounded border bg-emerald-500/10 text-emerald-500 font-semibold">
-                    {isFa
-                      ? `وضعیت همگام‌سازی (${adSyncResult.status}): ${adSyncResult.users_imported} واردشده، ${adSyncResult.users_updated} به‌روزرسانی، ${adSyncResult.users_deactivated} غیرفعال`
-                      : `Synced`}
-                  </div>
-                )}
-
-                <div className="flex gap-2">
-                  <input
-                    value={adSearchQ}
-                    onChange={(e) => setAdSearchQ(e.target.value)}
-                    placeholder={isFa ? "جستجو در کاربران و گروه‌های دایرکتوری..." : "Search AD Users & Groups..."}
-                    className="flex-1 px-3 py-2 rounded border bg-transparent"
-                    style={{ borderColor: "var(--bi-border)" }}
-                  />
+                      {adConns.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name} ({c.domain_name})
+                        </option>
+                      ))}
+                    </select>
+                  )}
                   <button
                     type="button"
-                    onClick={handleSearchAd}
-                    className="px-4 py-2 rounded border font-semibold"
-                    style={{ borderColor: "var(--bi-border)" }}
+                    onClick={() => {
+                      if (showAdForm) {
+                        setShowAdForm(false);
+                        resetAdForm();
+                      } else {
+                        resetAdForm();
+                        setShowAdForm(true);
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded text-white font-semibold flex items-center gap-1"
+                    style={{ background: "var(--bi-primary)" }}
                   >
-                    {isFa ? "جستجو در AD" : "Search AD"}
+                    <Plus className="w-3.5 h-3.5" />
+                    {showAdForm ? (isFa ? "بستن فرم" : "Close Form") : isFa ? "افزودن دامنه AD" : "Add AD Connection"}
                   </button>
                 </div>
+              </div>
 
-                {adPreview && (
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    <div className="border rounded p-3" style={{ borderColor: "var(--bi-border)" }}>
-                      <div className="font-bold mb-1">کاربران دایرکتوری ({adPreview.users?.length || 0})</div>
-                      {(adPreview.users || []).map((u: any) => (
-                        <div key={u.sAMAccountName} className="py-1 border-b" style={{ borderColor: "var(--bi-border)" }}>
-                          <b>{u.sAMAccountName}</b> ({u.displayName}) — {u.department} [{u.enabled ? "فعال" : "غیرفعال"}]
-                        </div>
-                      ))}
+              {(showAdForm || adConns.length === 0) && (
+                <form
+                  onSubmit={handleSaveAdConnection}
+                  className="p-4 rounded-xl border space-y-3"
+                  style={{ borderColor: "var(--bi-border)" }}
+                >
+                  <div className="font-bold text-sm">
+                    {editingAdId
+                      ? isFa
+                        ? "ویرایش تنظیمات اتصال Active Directory"
+                        : "Edit Active Directory Connection"
+                      : isFa
+                      ? "تعریف اتصال جدید Active Directory (LDAP / LDAPS)"
+                      : "New Active Directory Connection (LDAP / LDAPS)"}
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                    <div>
+                      <label className="block font-semibold mb-1">{isFa ? "نام نمایشی اتصال" : "Connection Name"}</label>
+                      <input
+                        value={adFormName}
+                        onChange={(e) => setAdFormName(e.target.value)}
+                        placeholder="Corporate Active Directory"
+                        className="w-full px-3 py-2 rounded border bg-transparent"
+                        style={{ borderColor: "var(--bi-border)" }}
+                        required
+                      />
                     </div>
-                    <div className="border rounded p-3" style={{ borderColor: "var(--bi-border)" }}>
-                      <div className="font-bold mb-1">گروه‌های امنیتی ({adPreview.groups?.length || 0})</div>
-                      {(adPreview.groups || []).map((g: any) => (
-                        <div key={g.dn} className="py-1 border-b" style={{ borderColor: "var(--bi-border)" }}>
-                          <b>{g.cn}</b> ← نقش نگاشت‌شده: <code>{g.mapped_role_slug}</code>
-                        </div>
-                      ))}
+                    <div>
+                      <label className="block font-semibold mb-1">{isFa ? "نام دامنه (FQDN)" : "Domain Name (FQDN)"}</label>
+                      <input
+                        value={adFormDomain}
+                        onChange={(e) => setAdFormDomain(e.target.value)}
+                        placeholder="company.local"
+                        className="w-full px-3 py-2 rounded border bg-transparent font-mono"
+                        style={{ borderColor: "var(--bi-border)" }}
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold mb-1">{isFa ? "آدرس سرور Domain Controller" : "DC Server URL"}</label>
+                      <input
+                        value={adFormServerUrl}
+                        onChange={(e) => setAdFormServerUrl(e.target.value)}
+                        placeholder="ldap://10.128.3.10:389 or ldaps://dc01.company.local:636"
+                        className="w-full px-3 py-2 rounded border bg-transparent font-mono"
+                        style={{ borderColor: "var(--bi-border)" }}
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold mb-1">{isFa ? "Base DN (مسیر جستجو در AD)" : "Base DN"}</label>
+                      <input
+                        value={adFormBaseDn}
+                        onChange={(e) => setAdFormBaseDn(e.target.value)}
+                        placeholder="DC=company,DC=local"
+                        className="w-full px-3 py-2 rounded border bg-transparent font-mono"
+                        style={{ borderColor: "var(--bi-border)" }}
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold mb-1">{isFa ? "حساب سرویس (Bind DN / UPN)" : "Bind DN or UPN"}</label>
+                      <input
+                        value={adFormBindDn}
+                        onChange={(e) => setAdFormBindDn(e.target.value)}
+                        placeholder="CN=svc-nexusbi,OU=ServiceAccounts,DC=company,DC=local"
+                        className="w-full px-3 py-2 rounded border bg-transparent font-mono"
+                        style={{ borderColor: "var(--bi-border)" }}
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold mb-1">
+                        {editingAdId
+                          ? isFa
+                            ? "رمز حساب سرویس (در صورت تغییر وارد کنید)"
+                            : "Bind Password (leave blank to keep)"
+                          : isFa
+                          ? "رمز حساب سرویس (Bind Password)"
+                          : "Bind Password"}
+                      </label>
+                      <input
+                        type="password"
+                        value={adFormBindPassword}
+                        onChange={(e) => setAdFormBindPassword(e.target.value)}
+                        className="w-full px-3 py-2 rounded border bg-transparent"
+                        style={{ borderColor: "var(--bi-border)" }}
+                        required={!editingAdId}
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold mb-1">{isFa ? "سیاست همگام‌سازی" : "Sync Policy"}</label>
+                      <select
+                        value={adFormSyncPolicy}
+                        onChange={(e) => setAdFormSyncPolicy(e.target.value as "on_login" | "manual")}
+                        className="w-full px-3 py-2 rounded border bg-transparent"
+                        style={{ borderColor: "var(--bi-border)" }}
+                      >
+                        <option value="on_login">
+                          {isFa ? "همگام‌سازی خودکار هنگام ورود کاربر + دستی (پیشنهادی)" : "Sync on login + manual (Recommended)"}
+                        </option>
+                        <option value="manual">{isFa ? "فقط همگام‌سازی دستی" : "Manual sync only"}</option>
+                      </select>
+                    </div>
+                    <div className="md:col-span-2">
+                      <label className="block font-semibold mb-1">
+                        {isFa
+                          ? "فیلتر گروه‌های مجاز AD (اختیاری — با کاما جدا کنید؛ خالی = کل دامنه)"
+                          : "Allowed AD Group CNs (optional, comma-separated; blank = all)"}
+                      </label>
+                      <input
+                        value={adFormSelectedGroups}
+                        onChange={(e) => setAdFormSelectedGroups(e.target.value)}
+                        placeholder="BI-Admins, BI-Analysts, BI-Viewers"
+                        className="w-full px-3 py-2 rounded border bg-transparent font-mono"
+                        style={{ borderColor: "var(--bi-border)" }}
+                      />
                     </div>
                   </div>
-                )}
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={adFormUseLdaps}
+                        onChange={(e) => setAdFormUseLdaps(e.target.checked)}
+                      />
+                      <span>
+                        {isFa
+                          ? "استفاده از LDAPS امن (پورت 636 و گواهی TLS معتبر)"
+                          : "Use LDAPS (TLS on port 636 with trusted CA certificate)"}
+                      </span>
+                    </label>
+                    <div className="flex gap-2">
+                      {editingAdId && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowAdForm(false);
+                            resetAdForm();
+                          }}
+                          className="px-3 py-1.5 rounded border font-semibold"
+                          style={{ borderColor: "var(--bi-border)" }}
+                        >
+                          {isFa ? "انصراف" : "Cancel"}
+                        </button>
+                      )}
+                      <button
+                        type="submit"
+                        disabled={adBusy}
+                        className="px-4 py-1.5 rounded text-white font-semibold"
+                        style={{ background: "var(--bi-primary)" }}
+                      >
+                        {adBusy
+                          ? "..."
+                          : editingAdId
+                          ? isFa
+                            ? "ذخیره تغییرات AD"
+                            : "Update AD Connection"
+                          : isFa
+                          ? "ثبت اتصال Active Directory"
+                          : "Save AD Connection"}
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              )}
 
-                {adSyncJobs.length > 0 && (
-                  <div className="space-y-1 pt-2 border-t" style={{ borderColor: "var(--bi-border)" }}>
-                    <div className="font-bold">{isFa ? "تاریخچه همگام‌سازی‌های اخیر" : "Recent Sync Jobs"}</div>
-                    {adSyncJobs.slice(0, 5).map((j: any) => (
-                      <div key={j.id} className="p-2 rounded border flex justify-between" style={{ borderColor: "var(--bi-border)" }}>
-                        <span>
-                          {j.sync_type} — <b>{j.status}</b> (+{j.users_imported} / ~{j.users_updated} / -{j.users_deactivated})
-                        </span>
-                        <span className="opacity-60">{new Date(j.started_at).toLocaleString(isFa ? "fa-IR" : "en-US")}</span>
+              {primaryAd && (
+                <div className="space-y-4 pt-2 border-t" style={{ borderColor: "var(--bi-border)" }}>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-bold">
+                        {primaryAd.name} ({primaryAd.domain_name})
+                      </h3>
+                      <p className="opacity-75">
+                        {isFa ? "حالت" : "Mode"}: <b>{primaryAd.directory_mode}</b> · {primaryAd.server_url} · Base DN:{" "}
+                        <code>{primaryAd.base_dn}</code> · {isFa ? "سیاست" : "Sync"}: <b>{primaryAd.sync_policy}</b>
+                        {primaryAd.selected_groups?.length > 0 && (
+                          <> · {isFa ? "گروه‌ها" : "Groups"}: <code>{primaryAd.selected_groups.join(", ")}</code></>
+                        )}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => openEditAdForm(primaryAd)}
+                        className="px-2.5 py-1.5 rounded border font-semibold flex items-center gap-1"
+                        style={{ borderColor: "var(--bi-border)" }}
+                      >
+                        <Edit3 className="w-3.5 h-3.5" /> {isFa ? "ویرایش" : "Edit"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteAdConnection(primaryAd)}
+                        className="px-2.5 py-1.5 rounded border text-red-500 font-semibold flex items-center gap-1"
+                        style={{ borderColor: "var(--bi-border)" }}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" /> {isFa ? "حذف" : "Delete"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleTestAd}
+                        className="px-3 py-1.5 rounded border font-semibold"
+                        style={{ borderColor: "var(--bi-border)" }}
+                      >
+                        {isFa ? "تست اتصال AD" : "Test AD Bind"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleSyncAd}
+                        className="px-3 py-1.5 rounded text-white font-semibold flex items-center gap-1"
+                        style={{ background: "var(--bi-primary)" }}
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" /> {isFa ? "همگام‌سازی فوری کاربران و گروه‌ها" : "Sync Now"}
+                      </button>
+                    </div>
+                  </div>
+
+                  {adSyncResult && (
+                    <div className="p-3 rounded border bg-emerald-500/10 text-emerald-500 font-semibold">
+                      {isFa
+                        ? `وضعیت همگام‌سازی (${adSyncResult.status}): ${adSyncResult.users_imported} واردشده، ${adSyncResult.users_updated} به‌روزرسانی، ${adSyncResult.users_deactivated} غیرفعال، ${adSyncResult.groups_synced} گروه`
+                        : `Synced`}
+                    </div>
+                  )}
+
+                  <div className="flex gap-2">
+                    <input
+                      value={adSearchQ}
+                      onChange={(e) => setAdSearchQ(e.target.value)}
+                      placeholder={isFa ? "جستجو در کاربران و گروه‌های دایرکتوری..." : "Search AD Users & Groups..."}
+                      className="flex-1 px-3 py-2 rounded border bg-transparent"
+                      style={{ borderColor: "var(--bi-border)" }}
+                    />
+                    <button
+                      type="button"
+                      onClick={handleSearchAd}
+                      className="px-4 py-2 rounded border font-semibold"
+                      style={{ borderColor: "var(--bi-border)" }}
+                    >
+                      {isFa ? "جستجو در AD" : "Search AD"}
+                    </button>
+                  </div>
+
+                  {adPreview && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <div className="border rounded p-3" style={{ borderColor: "var(--bi-border)" }}>
+                        <div className="font-bold mb-1">کاربران دایرکتوری ({adPreview.users?.length || 0})</div>
+                        {(adPreview.users || []).map((u: any) => (
+                          <div key={u.sAMAccountName} className="py-1 border-b" style={{ borderColor: "var(--bi-border)" }}>
+                            <b>{u.sAMAccountName}</b> ({u.displayName}) — {u.department} [{u.enabled ? "فعال" : "غیرفعال"}]
+                          </div>
+                        ))}
                       </div>
-                    ))}
-                  </div>
-                )}
+                      <div className="border rounded p-3" style={{ borderColor: "var(--bi-border)" }}>
+                        <div className="font-bold mb-1">گروه‌های امنیتی ({adPreview.groups?.length || 0})</div>
+                        {(adPreview.groups || []).map((g: any) => (
+                          <div key={g.dn} className="py-1 border-b" style={{ borderColor: "var(--bi-border)" }}>
+                            <b>{g.cn}</b>{" "}
+                            {g.mapped_role_slug && (
+                              <>
+                                ← نقش نگاشت‌شده: <code>{g.mapped_role_slug}</code>
+                              </>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {adSyncJobs.length > 0 && (
+                    <div className="space-y-1 pt-2 border-t" style={{ borderColor: "var(--bi-border)" }}>
+                      <div className="font-bold">{isFa ? "تاریخچه همگام‌سازی‌های اخیر" : "Recent Sync Jobs"}</div>
+                      {adSyncJobs.slice(0, 5).map((j: any) => (
+                        <div key={j.id} className="p-2 rounded border flex justify-between" style={{ borderColor: "var(--bi-border)" }}>
+                          <span>
+                            {j.sync_type} — <b>{j.status}</b> (+{j.users_imported} / ~{j.users_updated} / -{j.users_deactivated})
+                          </span>
+                          <span className="opacity-60">{new Date(j.started_at).toLocaleString(isFa ? "fa-IR" : "en-US")}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* AD Group -> NexusBI Role Mapping */}
+            <div className="bi-card p-5 space-y-3">
+              <div>
+                <h3 className="text-sm font-bold">
+                  {isFa ? "نگاشت گروه‌های Active Directory به نقش‌های دسترسی" : "Map Active Directory Groups to NexusBI Roles"}
+                </h3>
+                <p className="opacity-75 mt-0.5">
+                  {isFa
+                    ? "پس از همگام‌سازی، برای هر گروه AD مشخص کنید اعضای آن چه نقشی (مثلاً مدیر سیستم، طراح داشبورد، تحلیلگر داده یا بیننده گزارش) داشته باشند."
+                    : "After syncing AD groups, assign one or more NexusBI roles to each group. Every member inherits those permissions automatically."}
+                </p>
               </div>
-            ) : (
-              <div className="bi-card p-5 text-center opacity-75">
-                {isFa ? "هیچ اتصال Active Directory / LDAP پیکربندی نشده است." : "No AD connections configured."}
-              </div>
-            )}
+              {groups.filter((g) => g.source === "active_directory").length === 0 ? (
+                <div className="p-4 rounded border text-center opacity-70" style={{ borderColor: "var(--bi-border)" }}>
+                  {isFa
+                    ? "هنوز گروه Active Directory همگام‌سازی نشده است. ابتدا اتصال AD را ذخیره کرده و روی «همگام‌سازی فوری» کلیک کنید."
+                    : "No Active Directory groups synced yet. Save an AD connection and click Sync Now."}
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {groups
+                    .filter((g) => g.source === "active_directory")
+                    .map((g) => {
+                      const selectedRoleIds = groupRoleDrafts[g.id] || [];
+                      return (
+                        <div
+                          key={g.id}
+                          className="p-3 rounded-lg border flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3"
+                          style={{ borderColor: "var(--bi-border)" }}
+                        >
+                          <div>
+                            <div className="font-bold">
+                              {g.name}{" "}
+                              <span className="font-normal opacity-70">
+                                ({Array.isArray(g.member_user_ids) ? g.member_user_ids.length : 0} {isFa ? "عضو" : "members"})
+                              </span>
+                            </div>
+                            {g.description && <div className="opacity-70">{g.description}</div>}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            {roles.map((r) => {
+                              const checked = selectedRoleIds.includes(r.id);
+                              return (
+                                <label
+                                  key={r.id}
+                                  className="px-2 py-1 rounded border cursor-pointer flex items-center gap-1.5"
+                                  style={{ borderColor: checked ? "var(--bi-primary)" : "var(--bi-border)" }}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={(e) => {
+                                      const next = e.target.checked
+                                        ? Array.from(new Set([...selectedRoleIds, r.id]))
+                                        : selectedRoleIds.filter((id) => id !== r.id);
+                                      setGroupRoleDrafts((prev) => ({ ...prev, [g.id]: next }));
+                                    }}
+                                  />
+                                  <span>{formatRoleLabel(r, isFa)}</span>
+                                </label>
+                              );
+                            })}
+                            <button
+                              type="button"
+                              onClick={() => handleSaveGroupRoles(g)}
+                              className="px-3 py-1 rounded text-white font-semibold"
+                              style={{ background: "var(--bi-primary)" }}
+                            >
+                              {isFa ? "ذخیره نقش" : "Save Roles"}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                </div>
+              )}
+            </div>
           </div>
         )}
 

@@ -27,6 +27,7 @@ export interface AuthStatusInfo {
   demo_mode: boolean;
   setup_token_required: boolean;
   environment?: string;
+  ad_domains?: string[];
 }
 
 export interface UserWorkspacePreferences {

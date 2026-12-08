@@ -127,9 +127,28 @@ class DirectoryCreate(BaseModel):
     base_dn: str
     bind_dn: str
     bind_password: str
-    directory_mode: str = "mock_ad"  # ldap | mock_ad
-    sync_policy: str = "manual"
+    directory_mode: str = "ldap"  # ldap | mock_ad
+    sync_policy: str = "on_login"
     selected_groups: list[str] = []
+
+
+class DirectoryUpdate(BaseModel):
+    name: Optional[str] = None
+    domain_name: Optional[str] = None
+    server_url: Optional[str] = None
+    use_ldaps: Optional[bool] = None
+    base_dn: Optional[str] = None
+    bind_dn: Optional[str] = None
+    bind_password: Optional[str] = None
+    directory_mode: Optional[str] = None
+    sync_policy: Optional[str] = None
+    selected_groups: Optional[list[str]] = None
+    is_active: Optional[bool] = None
+
+
+class GroupRoleUpdate(BaseModel):
+    role_ids: list[str] = []
+    reason: Optional[str] = None
 
 
 class MockAdMutateUser(BaseModel):
@@ -705,6 +724,32 @@ def update_group(
     return {"status": "updated"}
 
 
+@router.put("/groups/{group_id}/roles")
+def update_group_roles(
+    group_id: str, body: GroupRoleUpdate, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+):
+    enforce_permission(db, user, "admin", "*", "edit", ip_address=get_client_ip(request))
+    g = get_group_for_org(db, group_id, user.organization_id)
+    valid_roles = _validate_org_roles(db, user, body.role_ids)
+    old_roles = [
+        r.name
+        for r in db.query(Role).join(GroupRole, GroupRole.role_id == Role.id).filter(GroupRole.group_id == g.id).all()
+    ]
+    db.query(GroupRole).filter(GroupRole.group_id == g.id).delete()
+    for r in valid_roles:
+        db.add(GroupRole(group_id=g.id, role_id=r.id))
+    record_audit(
+        db, user.organization_id, "group_roles_updated", "group", resource_id=g.id,
+        user_id=user.id, username=user.username, ip_address=get_client_ip(request),
+        before_state={"group": g.name, "roles": old_roles},
+        after_state={"group": g.name, "roles": [r.name for r in valid_roles]},
+        details={"reason": body.reason} if body.reason else {},
+    )
+    _invalidate_org_caches(db, user.organization_id)
+    db.commit()
+    return {"status": "updated", "role_ids": [r.id for r in valid_roles]}
+
+
 # ---------------- PERMISSION MATRIX (Section 22) ----------------
 @router.get("/permissions/matrix")
 def get_permission_matrix(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
@@ -1024,24 +1069,103 @@ def list_ad_connections(user: User = Depends(get_current_user), db: Session = De
 
 
 @router.post("/ad/connections")
-def create_ad_connection(body: DirectoryCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    enforce_permission(db, user, "admin", "*", "add")
+def create_ad_connection(
+    body: DirectoryCreate, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+):
+    enforce_permission(db, user, "admin", "*", "add", ip_address=get_client_ip(request))
+    mode = (body.directory_mode or "ldap").strip().lower()
+    if mode not in ("ldap", "mock_ad"):
+        raise HTTPException(status_code=400, detail="Unsupported directory_mode; expected 'ldap' or 'mock_ad'")
     dc = DirectoryConnection(
         organization_id=user.organization_id,
-        name=body.name,
-        domain_name=body.domain_name,
-        server_url=body.server_url,
+        name=body.name.strip(),
+        domain_name=body.domain_name.strip(),
+        server_url=body.server_url.strip(),
         use_ldaps=body.use_ldaps,
-        base_dn=body.base_dn,
-        bind_dn=body.bind_dn,
+        base_dn=body.base_dn.strip(),
+        bind_dn=body.bind_dn.strip(),
         bind_password_encrypted=encrypt_secret(body.bind_password),
-        directory_mode=body.directory_mode,
-        sync_policy=body.sync_policy,
-        selected_groups_json=body.selected_groups,
+        directory_mode=mode,
+        sync_policy=(body.sync_policy or "on_login").strip(),
+        selected_groups_json=[g.strip() for g in body.selected_groups if g and g.strip()],
     )
     db.add(dc)
+    db.flush()
+    record_audit(
+        db, user.organization_id, "ad_connection_created", "directory_connection",
+        resource_id=dc.id, user_id=user.id, username=user.username,
+        ip_address=get_client_ip(request),
+        after_state={"name": dc.name, "domain": dc.domain_name, "server_url": dc.server_url, "mode": dc.directory_mode},
+    )
     db.commit()
     return {"id": dc.id, "name": dc.name}
+
+
+@router.put("/ad/connections/{conn_id}")
+def update_ad_connection(
+    conn_id: str, body: DirectoryUpdate, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+):
+    enforce_permission(db, user, "admin", "*", "edit", ip_address=get_client_ip(request))
+    dc = (
+        db.query(DirectoryConnection)
+        .filter(DirectoryConnection.id == conn_id, DirectoryConnection.organization_id == user.organization_id)
+        .first()
+    )
+    if not dc:
+        raise HTTPException(status_code=404, detail="AD connection not found")
+    if body.name is not None:
+        dc.name = body.name.strip()
+    if body.domain_name is not None:
+        dc.domain_name = body.domain_name.strip()
+    if body.server_url is not None:
+        dc.server_url = body.server_url.strip()
+    if body.use_ldaps is not None:
+        dc.use_ldaps = body.use_ldaps
+    if body.base_dn is not None:
+        dc.base_dn = body.base_dn.strip()
+    if body.bind_dn is not None:
+        dc.bind_dn = body.bind_dn.strip()
+    if body.bind_password:
+        dc.bind_password_encrypted = encrypt_secret(body.bind_password)
+    if body.directory_mode is not None:
+        dc.directory_mode = body.directory_mode.strip().lower()
+    if body.sync_policy is not None:
+        dc.sync_policy = body.sync_policy.strip()
+    if body.selected_groups is not None:
+        dc.selected_groups_json = [g.strip() for g in body.selected_groups if g and g.strip()]
+    if body.is_active is not None:
+        dc.is_active = body.is_active
+    record_audit(
+        db, user.organization_id, "ad_connection_updated", "directory_connection",
+        resource_id=dc.id, user_id=user.id, username=user.username,
+        ip_address=get_client_ip(request),
+        after_state={"name": dc.name, "domain": dc.domain_name, "server_url": dc.server_url, "is_active": dc.is_active},
+    )
+    db.commit()
+    return {"status": "updated", "id": dc.id}
+
+
+@router.delete("/ad/connections/{conn_id}")
+def delete_ad_connection(
+    conn_id: str, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+):
+    enforce_permission(db, user, "admin", "*", "delete", ip_address=get_client_ip(request))
+    dc = (
+        db.query(DirectoryConnection)
+        .filter(DirectoryConnection.id == conn_id, DirectoryConnection.organization_id == user.organization_id)
+        .first()
+    )
+    if not dc:
+        raise HTTPException(status_code=404, detail="AD connection not found")
+    before = {"name": dc.name, "domain": dc.domain_name}
+    db.delete(dc)
+    record_audit(
+        db, user.organization_id, "ad_connection_deleted", "directory_connection",
+        resource_id=conn_id, user_id=user.id, username=user.username,
+        ip_address=get_client_ip(request), before_state=before,
+    )
+    db.commit()
+    return {"status": "deleted"}
 
 
 @router.post("/ad/connections/{conn_id}/test")

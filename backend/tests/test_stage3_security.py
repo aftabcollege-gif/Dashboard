@@ -999,3 +999,97 @@ def test_stage3_admin_disable_user_revokes_active_sessions(client, admin_headers
         headers={"X-Auth-Mode": "bearer"},
     )
     assert ref.status_code == 401
+
+
+def test_stage3_ad_connection_crud_dn_sync_and_group_role_mapping(client, admin_headers):
+    from types import SimpleNamespace
+
+    suffix = uuid.uuid4().hex[:6]
+    domain = f"adreal-{suffix}.local"
+    create_res = client.post(
+        "/api/v1/rbac/ad/connections",
+        headers=admin_headers,
+        json={
+            "name": f"Corp AD {suffix}",
+            "domain_name": domain,
+            "server_url": "dc01.corp.local",
+            "use_ldaps": False,
+            "base_dn": "DC=corp,DC=local",
+            "bind_dn": "CN=svc-bi,DC=corp,DC=local",
+            "bind_password": "BindSecret!2026",
+            "directory_mode": "ldap",
+            "sync_policy": "on_login",
+            "selected_groups": ["BI-Analysts"],
+        },
+    )
+    assert create_res.status_code == 200, create_res.text
+    conn_id = create_res.json()["id"]
+
+    status_res = client.get("/api/v1/auth/status")
+    assert status_res.status_code == 200
+    assert domain in status_res.json()["ad_domains"]
+
+    upd_res = client.put(
+        f"/api/v1/rbac/ad/connections/{conn_id}",
+        headers=admin_headers,
+        json={"server_url": "ldaps://dc01.corp.local:636", "use_ldaps": True},
+    )
+    assert upd_res.status_code == 200
+
+    # Simulate real Windows AD entries where memberOf contains full Distinguished Names and objectGUID is raw 16 bytes
+    raw_guid = uuid.uuid4().bytes_le
+    sam = f"winuser_{suffix}"
+    fake_user_entry = SimpleNamespace(
+        entry_dn=f"CN={sam},OU=Users,DC=corp,DC=local",
+        objectGUID=SimpleNamespace(value=raw_guid),
+        sAMAccountName=SimpleNamespace(value=sam),
+        userPrincipalName=SimpleNamespace(value=f"{sam}@{domain}"),
+        mail=SimpleNamespace(value=None),
+        displayName=SimpleNamespace(value="Windows AD User"),
+        department=SimpleNamespace(value="BI"),
+        title=SimpleNamespace(value="Analyst"),
+        userAccountControl=SimpleNamespace(value="512"),
+        memberOf=SimpleNamespace(values=[f"CN=BI-Analysts,OU=Groups,DC=corp,DC=local"]),
+    )
+    fake_group_entry = SimpleNamespace(
+        entry_dn="CN=BI-Analysts,OU=Groups,DC=corp,DC=local",
+        cn=SimpleNamespace(value="BI-Analysts"),
+        description=SimpleNamespace(value="BI Analysts AD Group"),
+    )
+
+    class _FakeLdapConn:
+        def __init__(self):
+            self.entries = []
+            self._call = 0
+
+        def search(self, *args, **kwargs):
+            self._call += 1
+            self.entries = [fake_user_entry] if self._call == 1 else [fake_group_entry]
+
+        def unbind(self):
+            pass
+
+    with patch("app.engines.ad_ldap.ldap3.Connection", return_value=_FakeLdapConn()):
+        sync_res = client.post(f"/api/v1/rbac/ad/connections/{conn_id}/sync", headers=admin_headers)
+    assert sync_res.status_code == 200, sync_res.text
+    assert sync_res.json()["users_imported"] == 1
+    assert sync_res.json()["groups_synced"] == 1
+
+    groups_res = client.get("/api/v1/rbac/groups", headers=admin_headers)
+    assert groups_res.status_code == 200
+    ad_grp = next((g for g in groups_res.json() if g["name"] == "BI-Analysts"), None)
+    assert ad_grp is not None and ad_grp["source"] == "active_directory"
+
+    roles_res = client.get("/api/v1/rbac/roles", headers=admin_headers)
+    analyst_role = next(r for r in roles_res.json()["roles"] if r["slug"] == "data_analyst")
+    map_res = client.put(
+        f"/api/v1/rbac/groups/{ad_grp['id']}/roles",
+        headers=admin_headers,
+        json={"role_ids": [analyst_role["id"]], "reason": "Map BI-Analysts to Data Analyst"},
+    )
+    assert map_res.status_code == 200, map_res.text
+    assert analyst_role["id"] in map_res.json()["role_ids"]
+
+    del_res = client.delete(f"/api/v1/rbac/ad/connections/{conn_id}", headers=admin_headers)
+    assert del_res.status_code == 200
+

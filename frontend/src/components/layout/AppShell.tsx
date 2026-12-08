@@ -243,14 +243,24 @@ function InitialSetupScreen() {
 function LoginScreen() {
   const { t, locale, setLocale, refreshUser, showToast, authStatus } = useBi();
   const demoMode = authStatus?.demo_mode === true;
+  const configuredDomains = Array.isArray(authStatus?.ad_domains) ? authStatus.ad_domains : [];
+  const firstAdDomain = configuredDomains[0] || "";
   const [authMode, setAuthMode] = useState<"local" | "active_directory">("local");
   const [username, setUsername] = useState(demoMode ? "admin" : "");
   const [password, setPassword] = useState(demoMode ? "Admin!2026" : "");
-  const [domain, setDomain] = useState("corp.enterprise.local");
+  const [domain, setDomain] = useState(
+    firstAdDomain || (demoMode ? "corp.enterprise.local" : "")
+  );
   const [mfaRequired, setMfaRequired] = useState(false);
   const [mfaCode, setMfaCode] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (firstAdDomain) {
+      setDomain((prev) => prev || firstAdDomain);
+    }
+  }, [firstAdDomain]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -263,7 +273,7 @@ function LoginScreen() {
           username: username.trim(),
           password,
           auth_mode: authMode,
-          domain: authMode === "active_directory" ? domain.trim() : undefined,
+          domain: authMode === "active_directory" && domain.trim() ? domain.trim() : undefined,
           mfa_code: mfaRequired ? mfaCode.replace(/[۰-۹]/g, (d) => String("۰۱۲۳۴۵۶۷۸۹".indexOf(d))).trim() : undefined,
         }),
       });
@@ -348,12 +358,28 @@ function LoginScreen() {
           {authMode === "active_directory" && (
             <div>
               <label className="block text-xs font-semibold mb-1">Domain</label>
-              <input
-                value={domain}
-                onChange={(e) => setDomain(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg border text-sm bg-transparent"
-                style={{ borderColor: "var(--bi-border)" }}
-              />
+              {configuredDomains.length > 1 ? (
+                <select
+                  value={domain}
+                  onChange={(e) => setDomain(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border text-sm bg-transparent"
+                  style={{ borderColor: "var(--bi-border)" }}
+                >
+                  {configuredDomains.map((d) => (
+                    <option key={d} value={d}>
+                      {d}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  value={domain}
+                  onChange={(e) => setDomain(e.target.value)}
+                  placeholder={configuredDomains[0] || "e.g. company.local (or leave blank for default AD)"}
+                  className="w-full px-3 py-2 rounded-lg border text-sm bg-transparent"
+                  style={{ borderColor: "var(--bi-border)" }}
+                />
+              )}
             </div>
           )}
           <div>

@@ -135,6 +135,13 @@ def auth_status(db: Session = Depends(get_db)):
         .first()
     )
     needs_setup = (user_count == 0) and not (boot_state and boot_state.completed)
+    ad_domains = [
+        row[0]
+        for row in db.query(DirectoryConnection.domain_name)
+        .filter(DirectoryConnection.is_active == True)
+        .all()
+        if row and row[0]
+    ]
     return {
         "needs_initial_setup": needs_setup,
         "demo_mode": bool(settings.BI_SEED_DEMO_USERS and settings.ENVIRONMENT != "production"),
@@ -142,6 +149,7 @@ def auth_status(db: Session = Depends(get_db)):
             needs_setup and (settings.BI_INITIAL_SETUP_TOKEN or settings.ENVIRONMENT == "production")
         ),
         "environment": settings.ENVIRONMENT,
+        "ad_domains": ad_domains,
     }
 
 
