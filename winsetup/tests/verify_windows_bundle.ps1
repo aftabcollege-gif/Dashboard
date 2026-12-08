@@ -17,49 +17,26 @@ $ErrorActionPreference = "Stop"
 $TestsDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $WinSetupDir = Split-Path -Parent $TestsDir
 if (-not $InstallerPath) { $InstallerPath = Join-Path $WinSetupDir "dist\setup.exe" }
-if (-not $InstallDir) { $InstallDir = Join-Path $env:TEMP ("NexusBI_CleanVerify_" + [Guid]::NewGuid().ToString("N").Substring(0, 8)) }
+$IsAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $InstallDir) {
+    $baseInst = if ($IsAdmin) { $env:ProgramFiles } else { $env:TEMP }
+    $InstallDir = Join-Path $baseInst ("NexusBI_CleanVerify_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+}
 $ServerDataRoot = Join-Path $env:ProgramData ("NexusBI_VerifyServer_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
 $TestDataRoot = Join-Path $env:LOCALAPPDATA ("NexusBI_VerifyData_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
 $DataDir = Join-Path $TestDataRoot "data"
+$SetupLog = Join-Path $env:TEMP ("nexusbi_setup_verify_" + [Guid]::NewGuid().ToString("N").Substring(0, 8) + ".log")
 
 if (-not (Test-Path $InstallerPath)) {
     throw "Installer not found at $InstallerPath. Run winsetup\build.ps1 first."
 }
 
-$IsAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 $InstallerInfo = Get-Item $InstallerPath
 $InstallerSha = (Get-FileHash -Path $InstallerPath -Algorithm SHA256).Hash
 Write-Host "Installer: $($InstallerInfo.FullName) ($([Math]::Round($InstallerInfo.Length / 1MB, 2)) MB, SHA256=$InstallerSha, Admin=$IsAdmin)"
 
 $srvPort = 19300
 $srvSecPort = 19080
-
-Write-Host "=== 1. Installing setup.exe silently in Windows Server mode into $InstallDir ==="
-$installArgs = @(
-    "/VERYSILENT",
-    "/NORESTART",
-    "/SUPPRESSMSGBOXES",
-    "/DIR=`"$InstallDir`"",
-    "/MODE=server",
-    "/PORT=$srvPort",
-    "/SECONDARYPORT=$srvSecPort",
-    "/SERVERIP=10.128.3.35",
-    "/DATADIR=`"$ServerDataRoot`""
-)
-if (-not $IsAdmin) {
-    $installArgs = @("/VERYSILENT", "/NORESTART", "/SUPPRESSMSGBOXES", "/CURRENTUSER", "/DIR=`"$InstallDir`"", "/MODE=desktop")
-}
-$proc = Start-Process -FilePath $InstallerPath -ArgumentList $installArgs -Wait -PassThru
-if ($proc.ExitCode -ne 0) {
-    throw "Installer exited with code $($proc.ExitCode)"
-}
-
-foreach ($required in @("NexusBI.exe", "install_mode.json", "runtime\python\python.exe", "runtime\node\node.exe", "runtime\web_gateway.mjs", "backend\app\main.py", "frontend\.next\standalone\server.js", "unins000.exe")) {
-    $p = Join-Path $InstallDir $required
-    if (-not (Test-Path $p)) {
-        throw "Missing expected installed file: $p"
-    }
-}
 
 $origPath = $env:PATH
 $backendProc = $null
@@ -83,6 +60,34 @@ foreach ($k in $tempEnvNames) {
 }
 
 try {
+    Write-Host "=== 1. Installing setup.exe silently in Windows Server mode into $InstallDir ==="
+    $installArgs = @(
+        "/VERYSILENT",
+        "/NORESTART",
+        "/SUPPRESSMSGBOXES",
+        "/LOG=`"$SetupLog`"",
+        "/DIR=`"$InstallDir`"",
+        "/MODE=server",
+        "/PORT=$srvPort",
+        "/SECONDARYPORT=$srvSecPort",
+        "/SERVERIP=10.128.3.35",
+        "/DATADIR=`"$ServerDataRoot`""
+    )
+    if (-not $IsAdmin) {
+        $installArgs = @("/VERYSILENT", "/NORESTART", "/SUPPRESSMSGBOXES", "/LOG=`"$SetupLog`"", "/CURRENTUSER", "/DIR=`"$InstallDir`"", "/MODE=desktop")
+    }
+    $proc = Start-Process -FilePath $InstallerPath -ArgumentList $installArgs -Wait -PassThru
+    if ($proc.ExitCode -ne 0) {
+        throw "Installer exited with code $($proc.ExitCode)"
+    }
+
+    foreach ($required in @("NexusBI.exe", "install_mode.json", "runtime\python\python.exe", "runtime\node\node.exe", "runtime\web_gateway.mjs", "backend\app\main.py", "frontend\.next\standalone\server.js", "unins000.exe")) {
+        $p = Join-Path $InstallDir $required
+        if (-not (Test-Path $p)) {
+            throw "Missing expected installed file: $p"
+        }
+    }
+
     $nexusExe = Join-Path $InstallDir "NexusBI.exe"
 
     if ($IsAdmin) {
@@ -370,14 +375,17 @@ try {
 catch {
     $errLine = $_.InvocationInfo.ScriptLineNumber
     $errMsg = $_.Exception.Message
+    $setupTail = if (Test-Path $SetupLog) { ((Get-Content $SetupLog -Tail 30 -ErrorAction SilentlyContinue) -join " | ") } else { "" }
     $srvLog = Join-Path $ServerDataRoot "logs\service.log"
     $srvTail = if (Test-Path $srvLog) { ((Get-Content $srvLog -Tail 25 -ErrorAction SilentlyContinue) -join " | ") } else { "" }
     $srvBeLog = Join-Path $ServerDataRoot "logs\backend.log"
     $srvBeTail = if (Test-Path $srvBeLog) { ((Get-Content $srvBeLog -Tail 20 -ErrorAction SilentlyContinue) -join " | ") } else { "" }
+    $srvGwLog = Join-Path $ServerDataRoot "logs\frontend.log"
+    $srvGwTail = if (Test-Path $srvGwLog) { ((Get-Content $srvGwLog -Tail 15 -ErrorAction SilentlyContinue) -join " | ") } else { "" }
     $beTail = if (Test-Path $beErr) { ((Get-Content $beErr -Tail 25 -ErrorAction SilentlyContinue) -join " | ") } else { "" }
     $beOutTail = if (Test-Path $beOut) { ((Get-Content $beOut -Tail 15 -ErrorAction SilentlyContinue) -join " | ") } else { "" }
     $gwTail = if (Test-Path $gwErr) { ((Get-Content $gwErr -Tail 20 -ErrorAction SilentlyContinue) -join " | ") } else { "" }
-    $summary = ("verify_windows_bundle failed at line {0}: {1} || srvLog: {2} || srvBe: {3} || beErr: {4} || beOut: {5} || gwErr: {6}" -f $errLine, $errMsg, $srvTail, $srvBeTail, $beTail, $beOutTail, $gwTail) -replace "[\r\n]+", " "
+    $summary = ("verify_windows_bundle failed at line {0}: {1} || setupLog: {2} || srvLog: {3} || srvBe: {4} || srvGw: {5} || beErr: {6} || gwErr: {7}" -f $errLine, $errMsg, $setupTail, $srvTail, $srvBeTail, $srvGwTail, $beTail, $gwTail) -replace "[\r\n]+", " "
     if ($summary.Length -gt 3500) { $summary = $summary.Substring(0, 3500) }
     Write-Host "::error::$summary"
     throw

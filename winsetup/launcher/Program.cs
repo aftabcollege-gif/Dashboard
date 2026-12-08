@@ -1216,6 +1216,8 @@ namespace NexusBILauncher
         public const string ServiceId = "NexusBIServer";
         private readonly string _appRoot;
         private NexusRuntimeHost _host;
+        private Thread _startThread;
+        private volatile bool _stopRequested = false;
 
         public NexusWindowsService(string appRoot)
         {
@@ -1228,28 +1230,45 @@ namespace NexusBILauncher
 
         protected override void OnStart(string[] args)
         {
-            RequestAdditionalTime(120000);
+            _stopRequested = false;
+            _startThread = new Thread(StartWorker) { IsBackground = true };
+            _startThread.Start();
+        }
+
+        private void StartWorker()
+        {
             try
             {
                 ServerConfig cfg = ConfigStore.LoadConfig(_appRoot);
                 cfg.mode = "server";
-                _host = new NexusRuntimeHost(_appRoot, cfg, null, delegate(string msg)
+                var host = new NexusRuntimeHost(_appRoot, cfg, null, delegate(string msg)
                 {
                     try { EventLog.WriteEntry(ServiceId, msg, EventLogEntryType.Error); } catch { }
-                    try { Stop(); } catch { }
+                    if (!_stopRequested)
+                    {
+                        try { Stop(); } catch { }
+                    }
                 });
-                _host.Start();
+                _host = host;
+                if (!_stopRequested)
+                {
+                    host.Start();
+                }
             }
             catch (Exception ex)
             {
                 try { EventLog.WriteEntry(ServiceId, "NexusBIServer failed to start: " + ex.ToString(), EventLogEntryType.Error); } catch { }
-                ExitCode = 1;
-                throw;
+                if (!_stopRequested)
+                {
+                    ExitCode = 1;
+                    try { Stop(); } catch { }
+                }
             }
         }
 
         protected override void OnStop()
         {
+            _stopRequested = true;
             RequestAdditionalTime(30000);
             if (_host != null)
             {
@@ -1643,6 +1662,8 @@ namespace NexusBILauncher
             while (DateTime.UtcNow < deadline)
             {
                 if (NexusRuntimeHost.HttpGetOk(healthUrl)) return 0;
+                ServiceControllerStatus? cur = GetServiceStatus();
+                if (!cur.HasValue || cur.Value == ServiceControllerStatus.Stopped) return 1;
                 Thread.Sleep(500);
             }
             return 1;
@@ -2144,12 +2165,12 @@ namespace NexusBILauncher
             }
             if (cmd == "--start-service")
             {
-                return ServerController.StartServiceAndWait(appRoot, 90);
+                return ServerController.StartServiceAndWait(appRoot, 120);
             }
             if (cmd == "--restart-service")
             {
                 ServerController.StopService(appRoot);
-                return ServerController.StartServiceAndWait(appRoot, 90);
+                return ServerController.StartServiceAndWait(appRoot, 120);
             }
             if (cmd == "--stop-service")
             {
