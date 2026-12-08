@@ -1595,6 +1595,19 @@ namespace NexusBILauncher
             }
         }
 
+        private static void LogInstallOp(string appRoot, string msg)
+        {
+            try
+            {
+                ServerConfig cfg = ConfigStore.LoadConfig(appRoot);
+                string logDir = Path.Combine(cfg.ResolveDataRoot(), "logs");
+                Directory.CreateDirectory(logDir);
+                string p = Path.Combine(logDir, "install_ops.log");
+                File.AppendAllText(p, string.Format("[{0:yyyy-MM-dd HH:mm:ss}] {1}\r\n", DateTime.Now, msg), new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
         private static int RunHiddenProcess(string exe, string args, int timeoutMs)
         {
             var psi = new ProcessStartInfo
@@ -1616,14 +1629,17 @@ namespace NexusBILauncher
             StopService(appRoot);
             string exePath = Path.Combine(appRoot, "NexusBI.exe");
             string binPath = string.Format("\\\"{0}\\\" --service", exePath);
+            int rc = 0;
 
             if (GetServiceStatus().HasValue)
             {
-                RunHiddenProcess("sc.exe", string.Format("config {0} binPath= \"{1}\" start= auto DisplayName= \"NexusBI Enterprise BI Server\"", NexusWindowsService.ServiceId, binPath), 15000);
+                rc = RunHiddenProcess("sc.exe", string.Format("config {0} binPath= \"{1}\" start= auto DisplayName= \"NexusBI Enterprise BI Server\"", NexusWindowsService.ServiceId, binPath), 15000);
+                LogInstallOp(appRoot, "sc config rc=" + rc + " binPath=" + binPath);
             }
             else
             {
-                int rc = RunHiddenProcess("sc.exe", string.Format("create {0} binPath= \"{1}\" start= auto DisplayName= \"NexusBI Enterprise BI Server\"", NexusWindowsService.ServiceId, binPath), 15000);
+                rc = RunHiddenProcess("sc.exe", string.Format("create {0} binPath= \"{1}\" start= auto DisplayName= \"NexusBI Enterprise BI Server\"", NexusWindowsService.ServiceId, binPath), 15000);
+                LogInstallOp(appRoot, "sc create rc=" + rc + " binPath=" + binPath);
                 if (rc != 0) return rc;
             }
 
@@ -1652,8 +1668,9 @@ namespace NexusBILauncher
                     sc.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(100));
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                LogInstallOp(appRoot, "StartServiceAndWait ServiceController exception: " + ex.Message);
                 return 1;
             }
 
@@ -1661,11 +1678,20 @@ namespace NexusBILauncher
             string healthUrl = string.Format("http://127.0.0.1:{0}/api/v1/health", port);
             while (DateTime.UtcNow < deadline)
             {
-                if (NexusRuntimeHost.HttpGetOk(healthUrl)) return 0;
+                if (NexusRuntimeHost.HttpGetOk(healthUrl))
+                {
+                    LogInstallOp(appRoot, "Service healthy at " + healthUrl);
+                    return 0;
+                }
                 ServiceControllerStatus? cur = GetServiceStatus();
-                if (!cur.HasValue || cur.Value == ServiceControllerStatus.Stopped) return 1;
+                if (!cur.HasValue || cur.Value == ServiceControllerStatus.Stopped)
+                {
+                    LogInstallOp(appRoot, "Service stopped prematurely while waiting for health at " + healthUrl);
+                    return 1;
+                }
                 Thread.Sleep(500);
             }
+            LogInstallOp(appRoot, "Timed out waiting for health at " + healthUrl);
             return 1;
         }
 

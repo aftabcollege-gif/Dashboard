@@ -374,20 +374,39 @@ try {
 }
 catch {
     $errLine = $_.InvocationInfo.ScriptLineNumber
-    $errMsg = $_.Exception.Message
-    $setupTail = if (Test-Path $SetupLog) { ((Get-Content $SetupLog -Tail 30 -ErrorAction SilentlyContinue) -join " | ") } else { "" }
+    $errMsg = ($_.Exception.Message -replace "[\r\n]+", " ")
+    if ($errMsg.Length -gt 350) { $errMsg = $errMsg.Substring(0, 350) }
+    Write-Output ("::error::VERIFY_ERR line={0}: {1}" -f $errLine, $errMsg)
+
+    $setupTail = if (Test-Path $SetupLog) { ((Get-Content $SetupLog -Tail 12 -ErrorAction SilentlyContinue) -join " | ") -replace "[\r\n]+", " " } else { "NO_SETUP_LOG" }
+    if ($setupTail.Length -gt 450) { $setupTail = $setupTail.Substring($setupTail.Length - 450) }
+    Write-Output ("::error::SETUP_LOG: {0}" -f $setupTail)
+
     $srvLog = Join-Path $ServerDataRoot "logs\service.log"
-    $srvTail = if (Test-Path $srvLog) { ((Get-Content $srvLog -Tail 25 -ErrorAction SilentlyContinue) -join " | ") } else { "" }
+    $srvTail = if (Test-Path $srvLog) { ((Get-Content $srvLog -Tail 10 -ErrorAction SilentlyContinue) -join " | ") -replace "[\r\n]+", " " } else { "NO_SRV_LOG" }
+    if ($srvTail.Length -gt 450) { $srvTail = $srvTail.Substring($srvTail.Length - 450) }
+    Write-Output ("::error::SRV_LOG: {0}" -f $srvTail)
+
+    $opsLog = Join-Path $ServerDataRoot "logs\install_ops.log"
+    $opsTail = if (Test-Path $opsLog) { ((Get-Content $opsLog -Tail 10 -ErrorAction SilentlyContinue) -join " | ") -replace "[\r\n]+", " " } else { "NO_OPS_LOG" }
+    if ($opsTail.Length -gt 450) { $opsTail = $opsTail.Substring($opsTail.Length - 450) }
+    Write-Output ("::error::OPS_LOG: {0}" -f $opsTail)
+
     $srvBeLog = Join-Path $ServerDataRoot "logs\backend.log"
-    $srvBeTail = if (Test-Path $srvBeLog) { ((Get-Content $srvBeLog -Tail 20 -ErrorAction SilentlyContinue) -join " | ") } else { "" }
+    $srvBeTail = if (Test-Path $srvBeLog) { ((Get-Content $srvBeLog -Tail 10 -ErrorAction SilentlyContinue) -join " | ") -replace "[\r\n]+", " " } else { "NO_SRV_BE" }
+    if ($srvBeTail.Length -gt 450) { $srvBeTail = $srvBeTail.Substring($srvBeTail.Length - 450) }
     $srvGwLog = Join-Path $ServerDataRoot "logs\frontend.log"
-    $srvGwTail = if (Test-Path $srvGwLog) { ((Get-Content $srvGwLog -Tail 15 -ErrorAction SilentlyContinue) -join " | ") } else { "" }
-    $beTail = if (Test-Path $beErr) { ((Get-Content $beErr -Tail 25 -ErrorAction SilentlyContinue) -join " | ") } else { "" }
-    $beOutTail = if (Test-Path $beOut) { ((Get-Content $beOut -Tail 15 -ErrorAction SilentlyContinue) -join " | ") } else { "" }
-    $gwTail = if (Test-Path $gwErr) { ((Get-Content $gwErr -Tail 20 -ErrorAction SilentlyContinue) -join " | ") } else { "" }
-    $summary = ("verify_windows_bundle failed at line {0}: {1} || setupLog: {2} || srvLog: {3} || srvBe: {4} || srvGw: {5} || beErr: {6} || gwErr: {7}" -f $errLine, $errMsg, $setupTail, $srvTail, $srvBeTail, $srvGwTail, $beTail, $gwTail) -replace "[\r\n]+", " "
-    if ($summary.Length -gt 3500) { $summary = $summary.Substring(0, 3500) }
-    Write-Host "::error::$summary"
+    $srvGwTail = if (Test-Path $srvGwLog) { ((Get-Content $srvGwLog -Tail 10 -ErrorAction SilentlyContinue) -join " | ") -replace "[\r\n]+", " " } else { "NO_SRV_GW" }
+    if ($srvGwTail.Length -gt 450) { $srvGwTail = $srvGwTail.Substring($srvGwTail.Length - 450) }
+    Write-Output ("::error::SRV_BE_GW: {0} || {1}" -f $srvBeTail, $srvGwTail)
+
+    $beTail = if (Test-Path $beErr) { ((Get-Content $beErr -Tail 10 -ErrorAction SilentlyContinue) -join " | ") -replace "[\r\n]+", " " } else { "" }
+    $gwTail = if (Test-Path $gwErr) { ((Get-Content $gwErr -Tail 10 -ErrorAction SilentlyContinue) -join " | ") -replace "[\r\n]+", " " } else { "" }
+    if ($beTail -or $gwTail) {
+        $dbg = ("{0} || {1}" -f $beTail, $gwTail)
+        if ($dbg.Length -gt 450) { $dbg = $dbg.Substring($dbg.Length - 450) }
+        Write-Output ("::error::DIRECT_BE_GW: {0}" -f $dbg)
+    }
     throw
 }
 finally {
