@@ -1,7 +1,12 @@
+import ssl
+import uuid
 from datetime import datetime, timezone
 from typing import Any, Optional
 import ldap3
+from ldap3.utils.conv import escape_filter_chars
+from ldap3.utils.dn import parse_dn
 from sqlalchemy.orm import Session
+from app.config import settings
 from app.core.permissions import permission_resolver
 from app.core.security import decrypt_secret
 from app.models.identity import (
@@ -15,6 +20,7 @@ from app.models.identity import (
     User,
     UserProfile,
     UserRole,
+    UserSession,
 )
 
 # Built-in testable Corporate Active Directory state for 'mock_ad' mode
@@ -102,12 +108,109 @@ def get_mock_directory(domain: str) -> dict[str, Any]:
     return _MOCK_AD_DIRECTORIES[domain]
 
 
+def _normalize_server_url(server_url: str, use_ldaps: bool) -> str:
+    raw = (server_url or "").strip()
+    if raw and not raw.lower().startswith(("ldap://", "ldaps://")):
+        scheme = "ldaps://" if use_ldaps else "ldap://"
+        return f"{scheme}{raw}"
+    return raw
+
+
+def _build_ldap_server(conn_row: DirectoryConnection) -> ldap3.Server:
+    tls = None
+    use_ssl = bool(conn_row.use_ldaps) or (conn_row.server_url or "").strip().lower().startswith("ldaps://")
+    if use_ssl:
+        tls_kwargs: dict[str, Any] = {"validate": ssl.CERT_REQUIRED}
+        if settings.LDAP_TLS_CA_CERT_FILE:
+            tls_kwargs["ca_certs_file"] = settings.LDAP_TLS_CA_CERT_FILE
+        tls = ldap3.Tls(**tls_kwargs)
+    return ldap3.Server(
+        _normalize_server_url(conn_row.server_url, use_ssl),
+        use_ssl=use_ssl,
+        tls=tls,
+        connect_timeout=5,
+    )
+
+
+def _attr_str(entry: Any, attr: str, default: str = "") -> str:
+    if not hasattr(entry, attr):
+        return default
+    field = getattr(entry, attr)
+    val = getattr(field, "value", field)
+    if val is None or val == [] or val == "":
+        return default
+    if isinstance(val, (list, tuple)):
+        return str(val[0]) if val else default
+    return str(val)
+
+
+def _attr_list(entry: Any, attr: str) -> list[str]:
+    if not hasattr(entry, attr):
+        return []
+    field = getattr(entry, attr)
+    val = getattr(field, "values", None)
+    if val is None:
+        val = getattr(field, "value", field)
+    if not val:
+        return []
+    if isinstance(val, (list, tuple)):
+        return [str(v) for v in val if v]
+    return [str(val)]
+
+
+def _extract_guid(entry: Any, fallback: str) -> str:
+    if hasattr(entry, "objectGUID"):
+        field = getattr(entry, "objectGUID")
+        raw = getattr(field, "value", field)
+        if isinstance(raw, (bytes, bytearray)) and len(raw) == 16:
+            return str(uuid.UUID(bytes_le=bytes(raw)))
+        if raw:
+            return str(raw)
+    return fallback
+
+
+def _extract_cn(dn_or_cn: str) -> str:
+    s = (dn_or_cn or "").strip()
+    if not s:
+        return ""
+    if "=" in s:
+        try:
+            parts = parse_dn(s)
+            if parts and parts[0][1]:
+                return parts[0][1].strip()
+        except Exception:
+            first = s.split(",", 1)[0]
+            if "=" in first:
+                return first.split("=", 1)[1].strip()
+    return s
+
+
+def _expand_group_tokens(items: list[str]) -> set[str]:
+    tokens: set[str] = set()
+    for item in items:
+        s = (item or "").strip()
+        if not s:
+            continue
+        tokens.add(s.lower())
+        cn = _extract_cn(s)
+        if cn:
+            tokens.add(cn.lower())
+    return tokens
+
+
+def _revoke_sessions(db: Session, user_id: str) -> None:
+    db.query(UserSession).filter(UserSession.user_id == user_id, UserSession.is_revoked == False).update(
+        {"is_revoked": True}, synchronize_session=False
+    )
+
+
 class ActiveDirectoryEngine:
     """
     Enterprise Active Directory & LDAP/LDAPS Engine (Section 19B).
     - Never stores AD passwords in the application database!
-    - Supports 'ldap'/'ldaps' via real ldap3 protocol AND 'mock_ad' for deterministic enterprise AD testing.
-    - Supports user/group discovery, import, sync, selected group filtering, and disabled-user propagation.
+    - Enforces RFC 4515 LDAP filter escaping and strict LDAPS TLS certificate validation.
+    - Scopes ExternalIdentity, User, and Group records strictly per directory_connection_id & organization_id.
+    - Propagates disabled and removed AD accounts cleanly (including immediate UserSession revocation).
     """
 
     @staticmethod
@@ -123,13 +226,19 @@ class ActiveDirectoryEngine:
                 "domain": conn_row.domain_name,
                 "users_visible": len(ad_dir["users"]),
                 "groups_visible": len(ad_dir["groups"]),
+                "message": f"Connected to {conn_row.domain_name} (mock_ad)",
             }
 
         try:
-            server = ldap3.Server(conn_row.server_url, use_ssl=conn_row.use_ldaps, connect_timeout=5)
+            server = _build_ldap_server(conn_row)
             ldap_conn = ldap3.Connection(server, user=conn_row.bind_dn, password=bind_pw, auto_bind=True)
             ldap_conn.unbind()
-            return {"ok": True, "mode": "ldap3", "domain": conn_row.domain_name}
+            return {
+                "ok": True,
+                "mode": "ldap3",
+                "domain": conn_row.domain_name,
+                "message": f"Connected to {conn_row.domain_name} ({conn_row.server_url})",
+            }
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -156,35 +265,65 @@ class ActiveDirectoryEngine:
             return {"users": users, "groups": groups}
 
         bind_pw = decrypt_secret(conn_row.bind_password_encrypted)
-        server = ldap3.Server(conn_row.server_url, use_ssl=conn_row.use_ldaps, connect_timeout=5)
+        server = _build_ldap_server(conn_row)
         ldap_conn = ldap3.Connection(server, user=conn_row.bind_dn, password=bind_pw, auto_bind=True)
         try:
-            u_filter = f"(&(objectClass=user)(|(sAMAccountName=*{query_text}*)(displayName=*{query_text}*)))"
+            safe_q = escape_filter_chars(query_text or "")
+            u_filter = f"(&(objectClass=user)(!(sAMAccountName=*$))(|(sAMAccountName=*{safe_q}*)(displayName=*{safe_q}*)))"
             ldap_conn.search(
                 conn_row.base_dn,
                 u_filter,
-                attributes=["objectGUID", "sAMAccountName", "mail", "displayName", "department", "memberOf", "userAccountControl"],
+                attributes=[
+                    "objectGUID",
+                    "sAMAccountName",
+                    "userPrincipalName",
+                    "mail",
+                    "displayName",
+                    "department",
+                    "title",
+                    "memberOf",
+                    "userAccountControl",
+                ],
             )
             users = []
             for e in ldap_conn.entries:
-                uac = int(str(e.userAccountControl)) if hasattr(e, "userAccountControl") and e.userAccountControl else 512
+                sam = _attr_str(e, "sAMAccountName")
+                if not sam:
+                    continue
+                uac_raw = _attr_str(e, "userAccountControl", "512")
+                try:
+                    uac = int(uac_raw)
+                except ValueError:
+                    uac = 512
+                upn = _attr_str(e, "userPrincipalName")
+                mail = _attr_str(e, "mail") or upn or f"{sam}@{conn_row.domain_name}"
                 users.append(
                     {
-                        "objectGUID": str(e.objectGUID),
-                        "sAMAccountName": str(e.sAMAccountName),
-                        "mail": str(e.mail) if hasattr(e, "mail") else f"{e.sAMAccountName}@{conn_row.domain_name}",
-                        "displayName": str(e.displayName),
-                        "department": str(e.department) if hasattr(e, "department") else "",
+                        "objectGUID": _extract_guid(e, e.entry_dn),
+                        "sAMAccountName": sam,
+                        "mail": mail,
+                        "displayName": _attr_str(e, "displayName") or sam,
+                        "department": _attr_str(e, "department"),
+                        "title": _attr_str(e, "title"),
                         "dn": e.entry_dn,
                         "enabled": not bool(uac & 2),
-                        "memberOf": [str(m) for m in e.memberOf] if hasattr(e, "memberOf") else [],
+                        "memberOf": _attr_list(e, "memberOf"),
                     }
                 )
-            ldap_conn.search(conn_row.base_dn, "(objectClass=group)", attributes=["cn", "description"])
-            groups = [
-                {"cn": str(g.cn), "dn": g.entry_dn, "description": str(g.description) if hasattr(g, "description") else ""}
-                for g in ldap_conn.entries
-            ]
+            g_filter = f"(&(objectClass=group)(|(cn=*{safe_q}*)(description=*{safe_q}*)))" if safe_q else "(objectClass=group)"
+            ldap_conn.search(conn_row.base_dn, g_filter, attributes=["cn", "description"])
+            groups = []
+            for g in ldap_conn.entries:
+                cn = _attr_str(g, "cn") or _extract_cn(g.entry_dn)
+                if not cn:
+                    continue
+                groups.append(
+                    {
+                        "cn": cn,
+                        "dn": g.entry_dn,
+                        "description": _attr_str(g, "description"),
+                    }
+                )
             return {"users": users, "groups": groups}
         finally:
             ldap_conn.unbind()
@@ -194,7 +333,13 @@ class ActiveDirectoryEngine:
         conn_row: DirectoryConnection, username: str, password: str
     ) -> Optional[dict[str, Any]]:
         """Verifies domain credentials directly against AD without ever saving password in App DB."""
-        clean_user = username.split("\\")[-1].split("@")[0].lower()
+        if not password:
+            return None
+        raw_input = (username or "").strip()
+        clean_user = raw_input.split("\\")[-1].split("@")[0].strip().lower()
+        if not clean_user:
+            return None
+
         if conn_row.directory_mode == "mock_ad":
             ad_dir = get_mock_directory(conn_row.domain_name)
             for u in ad_dir["users"]:
@@ -206,37 +351,57 @@ class ActiveDirectoryEngine:
                     return None
             return None
 
-        # Real LDAP bind authentication
+        # Real LDAP bind authentication with RFC 4515 filter escaping & strict LDAPS cert validation
         bind_pw = decrypt_secret(conn_row.bind_password_encrypted)
-        server = ldap3.Server(conn_row.server_url, use_ssl=conn_row.use_ldaps, connect_timeout=5)
+        server = _build_ldap_server(conn_row)
         try:
             admin_conn = ldap3.Connection(server, user=conn_row.bind_dn, password=bind_pw, auto_bind=True)
+            safe_user = escape_filter_chars(clean_user)
+            safe_raw = escape_filter_chars(raw_input)
+            u_filter = f"(&(objectClass=user)(!(sAMAccountName=*$))(|(sAMAccountName={safe_user})(userPrincipalName={safe_raw})))"
             admin_conn.search(
                 conn_row.base_dn,
-                f"(&(objectClass=user)(sAMAccountName={clean_user}))",
-                attributes=["objectGUID", "sAMAccountName", "mail", "displayName", "department", "memberOf", "userAccountControl"],
+                u_filter,
+                attributes=[
+                    "objectGUID",
+                    "sAMAccountName",
+                    "userPrincipalName",
+                    "mail",
+                    "displayName",
+                    "department",
+                    "title",
+                    "memberOf",
+                    "userAccountControl",
+                ],
             )
             if not admin_conn.entries:
                 admin_conn.unbind()
                 return None
             entry = admin_conn.entries[0]
             user_dn = entry.entry_dn
-            uac = int(str(entry.userAccountControl)) if hasattr(entry, "userAccountControl") else 512
+            uac_raw = _attr_str(entry, "userAccountControl", "512")
+            try:
+                uac = int(uac_raw)
+            except ValueError:
+                uac = 512
             admin_conn.unbind()
             if uac & 2:
                 return None
 
             user_conn = ldap3.Connection(server, user=user_dn, password=password, auto_bind=True)
             user_conn.unbind()
+            sam = _attr_str(entry, "sAMAccountName") or clean_user
+            upn = _attr_str(entry, "userPrincipalName")
             return {
-                "objectGUID": str(entry.objectGUID),
-                "sAMAccountName": str(entry.sAMAccountName),
-                "mail": str(entry.mail),
-                "displayName": str(entry.displayName),
-                "department": str(entry.department) if hasattr(entry, "department") else "",
+                "objectGUID": _extract_guid(entry, user_dn),
+                "sAMAccountName": sam,
+                "mail": _attr_str(entry, "mail") or upn or f"{sam}@{conn_row.domain_name}",
+                "displayName": _attr_str(entry, "displayName") or sam,
+                "department": _attr_str(entry, "department"),
+                "title": _attr_str(entry, "title"),
                 "dn": user_dn,
                 "enabled": True,
-                "memberOf": [str(m) for m in entry.memberOf] if hasattr(entry, "memberOf") else [],
+                "memberOf": _attr_list(entry, "memberOf"),
             }
         except Exception:
             return None
@@ -258,12 +423,14 @@ class ActiveDirectoryEngine:
 
         try:
             dir_data = ActiveDirectoryEngine.search_directory(conn_row)
-            selected_groups = set(conn_row.selected_groups_json or [])
+            selected_groups_raw = list(conn_row.selected_groups_json or [])
+            selected_group_tokens = _expand_group_tokens(selected_groups_raw)
 
             groups_synced = 0
             group_map: dict[str, Group] = {}
             for g in dir_data["groups"]:
-                if selected_groups and g["cn"] not in selected_groups:
+                g_tokens = _expand_group_tokens([g.get("cn", ""), g.get("dn", "")])
+                if selected_group_tokens and not (g_tokens & selected_group_tokens):
                     continue
                 grp = (
                     db.query(Group)
@@ -284,10 +451,11 @@ class ActiveDirectoryEngine:
                 else:
                     grp.external_dn = g.get("dn")
                     grp.source = "active_directory"
-                group_map[g["cn"]] = grp
+                    grp.directory_connection_id = conn_row.id
+                for tok in g_tokens:
+                    group_map[tok] = grp
                 groups_synced += 1
 
-                # Auto-map AD group to BI role if specified
                 mapped_slug = g.get("mapped_role_slug")
                 if mapped_slug:
                     role = (
@@ -310,8 +478,8 @@ class ActiveDirectoryEngine:
             seen_ext_ids: set[str] = set()
 
             for ad_u in dir_data["users"]:
-                u_groups = set(ad_u.get("memberOf", []))
-                if selected_groups and not (u_groups & selected_groups):
+                u_group_tokens = _expand_group_tokens(list(ad_u.get("memberOf", []) or []))
+                if selected_group_tokens and not (u_group_tokens & selected_group_tokens):
                     continue
 
                 ext_id = ad_u["objectGUID"]
@@ -319,6 +487,7 @@ class ActiveDirectoryEngine:
                 ext = (
                     db.query(ExternalIdentity)
                     .filter(
+                        ExternalIdentity.directory_connection_id == conn_row.id,
                         ExternalIdentity.provider_type == "active_directory",
                         ExternalIdentity.external_id == ext_id,
                     )
@@ -326,15 +495,35 @@ class ActiveDirectoryEngine:
                 )
 
                 is_enabled = bool(ad_u.get("enabled", True))
+                target_email = ad_u.get("mail") or f"{ad_u['sAMAccountName']}@{conn_row.domain_name}"
+
                 if not ext:
+                    cross_org_conflict = (
+                        db.query(User)
+                        .filter(
+                            (User.username == ad_u["sAMAccountName"]) | (User.email == target_email),
+                            User.organization_id != conn_row.organization_id,
+                        )
+                        .first()
+                    )
+                    if cross_org_conflict:
+                        raise ValueError(
+                            f"Directory identity '{ad_u['sAMAccountName']}' conflicts with another organization"
+                        )
+
                     user = (
-                        db.query(User).filter(User.username == ad_u["sAMAccountName"]).first()
+                        db.query(User)
+                        .filter(
+                            User.organization_id == conn_row.organization_id,
+                            User.username == ad_u["sAMAccountName"],
+                        )
+                        .first()
                     )
                     if not user:
                         user = User(
                             organization_id=conn_row.organization_id,
                             username=ad_u["sAMAccountName"],
-                            email=ad_u.get("mail") or f"{ad_u['sAMAccountName']}@{conn_row.domain_name}",
+                            email=target_email,
                             password_hash=None,  # AD passwords are NEVER stored in App DB!
                             auth_source="active_directory",
                             is_active=is_enabled,
@@ -352,6 +541,13 @@ class ActiveDirectoryEngine:
                             )
                         )
                         imported += 1
+                    else:
+                        user.is_active = is_enabled
+                        if not is_enabled:
+                            _revoke_sessions(db, user.id)
+                            deactivated += 1
+                        else:
+                            updated += 1
                     ext = ExternalIdentity(
                         user_id=user.id,
                         directory_connection_id=conn_row.id,
@@ -363,13 +559,18 @@ class ActiveDirectoryEngine:
                     )
                     db.add(ext)
                 else:
-                    user = db.query(User).filter(User.id == ext.user_id).first()
+                    user = (
+                        db.query(User)
+                        .filter(User.id == ext.user_id, User.organization_id == conn_row.organization_id)
+                        .first()
+                    )
                     if user:
                         was_active = user.is_active
                         user.is_active = is_enabled
-                        user.email = ad_u.get("mail") or user.email
+                        user.email = target_email
                         if was_active and not is_enabled:
                             deactivated += 1
+                            _revoke_sessions(db, user.id)
                         else:
                             updated += 1
                         if user.profile:
@@ -379,16 +580,19 @@ class ActiveDirectoryEngine:
                     ext.raw_attributes_json = ad_u
                     ext.synced_at = datetime.now(timezone.utc)
 
-                # Sync Group Memberships
                 if user:
                     current_ad_gids = {
                         gm.group_id
                         for gm in db.query(GroupMember)
                         .join(Group, Group.id == GroupMember.group_id)
-                        .filter(GroupMember.user_id == user.id, Group.source == "active_directory")
+                        .filter(
+                            GroupMember.user_id == user.id,
+                            Group.organization_id == conn_row.organization_id,
+                            Group.source == "active_directory",
+                        )
                         .all()
                     }
-                    target_gids = {group_map[cn].id for cn in u_groups if cn in group_map}
+                    target_gids = {group_map[tok].id for tok in u_group_tokens if tok in group_map}
                     for gid_add in target_gids - current_ad_gids:
                         db.add(GroupMember(group_id=gid_add, user_id=user.id))
                     for gid_rem in current_ad_gids - target_gids:
@@ -396,7 +600,6 @@ class ActiveDirectoryEngine:
                             GroupMember.group_id == gid_rem, GroupMember.user_id == user.id
                         ).delete()
 
-                    # Ensure at least viewer role if user has no roles
                     has_role = db.query(UserRole).filter(UserRole.user_id == user.id).first()
                     has_grp_role = (
                         db.query(GroupRole).filter(GroupRole.group_id.in_(list(target_gids))).first()
@@ -411,6 +614,34 @@ class ActiveDirectoryEngine:
                         )
                         if viewer:
                             db.add(UserRole(user_id=user.id, role_id=viewer.id))
+
+            # Deactivate stale AD accounts no longer present in directory / selected_groups
+            if sync_type in ("full", "manual", "scheduled"):
+                stale_exts = (
+                    db.query(ExternalIdentity)
+                    .filter(
+                        ExternalIdentity.directory_connection_id == conn_row.id,
+                        ExternalIdentity.provider_type == "active_directory",
+                    )
+                    .all()
+                )
+                for st_ext in stale_exts:
+                    if st_ext.external_id in seen_ext_ids:
+                        continue
+                    stale_user = (
+                        db.query(User)
+                        .filter(
+                            User.id == st_ext.user_id,
+                            User.organization_id == conn_row.organization_id,
+                            User.auth_source == "active_directory",
+                            User.is_active == True,
+                        )
+                        .first()
+                    )
+                    if stale_user:
+                        stale_user.is_active = False
+                        _revoke_sessions(db, stale_user.id)
+                        deactivated += 1
 
             conn_row.last_sync_at = datetime.now(timezone.utc)
             conn_row.last_sync_status = "succeeded"
@@ -433,9 +664,14 @@ class ActiveDirectoryEngine:
                 "groups_synced": groups_synced,
             }
         except Exception as exc:
-            job.status = "failed"
-            job.error_message = str(exc)
-            job.finished_at = datetime.now(timezone.utc)
-            conn_row.last_sync_status = "failed"
+            db.rollback()
+            job_row = db.query(DirectorySyncJob).filter(DirectorySyncJob.id == job.id).first()
+            if job_row:
+                job_row.status = "failed"
+                job_row.error_message = str(exc)
+                job_row.finished_at = datetime.now(timezone.utc)
+            conn_db = db.query(DirectoryConnection).filter(DirectoryConnection.id == conn_row.id).first()
+            if conn_db:
+                conn_db.last_sync_status = "failed"
             db.commit()
             raise

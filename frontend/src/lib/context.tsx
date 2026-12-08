@@ -2,7 +2,7 @@
 
 import React, { createContext, useContext, useEffect, useState } from "react";
 import { apiFetch, getStoredToken, setStoredToken } from "@/lib/api";
-import { setDemoPreviewMode } from "@/lib/demoStore";
+import { isDemoPreviewMode, setDemoPreviewMode } from "@/lib/demoStore";
 import { Locale, TRANSLATIONS } from "@/lib/i18n";
 import { BiTheme, ThemeTokens } from "@/types/bi";
 
@@ -27,7 +27,26 @@ export interface AuthStatusInfo {
   demo_mode: boolean;
   setup_token_required: boolean;
   environment?: string;
+  ad_domains?: string[];
 }
+
+export interface UserWorkspacePreferences {
+  locale: Locale;
+  theme: "light" | "dark" | "system";
+  density: "comfortable" | "compact";
+  sidebar_collapsed: boolean;
+  default_landing_route: string;
+  abbreviate_numbers: boolean;
+}
+
+const DEFAULT_PREFERENCES: UserWorkspacePreferences = {
+  locale: "fa",
+  theme: "light",
+  density: "comfortable",
+  sidebar_collapsed: false,
+  default_landing_route: "/dashboards",
+  abbreviate_numbers: false,
+};
 
 interface BiContextType {
   user: any | null;
@@ -40,6 +59,8 @@ interface BiContextType {
   activeThemeTokens: ThemeTokens;
   activeThemeMode: "light" | "dark";
   applyThemeTokens: (tokens: ThemeTokens, mode?: "light" | "dark") => void;
+  preferences: UserWorkspacePreferences;
+  updatePreferences: (patch: Partial<UserWorkspacePreferences>) => Promise<void>;
   refreshUser: () => Promise<void>;
   refreshThemes: () => Promise<void>;
   logout: () => Promise<void>;
@@ -57,11 +78,38 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
   const [themes, setThemes] = useState<BiTheme[]>([]);
   const [activeThemeTokens, setActiveThemeTokens] = useState<ThemeTokens>(DEFAULT_TOKENS);
   const [activeThemeMode, setActiveThemeMode] = useState<"light" | "dark">("light");
+  const [preferences, setPreferences] = useState<UserWorkspacePreferences>(DEFAULT_PREFERENCES);
   const [toast, setToast] = useState<string | null>(null);
 
   const showToast = (msg: string) => {
     setToast(msg);
     setTimeout(() => setToast((curr) => (curr === msg ? null : curr)), 3500);
+  };
+
+  const applyDensity = (d: "comfortable" | "compact") => {
+    if (typeof document !== "undefined") {
+      document.documentElement.dataset.density = d;
+    }
+  };
+
+  const updatePreferences = async (patch: Partial<UserWorkspacePreferences>) => {
+    const next = { ...preferences, ...patch };
+    setPreferences(next);
+    if (patch.density) applyDensity(patch.density);
+    if (patch.locale) setLocale(patch.locale);
+    if (typeof window !== "undefined") {
+      localStorage.setItem("bi_user_prefs", JSON.stringify(next));
+    }
+    if (user && !isDemoPreviewMode()) {
+      try {
+        await apiFetch("/preferences", {
+          method: "PUT",
+          body: JSON.stringify(patch),
+        });
+      } catch {
+        // Non-blocking fallback
+      }
+    }
   };
 
   const applyThemeTokens = (tokens: ThemeTokens, mode: "light" | "dark" = "light") => {
@@ -131,8 +179,7 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
       setLoadingAuth(false);
       return;
     }
-    const tok = getStoredToken();
-    if (!tok) {
+    if (isDemoPreviewMode() && !getStoredToken()) {
       setUser(null);
       setLoadingAuth(false);
       return;
@@ -141,6 +188,19 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
       const me = await apiFetch("/auth/me");
       setUser(me);
       await refreshThemes();
+      if (!isDemoPreviewMode()) {
+        try {
+          const prefs = await apiFetch<Partial<UserWorkspacePreferences>>("/preferences");
+          const merged = { ...DEFAULT_PREFERENCES, ...prefs };
+          setPreferences(merged);
+          applyDensity(merged.density);
+          if (prefs.locale === "fa" || prefs.locale === "en") {
+            setLocale(prefs.locale);
+          }
+        } catch {
+          // fallback cleanly to local prefs
+        }
+      }
     } catch {
       setStoredToken(null);
       setUser(null);
@@ -165,6 +225,17 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
     if (savedLoc === "fa" || savedLoc === "en") {
       setLocale(savedLoc);
     }
+    try {
+      const rawPrefs = typeof window !== "undefined" ? localStorage.getItem("bi_user_prefs") : null;
+      if (rawPrefs) {
+        const parsed = JSON.parse(rawPrefs);
+        const merged = { ...DEFAULT_PREFERENCES, ...parsed };
+        setPreferences(merged);
+        applyDensity(merged.density);
+      }
+    } catch {
+      // ignore
+    }
     applyThemeTokens(DEFAULT_TOKENS, "light");
     refreshUser();
   }, []);
@@ -182,6 +253,8 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
         activeThemeTokens,
         activeThemeMode,
         applyThemeTokens,
+        preferences,
+        updatePreferences,
         refreshUser,
         refreshThemes,
         logout,

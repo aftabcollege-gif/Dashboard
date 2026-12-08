@@ -5,9 +5,11 @@ import { CheckCircle2, Clock, Play, Plus, RefreshCw, XCircle } from "lucide-reac
 import AppShell from "@/components/layout/AppShell";
 import { apiFetch } from "@/lib/api";
 import { useBi } from "@/lib/context";
+import { buildAriaProps, parseApiFieldErrors, reportValidationTelemetry } from "@/lib/formValidation";
 
 export default function EtlPage() {
-  const { user, showToast } = useBi();
+  const { user, locale, showToast } = useBi();
+  const isFa = locale === "fa";
   const [monitor, setMonitor] = useState<any>(null);
   const [sources, setSources] = useState<any[]>([]);
   const [datasets, setDatasets] = useState<any[]>([]);
@@ -22,9 +24,11 @@ export default function EtlPage() {
   const [intervalMin, setIntervalMin] = useState(15);
   const [scheduleType, setScheduleType] = useState("interval");
   const [cronExpr, setCronExpr] = useState("0 * * * *");
+  const [etlErr, setEtlErr] = useState<string | null>(null);
+  const [creatingEtl, setCreatingEtl] = useState(false);
 
   const load = () => {
-    apiFetch("/etl/monitor").then(setMonitor).catch(() => {});
+    apiFetch("/etl/monitor").then(setMonitor).catch((err: any) => showToast(err?.message || "خطا در بارگذاری وضعیت ETL"));
     apiFetch("/data-sources").then((s) => { setSources(s); if (s[0] && !sourceId) setSourceId(s[0].id); }).catch(() => {});
     apiFetch("/datasets").then((d) => { setDatasets(d); if (d[0] && !targetDsId) setTargetDsId(d[0].id); }).catch(() => {});
   };
@@ -35,16 +39,28 @@ export default function EtlPage() {
 
   const handleCreatePipeline = async (e: React.FormEvent) => {
     e.preventDefault();
+    setEtlErr(null);
+    if (pName.trim().length < 2 || !sourceId || !targetDsId) {
+      const msg = isFa ? "نام پایپ‌لاین، مبدا و دیتاست مقصد الزامی است." : "Pipeline name, source & target dataset are required.";
+      setEtlErr(msg);
+      reportValidationTelemetry({ formName: "etl_pipeline", route: "/etl", fieldKey: "name", errorCode: "required", locale });
+      return;
+    }
+    if (intervalMin < 1 || intervalMin > 10080) {
+      setEtlErr(isFa ? "بازه زمانی باید بین ۱ تا ۱۰۰۸۰ دقیقه باشد." : "Interval must be 1..10080 minutes.");
+      return;
+    }
+    setCreatingEtl(true);
     try {
       const created = await apiFetch<{ id: string }>("/etl/pipelines", {
         method: "POST",
         body: JSON.stringify({
-          name: pName,
+          name: pName.trim(),
           data_source_id: sourceId,
           target_dataset_id: targetDsId,
-          source_query: sourceQuery,
+          source_query: sourceQuery.trim(),
           extract_mode: extractMode,
-          primary_key_column: pkCol || null,
+          primary_key_column: pkCol.trim() || null,
         }),
       });
       await apiFetch(`/etl/pipelines/${created.id}/schedule`, {
@@ -52,7 +68,7 @@ export default function EtlPage() {
         body: JSON.stringify({
           schedule_type: scheduleType,
           interval_minutes: intervalMin,
-          cron_expression: scheduleType === "cron" ? cronExpr : null,
+          cron_expression: scheduleType === "cron" ? cronExpr.trim() : null,
           timezone: "UTC",
           is_enabled: true,
         }),
@@ -61,7 +77,11 @@ export default function EtlPage() {
       showToast("ETL pipeline & schedule created");
       load();
     } catch (err: any) {
-      showToast(err.message);
+      const parsed = parseApiFieldErrors(err);
+      setEtlErr(parsed.summary);
+      showToast(parsed.summary);
+    } finally {
+      setCreatingEtl(false);
     }
   };
 
@@ -113,7 +133,8 @@ export default function EtlPage() {
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
           <form onSubmit={handleCreatePipeline} className="bi-card p-5 space-y-3 text-xs">
             <h2 className="text-sm font-bold flex items-center gap-1.5"><Plus className="w-4 h-4" /> New ETL Pipeline & Schedule</h2>
-            <input value={pName} onChange={(e) => setPName(e.target.value)} placeholder="Pipeline Name" className="w-full px-3 py-2 rounded border bg-transparent" style={{ borderColor: "var(--bi-border)" }} required />
+            <input value={pName} onChange={(e) => setPName(e.target.value)} placeholder="Pipeline Name" {...buildAriaProps("etl-pipe-name", etlErr || undefined)} className="w-full px-3 py-2 rounded border bg-transparent" style={{ borderColor: etlErr ? "#ef4444" : "var(--bi-border)" }} required />
+            {etlErr && <p id="etl-pipe-name-error" className="text-[11px] text-red-500">{etlErr}</p>}
             <select value={sourceId} onChange={(e) => setSourceId(e.target.value)} className="w-full px-3 py-2 rounded border bg-transparent" style={{ borderColor: "var(--bi-border)" }}>
               {sources.map((s) => <option key={s.id} value={s.id}>Source: {s.name}</option>)}
             </select>
@@ -143,8 +164,8 @@ export default function EtlPage() {
                 <input type="number" min={1} value={intervalMin} onChange={(e) => setIntervalMin(Number(e.target.value))} placeholder="Minutes" className="px-2 py-2 rounded border bg-transparent" style={{ borderColor: "var(--bi-border)" }} />
               )}
             </div>
-            <button type="submit" className="w-full py-2 rounded-lg text-white font-semibold" style={{ background: "var(--bi-primary)" }}>
-              Create Pipeline
+            <button type="submit" disabled={creatingEtl} className="w-full py-2 rounded-lg text-white font-semibold disabled:opacity-50" style={{ background: "var(--bi-primary)" }}>
+              {creatingEtl ? "..." : "Create Pipeline"}
             </button>
           </form>
 

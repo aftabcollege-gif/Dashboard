@@ -1,0 +1,102 @@
+export const APP_VERSION = "1.4.0";
+export const PREVIOUS_VERSION = "1.3.0";
+export const RELEASE_DATE = "2026-11-16";
+export const SCHEMA_VERSION = "0009_platform_v14_completion";
+
+export interface ReleaseNoteEntry {
+  version: string;
+  date: string;
+  titleFa: string;
+  titleEn: string;
+  migrations: string[];
+  breakingChanges: string[];
+  upgradeNotesFa: string;
+  rollbackNotesFa: string;
+  highlightsFa: string[];
+}
+
+export const RELEASE_NOTES: ReleaseNoteEntry[] = [
+  {
+    version: "1.4.0",
+    date: "2026-11-16",
+    titleFa: "اتصال ۱۴فیلدی منابع داده امنیت، حالت آنلاین external_db کاوش فرآیند، اعتبارسنجی ساختاری BPMN و سخت‌سازی خطایابی",
+    titleEn: "14-Field Security Data Source Mapping, Process Mining Online DB Mode, Full BPMN Validation & Studio, Form Lifecycle & Hardening",
+    migrations: ["0009_platform_v14_completion (افزایشی بدون حذف داده و سازگار با نسخه ۱.۳.۰)"],
+    breakingChanges: [],
+    upgradeNotesFa:
+      "ارتقای افزایشی مستقیم روی نسخه ۱.۳.۰؛ جدول اتصالات منابع داده امنیت، فیلد نوع بدافزار و تاریخچه زنجیره‌ای حاشیه‌نویسی اضافه می‌شوند.",
+    rollbackNotesFa:
+      "در صورت نیاز به بازگشت، اجرای `alembic downgrade 0008_enterprise_platform_v13` بدون حذف داده‌های قبلی انجام می‌شود.",
+    highlightsFa: [
+      "اتصال همزمان چندین منبع داده آنلاین (PostgreSQL/MySQL/SQLite) و آفلاین (Excel/CSV) به هوش امنیت با نگاشت هوشمند+دستی ۱۴ فیلد استاندارد و بازبینی ردیف‌های قرنطینه",
+      "پیاده‌سازی واقعی حالت آنلاین (external_db) در موتور کاوش فرآیند با کوئری خواندنی امن و عدم بازگشت خاموش به داده جعلی",
+      "افزودن Undo/Redo، پنل ویژگی‌ها، Autosave، اعتبارسنجی دقیق گراف BPMN و دکمه انتقال به استودیو روی نمودارهای داشبورد",
+      "تکمیل حذف فرم، جابه‌جایی فیلدها، ویرایش ثبت‌های فرم و Lookup مستقیم از دیتابیس آنلاین",
+      "کنترل سه‌سطحی نمایش اعداد (کاربر / داشبورد / ویجت) با عدد دقیق در Tooltip و ErrorBoundary مقاوم در کل داشبورد و صفحات",
+    ],
+  },
+  {
+    version: "1.3.0",
+    date: "2026-11-16",
+    titleFa: "استودیو BPMN 2.0، تبدیل تصویر/PDF به فرآیند، ۱۸ شاخص کاوش، حاشیه‌نویسی غیرمخرب و فرم‌ساز پویا",
+    titleEn: "BPMN 2.0 Designer, Image/PDF-to-BPMN, 18-KPI Mining, Analytical Annotation Layers & Dynamic Form Builder",
+    migrations: ["0008_enterprise_platform_v13 (افزایشی بدون حذف داده و سازگار با نسخه ۱.۲.۰)"],
+    breakingChanges: [],
+    upgradeNotesFa:
+      "ارتقای افزایشی مستقیم روی نسخه ۱.۲.۰؛ کلیه داشبوردها، دیتاست‌ها، فرآیندها و کاربران قبلی بدون تغییر حفظ می‌شوند.",
+    rollbackNotesFa:
+      "در صورت نیاز به بازگشت، اجرای `alembic downgrade 0007_enterprise_platform_v12` جداول نسخه ۱.۳.۰ را بدون دست‌زدن به داده‌های قبلی برمی‌گرداند.",
+    highlightsFa: [
+      "طراح تعاملی BPMN 2.0 (bpmn-js) با نسخه‌بندی غیرقابل‌تغییر (Immutable)، مقایسه نسخه و خروجی BPMN/SVG",
+      "پایپ‌لاین تبدیل تصویر و PDF به BPMN 2.0 همراه با ویرایشگر بازبینی تعاملی",
+      "موتور ۱۸ شاخص KPI، انطباق BPMN، فرمول پویای AST گلوگاه و پیشنهادهای بهبود با تایید/رد",
+      "لایه تحلیلی غیرمخرب برای فرآیند و SOC با تایید علیت مبتنی بر شواهد و بازگشت تک‌کلیکی",
+      "فرم‌ساز پویا با ۲۵ نوع فیلد، کد ملی و تاریخ شمسی، همگام‌سازی زنده به دیتاست BI و سخت‌سازی اعتبارسنجی کل سامانه",
+    ],
+  },
+  {
+    version: "1.2.0",
+    date: "2026-11-16",
+    titleFa: "ارتقای جامع پلتفرم به هوش تجاری، کاوش فرآیند BPMN، عملیات امنیت و مدیریت دسترسی پیشرفته",
+    titleEn: "Enterprise Analytics, BPMN Bottleneck Studio, Tier 1/2 SOC, Shared Data Sources & Persian RBAC",
+    migrations: ["0007_enterprise_platform_v12 (افزایشی بدون حذف داده و سازگار با نسخه ۱.۱.۰)"],
+    breakingChanges: [],
+    upgradeNotesFa:
+      "ارتقای افزایشی مستقیم روی نسخه ۱.۱.۰؛ کلیه داشبوردها، ویجت‌ها، دیتاست‌ها، کاربران، نقش‌ها و سیاست‌های امنیتی قبلی حفظ می‌شوند.",
+    rollbackNotesFa:
+      "در صورت نیاز به بازگشت، اجرای دستور `alembic downgrade 0006_process_security_intelligence` جداول جدید را بدون دست‌زدن به داده‌های نسخه ۱.۱.۰ بازمی‌گرداند.",
+    highlightsFa: [
+      "نسخه‌گذاری Semantic Versioning، صفحه درباره سامانه و مستند یادداشت انتشار",
+      "فارسی‌سازی جامع مدیریت کاربران و دسترسی‌ها + پیش‌نمایش تغییر و محافظت از آخرین مدیر فعال",
+      "اکسل چندشیت، انتخاب ستون‌ها، گزارش شمارش معتبر/نامعتبر، تحلیل Outlier و همبستگی ستون‌ها و Job ناهمزمان",
+      "موتور فرمول گلوگاه BPMN، Tooltip یازده‌شاخصی، Drill-down پویا با Timeline و خروجی اکسل، و Drag & Drop گام‌ها",
+      "عملیات امنیت Tier 1/2، موتور NLP/Regex فارسی وضعیت، ۱۵ رده تهدید و پایش آسیب‌پذیری CVE/CVSS",
+      "لایه مشترک منابع داده با Join چندجدولی، بازطراحی فارسی ویرایشگر ویجت، KPI سفارشی و دستیار Q&A",
+    ],
+  },
+  {
+    version: "1.1.0",
+    date: "2026-11-25",
+    titleFa: "موتور ۱۰۰٪ SQL برای فایل‌های ۴۰۰٬۰۰۰+ ردیفی BPMN و سخت‌سازی امنیتی Stages 2–4",
+    titleEn: "100%-row SQL-first Multi-Process BPMN, Stage 2–4 Security & Desktop E2E",
+    migrations: ["0002_stage3_external_identity_scope .. 0006_process_security_intelligence"],
+    breakingChanges: [],
+    upgradeNotesFa: "افزوده شدن Alembic، ایزوله‌سازی چندمستأجره، محافظت SSRF/AST و دریل‌داون SQL کارتابل BPMN.",
+    rollbackNotesFa: "بازگشت مرحله‌ای بین revisionهای 0002 تا 0006.",
+    highlightsFa: [
+      "پشتیبانی ۴۰۰٬۰۰۰+ رکورد اکسل و ستون‌های فارسی در DuckDB SQL بدون برش خاموش",
+      "پایش میان‌دامنه‌ای فرآیند و لاگ امنیت و بسته‌بندی ویندوز",
+    ],
+  },
+  {
+    version: "1.0.0",
+    date: "2026-11-16",
+    titleFa: "نسخه پایه نکسوس BI سازمانی",
+    titleEn: "Initial NexusBI Enterprise Platform",
+    migrations: ["0001_initial_baseline"],
+    breakingChanges: [],
+    upgradeNotesFa: "راه‌اندازی پایه FastAPI + DuckDB + Next.js + ECharts + RBAC.",
+    rollbackNotesFa: "نسخه پایه.",
+    highlightsFa: ["داشبوردساز پویا، ۳۰ نمودار، ETL، Active Directory و RLS/CLS"],
+  },
+];

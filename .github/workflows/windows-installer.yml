@@ -37,7 +37,16 @@ jobs:
       - name: Verify setup.exe on clean stripped environment
         shell: pwsh
         run: |
-          .\winsetup\tests\verify_windows_bundle.ps1
+          $verifyOut = Join-Path $env:TEMP "nexusbi_verify_stdout.log"
+          $global:LASTEXITCODE = 0
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File .\winsetup\tests\verify_windows_bundle.ps1 *>&1 | Tee-Object -FilePath $verifyOut
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0) {
+            $tail = ((Get-Content $verifyOut -Tail 12 -ErrorAction SilentlyContinue) -join " | ") -replace "[\r\n]+", " "
+            if ($tail.Length -gt 500) { $tail = $tail.Substring($tail.Length - 500) }
+            Write-Output "::error::VERIFY_SCRIPT_EXIT=$rc TAIL=$tail"
+            exit $rc
+          }
 
       - name: Prepare versioned installer & checksums
         id: versioned
