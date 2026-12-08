@@ -378,5 +378,236 @@ def main() -> None:
                         p.kill()
 
 
+def verify_server_lan_gateway_mode() -> None:
+    standalone_dir = FRONTEND_DIR / ".next" / "standalone"
+    assert (standalone_dir / "server.js").exists(), "Build standalone Next.js first (NEXT_OUTPUT_MODE=standalone)"
+
+    with tempfile.TemporaryDirectory(prefix="nexusbi_server_lan_e2e_") as tmp:
+        data_dir = Path(tmp) / "programdata_nexusbi" / "data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+
+        used_ports: set[int] = set()
+        backend_port = free_port(used_ports)
+        next_port = free_port(used_ports)
+        ui_port = free_port(used_ports)
+        sec_port = free_port(used_ports)
+
+        jwt_secret = secrets.token_urlsafe(48)
+        cred_key = secrets.token_urlsafe(32)
+        setup_token = secrets.token_urlsafe(24)
+        ctrl_token = secrets.token_urlsafe(24)
+
+        cors_origins = ",".join(
+            [
+                f"http://10.128.3.35:{ui_port}",
+                f"http://10.128.3.35:{sec_port}",
+                "http://10.128.3.35",
+                f"http://127.0.0.1:{ui_port}",
+                f"http://localhost:{ui_port}",
+            ]
+        )
+
+        py_env = {
+            **os.environ,
+            "ENVIRONMENT": "production",
+            "BI_DATA_DIR": str(data_dir),
+            "BI_SEED_DEMO_USERS": "0",
+            "BI_REQUIRE_GENERATED_SECRETS": "1",
+            "BI_JWT_SECRET": jwt_secret,
+            "BI_CRED_KEY": cred_key,
+            "BI_INITIAL_SETUP_TOKEN": setup_token,
+            "BI_DESKTOP_CONTROL_TOKEN": ctrl_token,
+            "BI_CORS_ORIGINS": cors_origins,
+            "BI_COOKIE_SECURE": "auto",
+            "TRUST_PROXY_HEADERS": "1",
+            "TRUSTED_PROXY_IPS": "127.0.0.1,::1",
+            "DUCKDB_MEMORY_LIMIT": "4GB",
+            "DUCKDB_THREADS": "4",
+            "QUERY_MAX_CONCURRENCY": "16",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        node_env = {
+            **os.environ,
+            "NODE_ENV": "production",
+            "HOSTNAME": "0.0.0.0",
+            "PORT": str(ui_port),
+            "SECONDARY_PORT": str(sec_port),
+            "NEXT_INTERNAL_PORT": str(next_port),
+            "BACKEND_INTERNAL_URL": f"http://127.0.0.1:{backend_port}",
+            "STANDALONE_DIR": str(standalone_dir),
+            "GATEWAY_CONTROL_TOKEN": ctrl_token,
+        }
+
+        mig = subprocess.run(
+            [PYTHON_EXE, "-m", "app.db_migrate"],
+            cwd=str(BACKEND_DIR),
+            env=py_env,
+            capture_output=True,
+            text=True,
+        )
+        assert mig.returncode == 0, mig.stderr
+
+        backend_proc = subprocess.Popen(
+            [PYTHON_EXE, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(backend_port)],
+            cwd=str(BACKEND_DIR),
+            env=py_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        gateway_proc = subprocess.Popen(
+            ["node", str(GATEWAY_JS)],
+            cwd=str(standalone_dir),
+            env=node_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+
+        primary_url = f"http://127.0.0.1:{ui_port}"
+        secondary_url = f"http://127.0.0.1:{sec_port}"
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                ready = False
+                for _ in range(60):
+                    if backend_proc.poll() is not None:
+                        raise RuntimeError(f"Server backend exited:\n{backend_proc.stdout.read()}")
+                    if gateway_proc.poll() is not None:
+                        raise RuntimeError(f"Server gateway exited:\n{gateway_proc.stdout.read()}")
+                    try:
+                        r1 = client.get(f"{primary_url}/__gateway/health")
+                        r2 = client.get(f"{secondary_url}/api/v1/health")
+                        if r1.status_code == 200 and r2.status_code == 200 and r1.json().get("secondary_port") == sec_port:
+                            ready = True
+                            break
+                    except Exception:
+                        pass
+                    time.sleep(0.3)
+                assert ready, "LAN server gateway did not bind both primary and secondary ports"
+                print(f"[ok] Server LAN gateway healthy on 0.0.0.0:{ui_port} + secondary :{sec_port}")
+
+                lan_origin = f"http://10.128.3.35:{ui_port}"
+                lan_host = f"10.128.3.35:{ui_port}"
+
+                # CORS preflight check simulating LAN access from 10.128.3.35
+                preflight = client.options(
+                    f"{primary_url}/api/v1/auth/login",
+                    headers={
+                        "Host": lan_host,
+                        "Origin": lan_origin,
+                        "Access-Control-Request-Method": "POST",
+                        "Access-Control-Request-Headers": "content-type,x-csrf-token",
+                    },
+                )
+                assert preflight.status_code == 200, preflight.text
+                assert preflight.headers.get("access-control-allow-origin") == lan_origin
+
+                # Bootstrap admin over simulated LAN HTTP IP 10.128.3.35
+                boot = client.post(
+                    f"{primary_url}/api/v1/auth/bootstrap-admin",
+                    headers={"Host": lan_host, "Origin": lan_origin, "X-Forwarded-For": "8.8.8.8"},
+                    json={
+                        "username": "srv_admin",
+                        "password": "ServerStrongPass!2026",
+                        "email": "srv_admin@company.local",
+                        "full_name": "Windows Server Admin",
+                        "organization_name": "Windows Server 2022 Corp",
+                        "include_sample_data": True,
+                        "setup_token": setup_token,
+                    },
+                )
+                assert boot.status_code == 200, boot.text
+                set_cookie_headers = boot.headers.get_list("set-cookie")
+                assert any("bi_access_token=" in h and "HttpOnly" in h and "; Secure" not in h for h in set_cookie_headers), set_cookie_headers
+
+                csrf_tok = client.cookies.get("bi_csrf_token") or boot.json().get("csrf_token")
+                assert csrf_tok
+
+                # Access dashboard via secondary port using the issued HTTP cookie + CSRF
+                dashes_resp = client.get(
+                    f"{secondary_url}/api/v1/dashboards",
+                    headers={"Host": f"10.128.3.35:{sec_port}", "Origin": f"http://10.128.3.35:{sec_port}"},
+                )
+                assert dashes_resp.status_code == 200, dashes_resp.text
+                dashes = dashes_resp.json()
+                assert len(dashes) >= 4
+                exec_resp = client.post(
+                    f"{secondary_url}/api/v1/dashboards/{dashes[0]['id']}/execute-batch",
+                    headers={
+                        "Host": f"10.128.3.35:{sec_port}",
+                        "Origin": f"http://10.128.3.35:{sec_port}",
+                        "X-CSRF-Token": csrf_tok,
+                    },
+                    json={},
+                )
+                assert exec_resp.status_code == 200, exec_resp.text
+                assert len(exec_resp.json().get("widgets", {})) >= 6
+                print("[ok] Verified LAN 10.128.3.35 CORS, HTTP cookies, CSRF & secondary port routing.")
+
+                # Shutdown cleanly
+                assert client.post(f"{primary_url}/__gateway/shutdown", headers={"X-Gateway-Token": ctrl_token}).status_code == 200
+                assert client.post(f"http://127.0.0.1:{backend_port}/_internal/shutdown", headers={"X-Desktop-Control-Token": ctrl_token}).status_code == 200
+
+            assert gateway_proc.wait(timeout=10) == 0
+            assert backend_proc.wait(timeout=10) == 0
+        finally:
+            for p in (gateway_proc, backend_proc):
+                if p.poll() is None:
+                    p.terminate()
+                    try:
+                        p.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+
+        # Verify secondary port conflict fallback does NOT crash primary port
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as blocker:
+            blocker.bind(("0.0.0.0", 0))
+            blocker.listen(1)
+            blocked_port = blocker.getsockname()[1]
+            ui_port2 = free_port({blocked_port})
+            next_port2 = free_port({blocked_port, ui_port2})
+            gw_fallback = subprocess.Popen(
+                ["node", str(GATEWAY_JS)],
+                cwd=str(standalone_dir),
+                env={
+                    **os.environ,
+                    "NODE_ENV": "production",
+                    "HOSTNAME": "0.0.0.0",
+                    "PORT": str(ui_port2),
+                    "SECONDARY_PORT": str(blocked_port),
+                    "NEXT_INTERNAL_PORT": str(next_port2),
+                    "BACKEND_INTERNAL_URL": f"http://127.0.0.1:{backend_port}",
+                    "STANDALONE_DIR": str(standalone_dir),
+                    "GATEWAY_CONTROL_TOKEN": ctrl_token,
+                },
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            try:
+                with httpx.Client(timeout=5.0) as client:
+                    ok = False
+                    for _ in range(30):
+                        if gw_fallback.poll() is not None:
+                            raise RuntimeError(f"Gateway crashed on busy secondary port:\n{gw_fallback.stdout.read()}")
+                        try:
+                            hr = client.get(f"http://127.0.0.1:{ui_port2}/__gateway/health")
+                            if hr.status_code == 200 and hr.json().get("secondary_port") == 0:
+                                ok = True
+                                break
+                        except Exception:
+                            pass
+                        time.sleep(0.2)
+                    assert ok, "Primary gateway did not stay healthy when secondary port collided"
+                    client.post(f"http://127.0.0.1:{ui_port2}/__gateway/shutdown", headers={"X-Gateway-Token": ctrl_token})
+                assert gw_fallback.wait(timeout=10) == 0
+                print("[ok] Verified secondary port conflict degrades gracefully without breaking primary port.")
+            finally:
+                if gw_fallback.poll() is None:
+                    gw_fallback.terminate()
+                    gw_fallback.wait(timeout=5)
+
+
 if __name__ == "__main__":
     main()
+    verify_server_lan_gateway_mode()

@@ -195,13 +195,13 @@ if (-not $SkipDownloadVcRedist) {
     Copy-Item -Path $VcRedist -Destination (Join-Path $StageDir "prereqs\vc_redist.x64.exe") -Force
 }
 
-Write-Host "=== Step 6/7: Compiling native x64 NexusBI.exe supervisor launcher ==="
+Write-Host "=== Step 6/7: Compiling native x64 NexusBI.exe supervisor launcher & Windows Service ==="
 $CscExe = Resolve-CscExe
 $LauncherSrc = Join-Path $WinSetupDir "launcher\Program.cs"
 $Manifest = Join-Path $WinSetupDir "launcher\app.manifest"
 $LauncherOut = Join-Path $StageDir "NexusBI.exe"
 & $CscExe /nologo /target:winexe /platform:x64 /optimize+ "/win32manifest:$Manifest" `
-    /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Security.dll `
+    /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Security.dll /r:System.ServiceProcess.dll /r:System.Web.Extensions.dll `
     "/out:$LauncherOut" $LauncherSrc
 if ($LASTEXITCODE -ne 0) { throw "Failed to compile NexusBI.exe launcher" }
 

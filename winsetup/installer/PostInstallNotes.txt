@@ -1,10 +1,16 @@
-NexusBI Enterprise v1.1.0 has been installed.
+NexusBI Enterprise v1.4.0 has been installed!
 
-- Offline Execution: No Python, Node.js, Docker, PostgreSQL, or Redis installation is required.
-- Included Capabilities: Enterprise BI Dashboards, Persian/English Conversational Assistant,
-  Excel/CSV/TSV Dataset Uploader, and BPMN Process Bottleneck & Cartable Heatmap Analytics.
-- First Launch Security: On first launch, you will create your local Super Administrator
-  account and password. No default admin password is active.
-- User Data Location: %LocalAppData%\NexusBI\data
-- Logs Location: %LocalAppData%\NexusBI\logs
-- Uninstall Behavior: Uninstalling removes application binaries only and preserves %LocalAppData%\NexusBI.
+- Zero Prerequisites: Bundled Python 3.11, DuckDB, Node.js, and VC++ Runtime are self-contained.
+- Windows Server Mode (Automatic):
+  - Windows Service "NexusBIServer" is registered for Automatic startup on boot.
+  - Windows Defender Firewall rule is configured automatically for network access.
+  - Access the platform from any LAN browser at: http://<Server-IP>:3000
+    (or http://<Server-IP> if HTTP Port 80 was free on the server).
+  - Manage, restart, or inspect URLs anytime via "NexusBI Server Manager" on Desktop/Start Menu.
+- First Launch Security:
+  - No default admin password exists. On first launch, your browser opens directly
+    to create your Super Administrator username and strong password.
+- Preserved Data & Backups:
+  - Server Mode Data Folder: C:\ProgramData\NexusBI\data
+  - Desktop Mode Data Folder: %LocalAppData%\NexusBI\data
+  - Uninstalling removes binaries and services ONLY; your databases and uploads are preserved.

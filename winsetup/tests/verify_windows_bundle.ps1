@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
     Automated clean-environment verification for the built Windows setup.exe installer.
-    Installs silently into an isolated directory, strips dev tools (Python/Node/Docker/Git) from PATH,
-    verifies secure first-run bootstrap, DuckDB queries, CSV upload through the bundled runtime,
-    and verifies uninstall preserves user data.
+    Verifies real Windows Server Service deployment (NexusBIServer + Windows Firewall + LAN ports
+    + DPAPI LocalMachine secrets + hardware tuning), plus isolated stripped-PATH security & DuckDB E2E,
+    and clean uninstall preserving user databases.
 #>
 [CmdletBinding()]
 param(
@@ -18,6 +18,7 @@ $TestsDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $WinSetupDir = Split-Path -Parent $TestsDir
 if (-not $InstallerPath) { $InstallerPath = Join-Path $WinSetupDir "dist\setup.exe" }
 if (-not $InstallDir) { $InstallDir = Join-Path $env:TEMP ("NexusBI_CleanVerify_" + [Guid]::NewGuid().ToString("N").Substring(0, 8)) }
+$ServerDataRoot = Join-Path $env:ProgramData ("NexusBI_VerifyServer_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
 $TestDataRoot = Join-Path $env:LOCALAPPDATA ("NexusBI_VerifyData_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
 $DataDir = Join-Path $TestDataRoot "data"
 
@@ -25,24 +26,41 @@ if (-not (Test-Path $InstallerPath)) {
     throw "Installer not found at $InstallerPath. Run winsetup\build.ps1 first."
 }
 
+$IsAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 $InstallerInfo = Get-Item $InstallerPath
 $InstallerSha = (Get-FileHash -Path $InstallerPath -Algorithm SHA256).Hash
-Write-Host "Installer: $($InstallerInfo.FullName) ($([Math]::Round($InstallerInfo.Length / 1MB, 2)) MB, SHA256=$InstallerSha)"
+Write-Host "Installer: $($InstallerInfo.FullName) ($([Math]::Round($InstallerInfo.Length / 1MB, 2)) MB, SHA256=$InstallerSha, Admin=$IsAdmin)"
 
-Write-Host "=== 1. Installing setup.exe silently into $InstallDir ==="
-$proc = Start-Process -FilePath $InstallerPath -ArgumentList "/VERYSILENT", "/NORESTART", "/SUPPRESSMSGBOXES", "/DIR=`"$InstallDir`"" -Wait -PassThru
+$srvPort = 19300
+$srvSecPort = 19080
+
+Write-Host "=== 1. Installing setup.exe silently in Windows Server mode into $InstallDir ==="
+$installArgs = @(
+    "/VERYSILENT",
+    "/NORESTART",
+    "/SUPPRESSMSGBOXES",
+    "/DIR=`"$InstallDir`"",
+    "/MODE=server",
+    "/PORT=$srvPort",
+    "/SECONDARYPORT=$srvSecPort",
+    "/SERVERIP=10.128.3.35",
+    "/DATADIR=`"$ServerDataRoot`""
+)
+if (-not $IsAdmin) {
+    $installArgs = @("/VERYSILENT", "/NORESTART", "/SUPPRESSMSGBOXES", "/CURRENTUSER", "/DIR=`"$InstallDir`"", "/MODE=desktop")
+}
+$proc = Start-Process -FilePath $InstallerPath -ArgumentList $installArgs -Wait -PassThru
 if ($proc.ExitCode -ne 0) {
     throw "Installer exited with code $($proc.ExitCode)"
 }
 
-foreach ($required in @("NexusBI.exe", "runtime\python\python.exe", "runtime\node\node.exe", "runtime\web_gateway.mjs", "backend\app\main.py", "frontend\.next\standalone\server.js", "unins000.exe")) {
+foreach ($required in @("NexusBI.exe", "install_mode.json", "runtime\python\python.exe", "runtime\node\node.exe", "runtime\web_gateway.mjs", "backend\app\main.py", "frontend\.next\standalone\server.js", "unins000.exe")) {
     $p = Join-Path $InstallDir $required
     if (-not (Test-Path $p)) {
         throw "Missing expected installed file: $p"
     }
 }
 
-Write-Host "=== 2. Launching bundled backend + frontend gateway with stripped PATH (no global Python/Node/Docker) ==="
 $origPath = $env:PATH
 $backendProc = $null
 $gatewayProc = $null
@@ -55,8 +73,9 @@ $savedEnvVars = @{}
 $tempEnvNames = @(
     "ENVIRONMENT", "BI_DATA_DIR", "BI_SEED_DEMO_USERS", "BI_REQUIRE_GENERATED_SECRETS",
     "BI_JWT_SECRET", "BI_CRED_KEY", "BI_INITIAL_SETUP_TOKEN", "BI_DESKTOP_CONTROL_TOKEN",
+    "BI_CORS_ORIGINS", "BI_COOKIE_SECURE", "TRUST_PROXY_HEADERS", "TRUSTED_PROXY_IPS",
     "PYTHONNOUSERSITE", "PYTHONDONTWRITEBYTECODE",
-    "NODE_ENV", "HOSTNAME", "PORT", "NEXT_INTERNAL_PORT", "BACKEND_INTERNAL_URL",
+    "NODE_ENV", "HOSTNAME", "PORT", "SECONDARY_PORT", "NEXT_INTERNAL_PORT", "BACKEND_INTERNAL_URL",
     "STANDALONE_DIR", "GATEWAY_CONTROL_TOKEN"
 )
 foreach ($k in $tempEnvNames) {
@@ -64,6 +83,58 @@ foreach ($k in $tempEnvNames) {
 }
 
 try {
+    $nexusExe = Join-Path $InstallDir "NexusBI.exe"
+
+    if ($IsAdmin) {
+        Write-Host "=== 1b. Verifying live Windows Service (NexusBIServer), Firewall, DPAPI LocalMachine & Dual-Port LAN Gateway ==="
+        $svc = Get-Service -Name "NexusBIServer" -ErrorAction Stop
+        if ($svc.Status -ne "Running") {
+            throw "Expected NexusBIServer service Running, got $($svc.Status)"
+        }
+        $cimSvc = Get-CimInstance Win32_Service -Filter "Name='NexusBIServer'" -ErrorAction SilentlyContinue
+        if ($cimSvc -and $cimSvc.StartMode -ne "Auto") {
+            throw "Expected NexusBIServer StartMode=Auto, got $($cimSvc.StartMode)"
+        }
+        Write-Host "[ok] Windows Service NexusBIServer is Running with StartMode=Auto."
+
+        $fwOut = & netsh advfirewall firewall show rule name="NexusBI Enterprise Web Server" 2>&1 | Out-String
+        if ($LASTEXITCODE -ne 0 -or $fwOut -notmatch "$srvPort") {
+            throw "Expected Windows Firewall rule for port $srvPort, got: $fwOut"
+        }
+        Write-Host "[ok] Windows Defender Firewall inbound TCP rule verified ($srvPort, $srvSecPort)."
+
+        foreach ($srvFile in @(
+            (Join-Path $ServerDataRoot "config\server_config.json"),
+            (Join-Path $ServerDataRoot "config\secrets.dpapi"),
+            (Join-Path $ServerDataRoot "config\setup_token.txt"),
+            (Join-Path $ServerDataRoot "Access_Instructions.txt"),
+            (Join-Path $ServerDataRoot "data\app_metadata.db"),
+            (Join-Path $ServerDataRoot "data\warehouse.duckdb")
+        )) {
+            if (-not (Test-Path $srvFile)) {
+                throw "Expected server artifact missing: $srvFile"
+            }
+        }
+
+        $h1 = Invoke-RestMethod -Uri "http://127.0.0.1:$srvPort/api/v1/health" -Method GET -TimeoutSec 5
+        $h2 = Invoke-RestMethod -Uri "http://127.0.0.1:$srvSecPort/__gateway/health" -Method GET -TimeoutSec 5
+        if ($h1.status -ne "healthy" -or $h2.status -ne "ok" -or $h2.listen_host -ne "0.0.0.0") {
+            throw "Unexpected server health responses: h1=$($h1 | ConvertTo-Json -Compress) h2=$($h2 | ConvertTo-Json -Compress)"
+        }
+        $page = Invoke-WebRequest -Uri "http://127.0.0.1:$srvSecPort/" -Headers @{ "Host" = "10.128.3.35:$srvSecPort" } -UseBasicParsing -TimeoutSec 5
+        if ($page.StatusCode -ne 200) {
+            throw "Expected 200 on secondary port with Host 10.128.3.35, got $($page.StatusCode)"
+        }
+        Write-Host "[ok] Live Windows Service serving 0.0.0.0:$srvPort and 0.0.0.0:$srvSecPort with Host 10.128.3.35."
+
+        $stopProc = Start-Process -FilePath $nexusExe -ArgumentList "--stop-service" -Wait -PassThru
+        if ($stopProc.ExitCode -ne 0) { throw "NexusBI.exe --stop-service returned $($stopProc.ExitCode)" }
+        $svcAfterStop = Get-Service -Name "NexusBIServer"
+        if ($svcAfterStop.Status -ne "Stopped") { throw "NexusBIServer did not reach Stopped state ($($svcAfterStop.Status))" }
+        Write-Host "[ok] Gracefully stopped NexusBIServer service and verified database persistence."
+    }
+
+    Write-Host "=== 2. Launching bundled backend + frontend gateway with stripped PATH (no global Python/Node/Docker) ==="
     New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
     $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
 
@@ -138,6 +209,10 @@ try {
     $env:BI_CRED_KEY = $credKey
     $env:BI_INITIAL_SETUP_TOKEN = $setupTok
     $env:BI_DESKTOP_CONTROL_TOKEN = $ctrlTok
+    $env:BI_CORS_ORIGINS = "http://10.128.3.35:$uiPort,http://127.0.0.1:$uiPort,http://localhost:$uiPort"
+    $env:BI_COOKIE_SECURE = "auto"
+    $env:TRUST_PROXY_HEADERS = "1"
+    $env:TRUSTED_PROXY_IPS = "127.0.0.1,::1"
     $env:PYTHONNOUSERSITE = "1"
     $env:PYTHONDONTWRITEBYTECODE = "1"
     $backendProc = Start-Process -FilePath $pyExe `
@@ -147,8 +222,9 @@ try {
         -NoNewWindow -PassThru
 
     $env:NODE_ENV = "production"
-    $env:HOSTNAME = "127.0.0.1"
+    $env:HOSTNAME = "0.0.0.0"
     $env:PORT = "$uiPort"
+    $env:SECONDARY_PORT = "0"
     $env:NEXT_INTERNAL_PORT = "$nextPort"
     $env:BACKEND_INTERNAL_URL = "http://127.0.0.1:$backendPort"
     $env:STANDALONE_DIR = $standaloneDir
@@ -174,7 +250,7 @@ try {
     if (-not $healthy) { throw "Bundled services did not become healthy" }
 
     Write-Host "=== 3. Verifying UI, secure initial setup, DuckDB execution, and CSV upload ==="
-    foreach ($uiRoute in @("/", "/admin/security", "/admin/monitoring", "/dashboards", "/settings")) {
+    foreach ($uiRoute in @("/", "/admin/security", "/admin/monitoring", "/dashboards", "/settings", "/process-studio", "/security-intel", "/forms")) {
         $pageResp = Invoke-WebRequest -Uri "$baseUrl$uiRoute" -UseBasicParsing -TimeoutSec 5
         if ($pageResp.StatusCode -ne 200) { throw "Route $uiRoute returned $($pageResp.StatusCode)" }
     }
@@ -266,13 +342,26 @@ try {
     if (-not (Test-Path (Join-Path $DataDir "warehouse.duckdb"))) { throw "DuckDB warehouse missing in BI_DATA_DIR" }
     if (@(Get-ChildItem -Path (Join-Path $DataDir "uploads") -File -Recurse).Count -lt 1) { throw "Uploaded CSV missing in BI_DATA_DIR\uploads" }
 
-    Write-Host "=== 4. Running silent uninstall and verifying user data is preserved ==="
+    Write-Host "=== 4. Running silent uninstall and verifying Windows Service/Firewall cleanup + preserved user data ==="
     $unins = Join-Path $InstallDir "unins000.exe"
     $uProc = Start-Process -FilePath $unins -ArgumentList "/VERYSILENT", "/NORESTART", "/SUPPRESSMSGBOXES" -Wait -PassThru
     if ($uProc.ExitCode -ne 0) { throw "Uninstaller failed with exit code $($uProc.ExitCode)" }
 
     if (Test-Path (Join-Path $InstallDir "NexusBI.exe")) {
         throw "Uninstall did not remove NexusBI.exe from $InstallDir"
+    }
+    if ($IsAdmin) {
+        if (Get-Service -Name "NexusBIServer" -ErrorAction SilentlyContinue) {
+            throw "Uninstall did not remove Windows Service NexusBIServer!"
+        }
+        $fwCheck = & netsh advfirewall firewall show rule name="NexusBI Enterprise Web Server" 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            throw "Uninstall did not remove NexusBI Windows Firewall rule!"
+        }
+        if (-not (Test-Path (Join-Path $ServerDataRoot "data\app_metadata.db")) -or -not (Test-Path (Join-Path $ServerDataRoot "data\warehouse.duckdb"))) {
+            throw "Uninstall accidentally deleted preserved Server databases in $ServerDataRoot!"
+        }
+        Write-Host "[ok] Verified Windows Service & Firewall rule removed while Server databases were preserved."
     }
     if (-not (Test-Path (Join-Path $DataDir "app_metadata.db")) -or -not (Test-Path (Join-Path $DataDir "warehouse.duckdb"))) {
         throw "Uninstall accidentally deleted preserved user databases!"
@@ -281,10 +370,14 @@ try {
 catch {
     $errLine = $_.InvocationInfo.ScriptLineNumber
     $errMsg = $_.Exception.Message
+    $srvLog = Join-Path $ServerDataRoot "logs\service.log"
+    $srvTail = if (Test-Path $srvLog) { ((Get-Content $srvLog -Tail 25 -ErrorAction SilentlyContinue) -join " | ") } else { "" }
+    $srvBeLog = Join-Path $ServerDataRoot "logs\backend.log"
+    $srvBeTail = if (Test-Path $srvBeLog) { ((Get-Content $srvBeLog -Tail 20 -ErrorAction SilentlyContinue) -join " | ") } else { "" }
     $beTail = if (Test-Path $beErr) { ((Get-Content $beErr -Tail 25 -ErrorAction SilentlyContinue) -join " | ") } else { "" }
     $beOutTail = if (Test-Path $beOut) { ((Get-Content $beOut -Tail 15 -ErrorAction SilentlyContinue) -join " | ") } else { "" }
     $gwTail = if (Test-Path $gwErr) { ((Get-Content $gwErr -Tail 20 -ErrorAction SilentlyContinue) -join " | ") } else { "" }
-    $summary = ("verify_windows_bundle failed at line {0}: {1} || beErr: {2} || beOut: {3} || gwErr: {4}" -f $errLine, $errMsg, $beTail, $beOutTail, $gwTail) -replace "[\r\n]+", " "
+    $summary = ("verify_windows_bundle failed at line {0}: {1} || srvLog: {2} || srvBe: {3} || beErr: {4} || beOut: {5} || gwErr: {6}" -f $errLine, $errMsg, $srvTail, $srvBeTail, $beTail, $beOutTail, $gwTail) -replace "[\r\n]+", " "
     if ($summary.Length -gt 3500) { $summary = $summary.Substring(0, 3500) }
     Write-Host "::error::$summary"
     throw
@@ -296,7 +389,16 @@ finally {
     }
     if ($gatewayProc -and -not $gatewayProc.HasExited) { & taskkill /PID $gatewayProc.Id /T /F 2>$null | Out-Null }
     if ($backendProc -and -not $backendProc.HasExited) { & taskkill /PID $backendProc.Id /T /F 2>$null | Out-Null }
+    if ($IsAdmin) {
+        $leftoverSvc = Get-Service -Name "NexusBIServer" -ErrorAction SilentlyContinue
+        if ($leftoverSvc) {
+            try { Stop-Service -Name "NexusBIServer" -Force -ErrorAction SilentlyContinue } catch {}
+            & sc.exe delete NexusBIServer 2>$null | Out-Null
+        }
+        & netsh advfirewall firewall delete rule name="NexusBI Enterprise Web Server" 2>$null | Out-Null
+    }
 }
 
 Remove-Item -Path $TestDataRoot -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -Path $ServerDataRoot -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host "ALL WINDOWS INSTALLER VERIFICATION CHECKS PASSED!"

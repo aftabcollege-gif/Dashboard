@@ -206,7 +206,7 @@ function InitialSetupScreen() {
               <input
                 value={setupToken}
                 onChange={(e) => setSetupToken(e.target.value)}
-                placeholder="Paste setup token from %LocalAppData%\NexusBI\config\setup_token.txt"
+                placeholder="Paste setup token from C:\ProgramData\NexusBI\config\setup_token.txt"
                 className="w-full px-3 py-2 rounded-lg border text-xs font-mono bg-transparent"
                 style={{ borderColor: "var(--bi-border)" }}
                 required
