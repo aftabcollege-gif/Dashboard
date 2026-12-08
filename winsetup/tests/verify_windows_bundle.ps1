@@ -59,6 +59,7 @@ foreach ($k in $tempEnvNames) {
     $savedEnvVars[$k] = [Environment]::GetEnvironmentVariable($k, "Process")
 }
 
+$hadVerifyFailure = $false
 try {
     Write-Host "=== 1. Installing setup.exe silently in Windows Server mode into $InstallDir ==="
     $installArgs = @(
@@ -373,6 +374,7 @@ try {
     }
 }
 catch {
+    $hadVerifyFailure = $true
     $errLine = $_.InvocationInfo.ScriptLineNumber
     $errMsg = ($_.Exception.Message -replace "[\r\n]+", " ")
     if ($errMsg.Length -gt 350) { $errMsg = $errMsg.Substring(0, 350) }
@@ -424,8 +426,13 @@ finally {
         }
         & netsh advfirewall firewall delete rule name="NexusBI Enterprise Web Server" 2>$null | Out-Null
     }
+    if (-not $hadVerifyFailure) {
+        $global:LASTEXITCODE = 0
+    }
 }
 
 Remove-Item -Path $TestDataRoot -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item -Path $ServerDataRoot -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -Path $SetupLog -Force -ErrorAction SilentlyContinue
 Write-Host "ALL WINDOWS INSTALLER VERIFICATION CHECKS PASSED!"
+exit 0
