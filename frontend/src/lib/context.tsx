@@ -2,7 +2,7 @@
 
 import React, { createContext, useContext, useEffect, useState } from "react";
 import { apiFetch, getStoredToken, setStoredToken } from "@/lib/api";
-import { setDemoPreviewMode } from "@/lib/demoStore";
+import { isDemoPreviewMode, setDemoPreviewMode } from "@/lib/demoStore";
 import { Locale, TRANSLATIONS } from "@/lib/i18n";
 import { BiTheme, ThemeTokens } from "@/types/bi";
 
@@ -27,7 +27,26 @@ export interface AuthStatusInfo {
   demo_mode: boolean;
   setup_token_required: boolean;
   environment?: string;
+  ad_domains?: string[];
 }
+
+export interface UserWorkspacePreferences {
+  locale: Locale;
+  theme: "light" | "dark" | "system";
+  density: "comfortable" | "compact";
+  sidebar_collapsed: boolean;
+  default_landing_route: string;
+  abbreviate_numbers: boolean;
+}
+
+const DEFAULT_PREFERENCES: UserWorkspacePreferences = {
+  locale: "fa",
+  theme: "light",
+  density: "comfortable",
+  sidebar_collapsed: false,
+  default_landing_route: "/dashboards",
+  abbreviate_numbers: false,
+};
 
 interface BiContextType {
   user: any | null;
@@ -40,9 +59,15 @@ interface BiContextType {
   activeThemeTokens: ThemeTokens;
   activeThemeMode: "light" | "dark";
   applyThemeTokens: (tokens: ThemeTokens, mode?: "light" | "dark") => void;
+  preferences: UserWorkspacePreferences;
+  updatePreferences: (patch: Partial<UserWorkspacePreferences>) => Promise<void>;
   refreshUser: () => Promise<void>;
   refreshThemes: () => Promise<void>;
   logout: () => Promise<void>;
+  sessionRemainingSec: number | null;
+  sessionWarningActive: boolean;
+  sessionExpiredReason: string | null;
+  extendSession: () => Promise<void>;
   toast: string | null;
   showToast: (msg: string) => void;
 }
@@ -57,11 +82,41 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
   const [themes, setThemes] = useState<BiTheme[]>([]);
   const [activeThemeTokens, setActiveThemeTokens] = useState<ThemeTokens>(DEFAULT_TOKENS);
   const [activeThemeMode, setActiveThemeMode] = useState<"light" | "dark">("light");
+  const [preferences, setPreferences] = useState<UserWorkspacePreferences>(DEFAULT_PREFERENCES);
   const [toast, setToast] = useState<string | null>(null);
+  const [sessionRemainingSec, setSessionRemainingSec] = useState<number | null>(null);
+  const [sessionWarningThresholdSec, setSessionWarningThresholdSec] = useState<number>(300);
+  const [sessionExpiredReason, setSessionExpiredReason] = useState<string | null>(null);
 
   const showToast = (msg: string) => {
     setToast(msg);
     setTimeout(() => setToast((curr) => (curr === msg ? null : curr)), 3500);
+  };
+
+  const applyDensity = (d: "comfortable" | "compact") => {
+    if (typeof document !== "undefined") {
+      document.documentElement.dataset.density = d;
+    }
+  };
+
+  const updatePreferences = async (patch: Partial<UserWorkspacePreferences>) => {
+    const next = { ...preferences, ...patch };
+    setPreferences(next);
+    if (patch.density) applyDensity(patch.density);
+    if (patch.locale) setLocale(patch.locale);
+    if (typeof window !== "undefined") {
+      localStorage.setItem("bi_user_prefs", JSON.stringify(next));
+    }
+    if (user && !isDemoPreviewMode()) {
+      try {
+        await apiFetch("/preferences", {
+          method: "PUT",
+          body: JSON.stringify(patch),
+        });
+      } catch {
+        // Non-blocking fallback
+      }
+    }
   };
 
   const applyThemeTokens = (tokens: ThemeTokens, mode: "light" | "dark" = "light") => {
@@ -131,8 +186,7 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
       setLoadingAuth(false);
       return;
     }
-    const tok = getStoredToken();
-    if (!tok) {
+    if (isDemoPreviewMode() && !getStoredToken()) {
       setUser(null);
       setLoadingAuth(false);
       return;
@@ -140,12 +194,48 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
     try {
       const me = await apiFetch("/auth/me");
       setUser(me);
+      setSessionExpiredReason(null);
+      setSessionRemainingSec(null);
       await refreshThemes();
+      if (!isDemoPreviewMode()) {
+        try {
+          const prefs = await apiFetch<Partial<UserWorkspacePreferences>>("/preferences");
+          const merged = { ...DEFAULT_PREFERENCES, ...prefs };
+          setPreferences(merged);
+          applyDensity(merged.density);
+          if (prefs.locale === "fa" || prefs.locale === "en") {
+            setLocale(prefs.locale);
+          }
+        } catch {
+          // fallback cleanly to local prefs
+        }
+      }
     } catch {
       setStoredToken(null);
       setUser(null);
     } finally {
       setLoadingAuth(false);
+    }
+  };
+
+  const extendSession = async () => {
+    try {
+      const res = await apiFetch<{
+        remaining_seconds: number;
+        warning_threshold_seconds?: number;
+        access_token?: string;
+      }>("/auth/extend", {
+        method: "POST",
+      });
+      if (res.access_token) {
+        setStoredToken(res.access_token);
+      }
+      setSessionRemainingSec(res.remaining_seconds);
+      if (res.warning_threshold_seconds) setSessionWarningThresholdSec(res.warning_threshold_seconds);
+      showToast(locale === "fa" ? "نشست کاربری تمدید شد" : "Session extended");
+    } catch {
+      setUser(null);
+      setStoredToken(null);
     }
   };
 
@@ -157,13 +247,113 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
     }
     setStoredToken(null);
     setUser(null);
+    setSessionRemainingSec(null);
     await refreshAuthStatus();
   };
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onExpired = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      setStoredToken(null);
+      setUser(null);
+      setSessionRemainingSec(null);
+      setSessionExpiredReason(
+        detail?.reason ||
+          (locale === "fa"
+            ? "نشست کاری شما به دلیل عدم فعالیت یا انقضا پایان یافت. لطفاً مجدداً وارد شوید."
+            : "Your session has expired. Please sign in again.")
+      );
+    };
+    window.addEventListener("nexusbi:session-expired", onExpired);
+    return () => window.removeEventListener("nexusbi:session-expired", onExpired);
+  }, [locale]);
+
+  useEffect(() => {
+    if (!user || isDemoPreviewMode()) return;
+    let active = true;
+
+    const pollSession = async () => {
+      try {
+        const st = await apiFetch<{
+          remaining_seconds: number;
+          warning_threshold_seconds: number;
+          expired?: boolean;
+        }>("/auth/session-status", {
+          headers: { "X-Session-Check": "passive" },
+        });
+        if (!active) return;
+        if (st.expired || st.remaining_seconds <= 0) {
+          setStoredToken(null);
+          setUser(null);
+          setSessionRemainingSec(null);
+          setSessionExpiredReason(
+            locale === "fa"
+              ? "نشست کاری شما به دلیل عدم فعالیت منقضی شد. لطفاً مجدداً وارد شوید."
+              : "Your session expired due to inactivity. Please sign in again."
+          );
+          return;
+        }
+        setSessionRemainingSec(st.remaining_seconds);
+        if (st.warning_threshold_seconds) {
+          setSessionWarningThresholdSec(st.warning_threshold_seconds);
+        }
+      } catch {
+        // 401 handler triggers nexusbi:session-expired automatically
+      }
+    };
+
+    pollSession();
+    const pollId = setInterval(pollSession, 30_000);
+    const tickId = setInterval(() => {
+      setSessionRemainingSec((prev) => {
+        if (prev === null) return null;
+        if (prev <= 1) return 0;
+        return prev - 1;
+      });
+    }, 1000);
+
+    return () => {
+      active = false;
+      clearInterval(pollId);
+      clearInterval(tickId);
+    };
+  }, [user, locale]);
+
+  useEffect(() => {
+    if (user && sessionRemainingSec === 0 && !isDemoPreviewMode()) {
+      setStoredToken(null);
+      setUser(null);
+      setSessionRemainingSec(null);
+      setSessionExpiredReason(
+        locale === "fa"
+          ? "نشست کاری شما به دلیل عدم فعالیت منقضی شد. لطفاً مجدداً وارد شوید."
+          : "Your session expired due to inactivity. Please sign in again."
+      );
+    }
+  }, [user, sessionRemainingSec, locale]);
+
+  const sessionWarningActive =
+    Boolean(user) &&
+    sessionRemainingSec !== null &&
+    sessionRemainingSec > 0 &&
+    sessionRemainingSec <= sessionWarningThresholdSec;
 
   useEffect(() => {
     const savedLoc = typeof window !== "undefined" ? (localStorage.getItem("bi_locale") as Locale) : null;
     if (savedLoc === "fa" || savedLoc === "en") {
       setLocale(savedLoc);
+    }
+    try {
+      const rawPrefs = typeof window !== "undefined" ? localStorage.getItem("bi_user_prefs") : null;
+      if (rawPrefs) {
+        const parsed = JSON.parse(rawPrefs);
+        const merged = { ...DEFAULT_PREFERENCES, ...parsed };
+        setPreferences(merged);
+        applyDensity(merged.density);
+      }
+    } catch {
+      // ignore
     }
     applyThemeTokens(DEFAULT_TOKENS, "light");
     refreshUser();
@@ -182,9 +372,15 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
         activeThemeTokens,
         activeThemeMode,
         applyThemeTokens,
+        preferences,
+        updatePreferences,
         refreshUser,
         refreshThemes,
         logout,
+        sessionRemainingSec,
+        sessionWarningActive,
+        sessionExpiredReason,
+        extendSession,
         toast,
         showToast,
       }}

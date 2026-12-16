@@ -1,13 +1,18 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { CheckCircle2, Clock, Play, Plus, RefreshCw, XCircle } from "lucide-react";
+import Link from "next/link";
+import { CheckCircle2, Clock, Play, Plus, RefreshCw, Sparkles, Trash2, XCircle } from "lucide-react";
 import AppShell from "@/components/layout/AppShell";
+import PermissionGuard from "@/components/common/PermissionGuard";
 import { apiFetch } from "@/lib/api";
 import { useBi } from "@/lib/context";
+import { hasAnyPermission } from "@/lib/permissions";
+import { buildAriaProps, parseApiFieldErrors, reportValidationTelemetry } from "@/lib/formValidation";
 
 export default function EtlPage() {
-  const { user, showToast } = useBi();
+  const { user, locale, showToast } = useBi();
+  const isFa = locale === "fa";
   const [monitor, setMonitor] = useState<any>(null);
   const [sources, setSources] = useState<any[]>([]);
   const [datasets, setDatasets] = useState<any[]>([]);
@@ -16,35 +21,65 @@ export default function EtlPage() {
   const [pName, setPName] = useState("");
   const [sourceId, setSourceId] = useState("");
   const [targetDsId, setTargetDsId] = useState("");
+  const [autoCreateTarget, setAutoCreateTarget] = useState(false);
+  const [targetDsName, setTargetDsName] = useState("");
   const [sourceQuery, setSourceQuery] = useState("SELECT * FROM erp_orders");
   const [extractMode, setExtractMode] = useState("incremental");
   const [pkCol, setPkCol] = useState("order_id");
   const [intervalMin, setIntervalMin] = useState(15);
   const [scheduleType, setScheduleType] = useState("interval");
   const [cronExpr, setCronExpr] = useState("0 * * * *");
+  const [etlErr, setEtlErr] = useState<string | null>(null);
+  const [creatingEtl, setCreatingEtl] = useState(false);
+  const [runningId, setRunningId] = useState<string | null>(null);
 
   const load = () => {
-    apiFetch("/etl/monitor").then(setMonitor).catch(() => {});
+    apiFetch("/etl/monitor").then(setMonitor).catch((err: any) => showToast(err?.message || "خطا در بارگذاری وضعیت ETL"));
     apiFetch("/data-sources").then((s) => { setSources(s); if (s[0] && !sourceId) setSourceId(s[0].id); }).catch(() => {});
-    apiFetch("/datasets").then((d) => { setDatasets(d); if (d[0] && !targetDsId) setTargetDsId(d[0].id); }).catch(() => {});
+    apiFetch("/datasets").then((d) => {
+      setDatasets(d);
+      if (d[0] && !targetDsId) setTargetDsId(d[0].id);
+      if (d.length === 0) setAutoCreateTarget(true);
+    }).catch(() => {});
   };
 
+  const canManageEtl = hasAnyPermission(user, [
+    ["data_source", "edit"],
+    ["dataset", "add"],
+    ["dataset", "edit"],
+  ]);
+
   useEffect(() => {
-    if (user) load();
-  }, [user]);
+    if (user && canManageEtl) load();
+  }, [user, canManageEtl]);
 
   const handleCreatePipeline = async (e: React.FormEvent) => {
     e.preventDefault();
+    setEtlErr(null);
+    if (pName.trim().length < 2 || !sourceId || (!autoCreateTarget && !targetDsId)) {
+      const msg = isFa ? "نام پایپ‌لاین، مبدا و دیتاست مقصد الزامی است." : "Pipeline name, source & target dataset are required.";
+      setEtlErr(msg);
+      reportValidationTelemetry({ formName: "etl_pipeline", route: "/etl", fieldKey: "name", errorCode: "required", locale });
+      return;
+    }
+    if (intervalMin < 1 || intervalMin > 10080) {
+      setEtlErr(isFa ? "بازه زمانی باید بین ۱ تا ۱۰۰۸۰ دقیقه باشد." : "Interval must be 1..10080 minutes.");
+      return;
+    }
+    setCreatingEtl(true);
     try {
       const created = await apiFetch<{ id: string }>("/etl/pipelines", {
         method: "POST",
         body: JSON.stringify({
-          name: pName,
+          name: pName.trim(),
           data_source_id: sourceId,
-          target_dataset_id: targetDsId,
-          source_query: sourceQuery,
+          target_dataset_id: autoCreateTarget ? null : targetDsId,
+          auto_create_target_dataset: autoCreateTarget,
+          target_dataset_name: autoCreateTarget ? (targetDsName.trim() || `${pName.trim()} Dataset`) : null,
+          source_query: sourceQuery.trim(),
           extract_mode: extractMode,
-          primary_key_column: pkCol || null,
+          incremental_column: extractMode === "incremental" ? (pkCol.trim() || null) : null,
+          primary_key_column: pkCol.trim() || null,
         }),
       });
       await apiFetch(`/etl/pipelines/${created.id}/schedule`, {
@@ -52,7 +87,7 @@ export default function EtlPage() {
         body: JSON.stringify({
           schedule_type: scheduleType,
           interval_minutes: intervalMin,
-          cron_expression: scheduleType === "cron" ? cronExpr : null,
+          cron_expression: scheduleType === "cron" ? cronExpr.trim() : null,
           timezone: "UTC",
           is_enabled: true,
         }),
@@ -61,14 +96,39 @@ export default function EtlPage() {
       showToast("ETL pipeline & schedule created");
       load();
     } catch (err: any) {
-      showToast(err.message);
+      const parsed = parseApiFieldErrors(err);
+      setEtlErr(parsed.summary);
+      showToast(parsed.summary);
+    } finally {
+      setCreatingEtl(false);
     }
   };
 
   const handleRunNow = async (id: string) => {
+    setRunningId(id);
     try {
       const res = await apiFetch<any>(`/etl/pipelines/${id}/run`, { method: "POST" });
-      showToast(`ETL Run ${res.status}: extracted ${res.rows_extracted}, inserted ${res.rows_inserted}, unchanged ${res.rows_unchanged} (${res.duration_ms}ms)`);
+      if (res.status === "succeeded") {
+        showToast(
+          isFa
+            ? `انتقال با موفقیت انجام شد: ${Number(res.rows_extracted || 0).toLocaleString()} ردیف استخراج و ${Number(res.rows_inserted || 0).toLocaleString()} ردیف ثبت شد (${Math.round(res.duration_ms || 0)} ms)`
+            : `ETL Succeeded: extracted ${res.rows_extracted}, inserted ${res.rows_inserted}, unchanged ${res.rows_unchanged} (${res.duration_ms}ms)`
+        );
+      } else {
+        showToast(res.error || `ETL ${res.status}`);
+      }
+      load();
+    } catch (err: any) {
+      showToast(err.message);
+    } finally {
+      setRunningId(null);
+    }
+  };
+
+  const handleDeletePipeline = async (id: string) => {
+    try {
+      await apiFetch(`/etl/pipelines/${id}`, { method: "DELETE" });
+      showToast(isFa ? "پایپ‌لاین حذف شد" : "Pipeline deleted");
       load();
     } catch (err: any) {
       showToast(err.message);
@@ -81,6 +141,14 @@ export default function EtlPage() {
 
   return (
     <AppShell>
+      <PermissionGuard
+        anyOf={[
+          ["data_source", "edit"],
+          ["dataset", "add"],
+          ["dataset", "edit"],
+        ]}
+        fallbackPath="/dashboards"
+      >
       <div className="space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -113,13 +181,32 @@ export default function EtlPage() {
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
           <form onSubmit={handleCreatePipeline} className="bi-card p-5 space-y-3 text-xs">
             <h2 className="text-sm font-bold flex items-center gap-1.5"><Plus className="w-4 h-4" /> New ETL Pipeline & Schedule</h2>
-            <input value={pName} onChange={(e) => setPName(e.target.value)} placeholder="Pipeline Name" className="w-full px-3 py-2 rounded border bg-transparent" style={{ borderColor: "var(--bi-border)" }} required />
+            <input value={pName} onChange={(e) => setPName(e.target.value)} placeholder="Pipeline Name" {...buildAriaProps("etl-pipe-name", etlErr || undefined)} className="w-full px-3 py-2 rounded border bg-transparent" style={{ borderColor: etlErr ? "#ef4444" : "var(--bi-border)" }} required />
+            {etlErr && <p id="etl-pipe-name-error" className="text-[11px] text-red-500">{etlErr}</p>}
             <select value={sourceId} onChange={(e) => setSourceId(e.target.value)} className="w-full px-3 py-2 rounded border bg-transparent" style={{ borderColor: "var(--bi-border)" }}>
               {sources.map((s) => <option key={s.id} value={s.id}>Source: {s.name}</option>)}
             </select>
-            <select value={targetDsId} onChange={(e) => setTargetDsId(e.target.value)} className="w-full px-3 py-2 rounded border bg-transparent" style={{ borderColor: "var(--bi-border)" }}>
-              {datasets.map((d) => <option key={d.id} value={d.id}>Target Warehouse: {d.name}</option>)}
-            </select>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoCreateTarget}
+                onChange={(e) => setAutoCreateTarget(e.target.checked)}
+              />
+              <span>{isFa ? "ایجاد خودکار دیتاست مقصد جدید در انبار" : "Auto-create new target dataset in warehouse"}</span>
+            </label>
+            {autoCreateTarget ? (
+              <input
+                value={targetDsName}
+                onChange={(e) => setTargetDsName(e.target.value)}
+                placeholder={isFa ? "نام دیتاست جدید مقصد (اختیاری)" : "New Target Dataset Name"}
+                className="w-full px-3 py-2 rounded border bg-transparent"
+                style={{ borderColor: "var(--bi-border)" }}
+              />
+            ) : (
+              <select value={targetDsId} onChange={(e) => setTargetDsId(e.target.value)} className="w-full px-3 py-2 rounded border bg-transparent" style={{ borderColor: "var(--bi-border)" }}>
+                {datasets.map((d) => <option key={d.id} value={d.id}>Target Warehouse: {d.name}</option>)}
+              </select>
+            )}
             <textarea rows={2} value={sourceQuery} onChange={(e) => setSourceQuery(e.target.value)} className="w-full px-3 py-2 rounded border font-mono bg-transparent" style={{ borderColor: "var(--bi-border)" }} />
             <div className="grid grid-cols-2 gap-2">
               <select value={extractMode} onChange={(e) => setExtractMode(e.target.value)} className="px-2 py-2 rounded border bg-transparent" style={{ borderColor: "var(--bi-border)" }}>
@@ -143,8 +230,8 @@ export default function EtlPage() {
                 <input type="number" min={1} value={intervalMin} onChange={(e) => setIntervalMin(Number(e.target.value))} placeholder="Minutes" className="px-2 py-2 rounded border bg-transparent" style={{ borderColor: "var(--bi-border)" }} />
               )}
             </div>
-            <button type="submit" className="w-full py-2 rounded-lg text-white font-semibold" style={{ background: "var(--bi-primary)" }}>
-              Create Pipeline
+            <button type="submit" disabled={creatingEtl} className="w-full py-2 rounded-lg text-white font-semibold disabled:opacity-50" style={{ background: "var(--bi-primary)" }}>
+              {creatingEtl ? "..." : "Create Pipeline"}
             </button>
           </form>
 
@@ -170,13 +257,35 @@ export default function EtlPage() {
                       )}
                     </div>
                   </div>
-                  <button
-                    onClick={() => handleRunNow(p.id)}
-                    className="px-3.5 py-2 rounded-lg text-white font-semibold flex items-center gap-1.5"
-                    style={{ background: "var(--bi-primary)" }}
-                  >
-                    <Play className="w-3.5 h-3.5" /> Run Now
-                  </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {p.last_run?.status === "succeeded" && (
+                      <Link
+                        href="/dashboards"
+                        className="px-3 py-2 rounded-lg text-white font-semibold bg-emerald-600 hover:bg-emerald-700 flex items-center gap-1"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        {isFa ? "ساخت داشبورد" : "Build Dashboard"}
+                      </Link>
+                    )}
+                    <button
+                      onClick={() => handleRunNow(p.id)}
+                      disabled={runningId === p.id}
+                      className="px-3.5 py-2 rounded-lg text-white font-semibold flex items-center gap-1.5 disabled:opacity-60"
+                      style={{ background: "var(--bi-primary)" }}
+                    >
+                      <Play className="w-3.5 h-3.5" />
+                      {runningId === p.id ? (isFa ? "در حال انتقال..." : "Running...") : "Run Now"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeletePipeline(p.id)}
+                      className="p-2 rounded border text-red-500 hover:bg-red-500/10"
+                      style={{ borderColor: "var(--bi-border)" }}
+                      title={isFa ? "حذف پایپ‌لاین" : "Delete Pipeline"}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
@@ -237,6 +346,7 @@ export default function EtlPage() {
           </div>
         </div>
       </div>
+      </PermissionGuard>
     </AppShell>
   );
 }
