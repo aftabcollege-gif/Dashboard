@@ -3,16 +3,20 @@
 import React, { useEffect, useState } from "react";
 import { CheckCircle2, Database, FileSpreadsheet, Play, Plus, Sparkles, Trash2, UploadCloud, XCircle } from "lucide-react";
 import AppShell from "@/components/layout/AppShell";
+import PermissionGuard from "@/components/common/PermissionGuard";
 import { IntelligentDashboardStudio } from "@/components/ai/IntelligentDashboardStudio";
 import { apiFetch } from "@/lib/api";
 import { useBi } from "@/lib/context";
+import { hasPermission } from "@/lib/permissions";
 
 export default function DataSourcesPage() {
   const { user, locale, showToast } = useBi();
   const isFa = locale === "fa";
   const [sources, setSources] = useState<any[]>([]);
   const [datasets, setDatasets] = useState<any[]>([]);
-  const [supported, setSupported] = useState<{ databases: string[]; files: string[] }>({ databases: [], files: [] });
+  const [supported, setSupported] = useState<{ databases: string[]; files: string[]; capabilities?: Record<string, any> }>({ databases: [], files: [], capabilities: {} });
+  const [materializeBusy, setMaterializeBusy] = useState<string | null>(null);
+  const canEditSources = hasPermission(user, "data_source", "edit");
   const [lastImported, setLastImported] = useState<any>(null);
   const [studioDatasetId, setStudioDatasetId] = useState<string>("");
 
@@ -71,9 +75,11 @@ export default function DataSourcesPage() {
     apiFetch("/data-sources/composite-datasets").then(setCompositeList).catch(() => {});
   };
 
+  const canViewSources = hasPermission(user, "data_source", "view");
+
   useEffect(() => {
-    if (user) load();
-  }, [user]);
+    if (user && canViewSources) load();
+  }, [user, canViewSources]);
 
   const handleCreateSource = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -127,6 +133,30 @@ export default function DataSourcesPage() {
       }
     } catch (err: any) {
       showToast(err.message);
+    }
+  };
+
+  const handleMaterializeTable = async (sourceId: string, tableName: string) => {
+    setMaterializeBusy(tableName);
+    try {
+      const res: any = await apiFetch(`/data-sources/${sourceId}/materialize-dataset`, {
+        method: "POST",
+        body: JSON.stringify({
+          table_name: tableName,
+          dataset_name: `${tableName}`,
+          max_rows: 10000,
+        }),
+      });
+      showToast(
+        isFa
+          ? `جدول «${tableName}» با ${res.row_count || 0} ردیف به دیتاست آماده تحلیل تبدیل شد!`
+          : `Materialized '${tableName}' (${res.row_count || 0} rows) as dataset`
+      );
+      load();
+    } catch (err: any) {
+      showToast(err.message || "خطا در تبدیل جدول به دیتاست");
+    } finally {
+      setMaterializeBusy(null);
     }
   };
 
@@ -286,6 +316,7 @@ export default function DataSourcesPage() {
 
   return (
     <AppShell>
+      <PermissionGuard resourceType="data_source" action="view" fallbackPath="/dashboards">
       <div className="space-y-6">
         <div>
           <h1 className="text-xl font-bold flex items-center gap-2">
@@ -639,6 +670,15 @@ export default function DataSourcesPage() {
             <select value={sourceType} onChange={(e) => setSourceType(e.target.value)} className="w-full px-3 py-2 rounded border bg-transparent" style={{ borderColor: "var(--bi-border)" }}>
               {supported.databases.map((dbType) => <option key={dbType} value={dbType}>{dbType.toUpperCase()}</option>)}
             </select>
+            {supported.capabilities?.[sourceType] && (
+              <div className="text-[10px] px-2.5 py-1.5 rounded border flex items-center justify-between gap-2" style={{ borderColor: "var(--bi-border)" }}>
+                <span>
+                  {supported.capabilities[sourceType].full_extraction
+                    ? (isFa ? "✅ پشتیبانی کامل کوئری و استخراج اسکیما فعال است" : "✅ Full query & schema introspection ready")
+                    : (supported.capabilities[sourceType].note || (isFa ? `⚠️ حالت محدود (${supported.capabilities[sourceType].mode}) — درایور بومی نصب نیست` : `⚠️ Limited mode (${supported.capabilities[sourceType].mode})`))}
+                </span>
+              </div>
+            )}
 
             {sourceType === "sqlite" ? (
               <input value={filePath} onChange={(e) => setFilePath(e.target.value)} placeholder="/path/to/database.sqlite" className="w-full px-3 py-2 rounded border bg-transparent" style={{ borderColor: "var(--bi-border)" }} />
@@ -673,10 +713,15 @@ export default function DataSourcesPage() {
               {sources.map((s) => (
                 <div key={s.id} className="p-3 rounded-lg border flex flex-wrap items-center justify-between gap-2" style={{ borderColor: "var(--bi-border)" }}>
                   <div>
-                    <div className="font-bold flex items-center gap-2">
+                    <div className="font-bold flex items-center gap-2 flex-wrap">
                       {s.name}
                       <span className="px-2 py-0.5 rounded bg-slate-500/15 text-[10px] uppercase">{s.source_type}</span>
                       {s.read_only && <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-500 text-[10px]">READ-ONLY</span>}
+                      {s.driver_capabilities && !s.driver_capabilities.full_extraction && (
+                        <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-500 text-[10px]" title={s.driver_capabilities.note || ""}>
+                          {isFa ? "محدود (TCP-only)" : "TCP-only"}
+                        </span>
+                      )}
                     </div>
                     <div className="text-[11px] flex items-center gap-1.5 mt-0.5" style={{ color: "var(--bi-muted)" }}>
                       {s.health_status === "healthy" ? <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" /> : <XCircle className="w-3.5 h-3.5 text-amber-500" />}
@@ -686,7 +731,9 @@ export default function DataSourcesPage() {
                   <div className="flex items-center gap-1.5">
                     <button onClick={() => handleTest(s.id)} className="px-2.5 py-1 rounded border hover:opacity-80" style={{ borderColor: "var(--bi-border)" }}>Test</button>
                     <button onClick={() => handleInspectSchema(s.id)} className="px-2.5 py-1 rounded border hover:opacity-80" style={{ borderColor: "var(--bi-border)" }}>Schema & Query</button>
-                    <button onClick={() => apiFetch(`/data-sources/${s.id}`, { method: "DELETE" }).then(load)} className="p-1 text-red-500"><Trash2 className="w-3.5 h-3.5" /></button>
+                    {canEditSources && (
+                      <button onClick={() => apiFetch(`/data-sources/${s.id}`, { method: "DELETE" }).then(load)} className="p-1 text-red-500"><Trash2 className="w-3.5 h-3.5" /></button>
+                    )}
                   </div>
                 </div>
               ))}
@@ -702,7 +749,20 @@ export default function DataSourcesPage() {
               <div className="space-y-2 max-h-64 overflow-y-auto border rounded p-2.5" style={{ borderColor: "var(--bi-border)" }}>
                 {selectedSchema.tables.map((tb: any) => (
                   <div key={tb.table_name} className="space-y-1">
-                    <div className="font-bold text-blue-500">{tb.table_name} ({tb.object_type})</div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-blue-500">{tb.table_name} ({tb.object_type})</span>
+                      {canEditSources && (
+                        <button
+                          type="button"
+                          disabled={materializeBusy === tb.table_name}
+                          onClick={() => handleMaterializeTable(selectedSchema.source_id, tb.table_name)}
+                          className="px-2 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-semibold hover:bg-emerald-700 disabled:opacity-50"
+                          title={isFa ? "ساخت دیتاست آماده تحلیل در انبار برای داشبورد، کوئری و BPMN" : "Materialize as Dataset"}
+                        >
+                          {materializeBusy === tb.table_name ? "..." : (isFa ? "+ تبدیل به دیتاست" : "+ Materialize")}
+                        </button>
+                      )}
+                    </div>
                     <div className="ps-3 text-[11px] opacity-80 space-y-0.5">
                       {tb.columns.map((c: any) => (
                         <div key={c.name}>{c.name} : {c.type} {c.primary_key ? "🔑" : ""}</div>
@@ -871,6 +931,7 @@ export default function DataSourcesPage() {
           </div>
         )}
       </div>
+      </PermissionGuard>
     </AppShell>
   );
 }

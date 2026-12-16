@@ -20,6 +20,7 @@ import {
   X,
 } from "lucide-react";
 import AppShell from "@/components/layout/AppShell";
+import PermissionGuard from "@/components/common/PermissionGuard";
 import AnnotationLayerPanel from "@/components/analytics/AnnotationLayerPanel";
 import BpmnMining18Panel from "@/components/bpmn/BpmnMining18Panel";
 import { apiFetch } from "@/lib/api";
@@ -246,6 +247,7 @@ export default function ProcessIntelligencePage() {
 
   return (
     <AppShell>
+      <PermissionGuard resourceType="process_intel" action="view" fallbackPath="/dashboards">
       <div className="space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -816,6 +818,7 @@ export default function ProcessIntelligencePage() {
           </>
         )}
       </div>
+      </PermissionGuard>
     </AppShell>
   );
 }

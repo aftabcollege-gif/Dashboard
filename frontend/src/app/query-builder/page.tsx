@@ -5,6 +5,7 @@ import CodeMirror from "@uiw/react-codemirror";
 import { sql } from "@codemirror/lang-sql";
 import { Code2, LayoutGrid, Play, Save, Sparkles, Wand2 } from "lucide-react";
 import AppShell from "@/components/layout/AppShell";
+import PermissionGuard from "@/components/common/PermissionGuard";
 import WidgetRenderer from "@/components/charts/WidgetRenderer";
 import { apiFetch } from "@/lib/api";
 import { CHART_REGISTRY } from "@/lib/chart-registry";
@@ -226,6 +227,7 @@ export default function QueryBuilderPage() {
 
   return (
     <AppShell>
+      <PermissionGuard anyOf={[["query", "execute"], ["query", "view"]]} fallbackPath="/dashboards">
       <div className="space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -453,6 +455,7 @@ export default function QueryBuilderPage() {
           </div>
         </div>
       </div>
+      </PermissionGuard>
     </AppShell>
   );
 }

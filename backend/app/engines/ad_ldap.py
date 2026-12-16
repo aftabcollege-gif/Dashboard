@@ -23,6 +23,8 @@ from app.models.identity import (
     UserSession,
 )
 
+_REAL_LDAP3_CONN_CLS = ldap3.Connection
+
 # Built-in testable Corporate Active Directory state for 'mock_ad' mode
 # Can be mutated dynamically by admin/tests to simulate user additions, group updates, and AD account disabling!
 _MOCK_AD_DIRECTORIES: dict[str, dict[str, Any]] = {
@@ -132,7 +134,21 @@ def _build_ldap_server(conn_row: DirectoryConnection) -> ldap3.Server:
     )
 
 
+def _entry_dn(entry: Any) -> str:
+    if isinstance(entry, dict):
+        return str(entry.get("dn") or "")
+    return str(getattr(entry, "entry_dn", "") or "")
+
+
 def _attr_str(entry: Any, attr: str, default: str = "") -> str:
+    if isinstance(entry, dict):
+        attrs = entry.get("attributes") or {}
+        val = attrs.get(attr)
+        if val is None or val == [] or val == "":
+            return default
+        if isinstance(val, (list, tuple)):
+            return str(val[0]) if val else default
+        return str(val)
     if not hasattr(entry, attr):
         return default
     field = getattr(entry, attr)
@@ -145,6 +161,14 @@ def _attr_str(entry: Any, attr: str, default: str = "") -> str:
 
 
 def _attr_list(entry: Any, attr: str) -> list[str]:
+    if isinstance(entry, dict):
+        attrs = entry.get("attributes") or {}
+        val = attrs.get(attr)
+        if not val:
+            return []
+        if isinstance(val, (list, tuple)):
+            return [str(v) for v in val if v]
+        return [str(val)]
     if not hasattr(entry, attr):
         return []
     field = getattr(entry, attr)
@@ -159,6 +183,15 @@ def _attr_list(entry: Any, attr: str) -> list[str]:
 
 
 def _extract_guid(entry: Any, fallback: str) -> str:
+    if isinstance(entry, dict):
+        raw = (entry.get("raw_attributes") or {}).get("objectGUID") or (entry.get("attributes") or {}).get("objectGUID")
+        if isinstance(raw, list) and raw:
+            raw = raw[0]
+        if isinstance(raw, (bytes, bytearray)) and len(raw) == 16:
+            return str(uuid.UUID(bytes_le=bytes(raw)))
+        if raw:
+            return str(raw)
+        return fallback
     if hasattr(entry, "objectGUID"):
         field = getattr(entry, "objectGUID")
         raw = getattr(field, "value", field)
@@ -167,6 +200,33 @@ def _extract_guid(entry: Any, fallback: str) -> str:
         if raw:
             return str(raw)
     return fallback
+
+
+def _ldap_paged_entries(ldap_conn: Any, base_dn: str, flt: str, attributes: list[str]) -> list[Any]:
+    extend = getattr(ldap_conn, "extend", None)
+    std = getattr(extend, "standard", None) if extend is not None else None
+    paged_fn = getattr(std, "paged_search", None) if std is not None else None
+    if isinstance(_REAL_LDAP3_CONN_CLS, type) and isinstance(ldap_conn, _REAL_LDAP3_CONN_CLS) and callable(paged_fn):
+        try:
+            gen = paged_fn(
+                search_base=base_dn,
+                search_filter=flt,
+                attributes=attributes,
+                paged_size=500,
+                generator=True,
+            )
+            results = []
+            for item in gen:
+                if isinstance(item, dict):
+                    if item.get("type") == "searchResEntry":
+                        results.append(item)
+                else:
+                    results.append(item)
+            return results
+        except Exception:
+            pass
+    ldap_conn.search(base_dn, flt, attributes=attributes)
+    return list(getattr(ldap_conn, "entries", []) or [])
 
 
 def _extract_cn(dn_or_cn: str) -> str:
@@ -219,7 +279,16 @@ class ActiveDirectoryEngine:
         if conn_row.directory_mode == "mock_ad":
             ad_dir = get_mock_directory(conn_row.domain_name)
             if conn_row.bind_dn != ad_dir["bind_dn"] or bind_pw != ad_dir["bind_password"]:
-                return {"ok": False, "error": "Invalid AD Bind DN or credentials"}
+                return {
+                    "ok": False,
+                    "error": "Invalid AD Bind DN or credentials",
+                    "diagnostics": {
+                        "steps": [
+                            {"step": "directory_mode", "ok": True, "detail": "mock_ad"},
+                            {"step": "bind", "ok": False, "detail": f"Credentials mismatch for {conn_row.bind_dn}"},
+                        ]
+                    },
+                }
             return {
                 "ok": True,
                 "mode": "mock_ad",
@@ -227,20 +296,50 @@ class ActiveDirectoryEngine:
                 "users_visible": len(ad_dir["users"]),
                 "groups_visible": len(ad_dir["groups"]),
                 "message": f"Connected to {conn_row.domain_name} (mock_ad)",
+                "diagnostics": {
+                    "steps": [
+                        {"step": "directory_mode", "ok": True, "detail": "mock_ad"},
+                        {"step": "bind", "ok": True, "detail": conn_row.bind_dn},
+                        {"step": "base_dn_check", "ok": True, "detail": f"{len(ad_dir['users'])} users / {len(ad_dir['groups'])} groups"},
+                    ]
+                },
             }
 
+        steps: list[dict[str, Any]] = []
         try:
             server = _build_ldap_server(conn_row)
-            ldap_conn = ldap3.Connection(server, user=conn_row.bind_dn, password=bind_pw, auto_bind=True)
+            steps.append({"step": "server_config", "ok": True, "url": conn_row.server_url, "detail": conn_row.server_url})
+            ldap_conn = ldap3.Connection(
+                server, user=conn_row.bind_dn, password=bind_pw, auto_bind=True, receive_timeout=10
+            )
+            steps.append({"step": "bind", "ok": True, "bind_dn": conn_row.bind_dn, "detail": conn_row.bind_dn})
+            base_ok = False
+            try:
+                base_ok = bool(ldap_conn.search(conn_row.base_dn, "(objectClass=*)", search_scope=ldap3.BASE, attributes=["dn"]))
+            except Exception as base_exc:
+                steps.append({"step": "base_dn_check", "ok": False, "detail": str(base_exc)})
+                ldap_conn.unbind()
+                return {
+                    "ok": False,
+                    "error": f"Bind succeeded, but Base DN '{conn_row.base_dn}' could not be queried: {base_exc}",
+                    "diagnostics": {"steps": steps, "base_dn": conn_row.base_dn, "server_url": conn_row.server_url},
+                }
+            steps.append({"step": "base_dn_check", "ok": base_ok, "base_dn": conn_row.base_dn, "detail": conn_row.base_dn})
             ldap_conn.unbind()
             return {
                 "ok": True,
                 "mode": "ldap3",
                 "domain": conn_row.domain_name,
                 "message": f"Connected to {conn_row.domain_name} ({conn_row.server_url})",
+                "diagnostics": {"steps": steps, "base_dn": conn_row.base_dn, "server_url": conn_row.server_url},
             }
         except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+            steps.append({"step": "connection_or_bind", "ok": False, "detail": str(exc)})
+            return {
+                "ok": False,
+                "error": str(exc),
+                "diagnostics": {"steps": steps, "base_dn": conn_row.base_dn, "server_url": conn_row.server_url},
+            }
 
     @staticmethod
     def search_directory(
@@ -266,14 +365,17 @@ class ActiveDirectoryEngine:
 
         bind_pw = decrypt_secret(conn_row.bind_password_encrypted)
         server = _build_ldap_server(conn_row)
-        ldap_conn = ldap3.Connection(server, user=conn_row.bind_dn, password=bind_pw, auto_bind=True)
+        ldap_conn = ldap3.Connection(
+            server, user=conn_row.bind_dn, password=bind_pw, auto_bind=True, receive_timeout=10
+        )
         try:
             safe_q = escape_filter_chars(query_text or "")
             u_filter = f"(&(objectClass=user)(!(sAMAccountName=*$))(|(sAMAccountName=*{safe_q}*)(displayName=*{safe_q}*)))"
-            ldap_conn.search(
+            user_entries = _ldap_paged_entries(
+                ldap_conn,
                 conn_row.base_dn,
                 u_filter,
-                attributes=[
+                [
                     "objectGUID",
                     "sAMAccountName",
                     "userPrincipalName",
@@ -286,10 +388,11 @@ class ActiveDirectoryEngine:
                 ],
             )
             users = []
-            for e in ldap_conn.entries:
+            for e in user_entries:
                 sam = _attr_str(e, "sAMAccountName")
                 if not sam:
                     continue
+                edn = _entry_dn(e)
                 uac_raw = _attr_str(e, "userAccountControl", "512")
                 try:
                     uac = int(uac_raw)
@@ -299,28 +402,29 @@ class ActiveDirectoryEngine:
                 mail = _attr_str(e, "mail") or upn or f"{sam}@{conn_row.domain_name}"
                 users.append(
                     {
-                        "objectGUID": _extract_guid(e, e.entry_dn),
+                        "objectGUID": _extract_guid(e, edn),
                         "sAMAccountName": sam,
                         "mail": mail,
                         "displayName": _attr_str(e, "displayName") or sam,
                         "department": _attr_str(e, "department"),
                         "title": _attr_str(e, "title"),
-                        "dn": e.entry_dn,
+                        "dn": edn,
                         "enabled": not bool(uac & 2),
                         "memberOf": _attr_list(e, "memberOf"),
                     }
                 )
             g_filter = f"(&(objectClass=group)(|(cn=*{safe_q}*)(description=*{safe_q}*)))" if safe_q else "(objectClass=group)"
-            ldap_conn.search(conn_row.base_dn, g_filter, attributes=["cn", "description"])
+            group_entries = _ldap_paged_entries(ldap_conn, conn_row.base_dn, g_filter, ["cn", "description"])
             groups = []
-            for g in ldap_conn.entries:
-                cn = _attr_str(g, "cn") or _extract_cn(g.entry_dn)
+            for g in group_entries:
+                gdn = _entry_dn(g)
+                cn = _attr_str(g, "cn") or _extract_cn(gdn)
                 if not cn:
                     continue
                 groups.append(
                     {
                         "cn": cn,
-                        "dn": g.entry_dn,
+                        "dn": gdn,
                         "description": _attr_str(g, "description"),
                     }
                 )
@@ -355,7 +459,9 @@ class ActiveDirectoryEngine:
         bind_pw = decrypt_secret(conn_row.bind_password_encrypted)
         server = _build_ldap_server(conn_row)
         try:
-            admin_conn = ldap3.Connection(server, user=conn_row.bind_dn, password=bind_pw, auto_bind=True)
+            admin_conn = ldap3.Connection(
+                server, user=conn_row.bind_dn, password=bind_pw, auto_bind=True, receive_timeout=10
+            )
             safe_user = escape_filter_chars(clean_user)
             safe_raw = escape_filter_chars(raw_input)
             u_filter = f"(&(objectClass=user)(!(sAMAccountName=*$))(|(sAMAccountName={safe_user})(userPrincipalName={safe_raw})))"
@@ -388,7 +494,9 @@ class ActiveDirectoryEngine:
             if uac & 2:
                 return None
 
-            user_conn = ldap3.Connection(server, user=user_dn, password=password, auto_bind=True)
+            user_conn = ldap3.Connection(
+                server, user=user_dn, password=password, auto_bind=True, receive_timeout=10
+            )
             user_conn.unbind()
             sam = _attr_str(entry, "sAMAccountName") or clean_user
             upn = _attr_str(entry, "userPrincipalName")

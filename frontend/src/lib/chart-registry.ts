@@ -45,6 +45,23 @@ export const CHART_REGISTRY: ChartTypeMeta[] = [
 
 export type NumberDisplayMode = "inherit" | "exact" | "abbreviate";
 
+export interface PersonalWidgetOverlay {
+  chart_type?: string;
+  abbreviate_mode?: NumberDisplayMode;
+  sort_order?: "default" | "desc" | "asc";
+  top_n?: number | null;
+  data_labels?: boolean;
+  show_legend?: boolean;
+}
+
+export function normalizePersonalOverlay(
+  raw: string | PersonalWidgetOverlay | undefined | null
+): PersonalWidgetOverlay {
+  if (!raw) return {};
+  if (typeof raw === "string") return { chart_type: raw };
+  return raw;
+}
+
 export function resolveNumberAbbreviation(
   widgetStyle?: Record<string, any> | null,
   dashboardSettings?: Record<string, any> | null,
@@ -74,6 +91,10 @@ export function formatBIExactTooltip(
   return formatBIValue(raw, fmt, decimals, unit, false);
 }
 
+function trimCompactDecimals(rawStr: string): string {
+  return rawStr.includes(".") ? rawStr.replace(/\.?0+$/, "") : rawStr;
+}
+
 export function formatBIValue(
   raw: any,
   fmt: string = "number",
@@ -86,16 +107,19 @@ export function formatBIValue(
   if (Number.isNaN(num)) return String(raw);
 
   if (abbreviate && Math.abs(num) >= 1_000_000_000) {
-    const val = (num / 1_000_000_000).toFixed(Math.max(1, decimals));
-    return fmt === "currency" ? `$${val}B` : `${val}B ${unit}`.trim();
+    const val = trimCompactDecimals((num / 1_000_000_000).toFixed(Math.max(1, decimals)));
+    if (fmt === "currency") return unit ? `${val}B ${unit}` : `$${val}B`;
+    return `${val}B ${unit}`.trim();
   }
   if (abbreviate && Math.abs(num) >= 1_000_000) {
-    const val = (num / 1_000_000).toFixed(Math.max(1, decimals));
-    return fmt === "currency" ? `$${val}M` : `${val}M ${unit}`.trim();
+    const val = trimCompactDecimals((num / 1_000_000).toFixed(Math.max(1, decimals)));
+    if (fmt === "currency") return unit ? `${val}M ${unit}` : `$${val}M`;
+    return `${val}M ${unit}`.trim();
   }
   if (abbreviate && Math.abs(num) >= 1_000) {
-    const val = (num / 1_000).toFixed(Math.max(1, decimals));
-    return fmt === "currency" ? `$${val}K` : `${val}K ${unit}`.trim();
+    const val = trimCompactDecimals((num / 1_000).toFixed(Math.max(1, decimals)));
+    if (fmt === "currency") return unit ? `${val}K ${unit}` : `$${val}K`;
+    return `${val}K ${unit}`.trim();
   }
 
   const formatted = num.toLocaleString("en-US", {
@@ -103,7 +127,7 @@ export function formatBIValue(
     maximumFractionDigits: decimals,
   });
 
-  if (fmt === "currency") return `$${formatted}`;
+  if (fmt === "currency") return unit ? `${formatted} ${unit}` : `$${formatted}`;
   if (fmt === "percentage") return `${formatted}%`;
   if (fmt === "custom" && unit) return `${formatted} ${unit}`;
   return unit ? `${formatted} ${unit}` : formatted;

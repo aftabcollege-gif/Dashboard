@@ -113,3 +113,26 @@ class BackgroundJob(Base, TimestampMixin):
     )
     started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class SystemErrorLog(Base):
+    """Sanitized centralized backend/frontend error telemetry & correlation log (no PII/secrets)."""
+    __tablename__ = "system_error_logs"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=gen_uuid)
+    organization_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    user_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    source: Mapped[str] = mapped_column(String(24), default="backend", nullable=False, index=True)
+    error_code: Mapped[str] = mapped_column(String(80), default="INTERNAL_ERROR", nullable=False, index=True)
+    status_code: Mapped[int] = mapped_column(Integer, default=500, nullable=False)
+    request_id: Mapped[Optional[str]] = mapped_column(String(80), nullable=True, index=True)
+    route: Mapped[str] = mapped_column(String(240), default="", nullable=False)
+    method: Mapped[str] = mapped_column(String(16), default="", nullable=False)
+    message: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    details_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    resolved: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, index=True)
+    resolved_by: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    resolved_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False, index=True
+    )

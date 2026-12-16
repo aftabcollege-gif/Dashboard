@@ -68,6 +68,7 @@ from app.models.performance import (
     DashboardPerformanceLog,
     WidgetPerformanceLog,
     BackgroundJob,
+    SystemErrorLog,
 )
 from app.models.intelligence import (
     ProcessDatasetMapping,

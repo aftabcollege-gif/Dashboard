@@ -3,6 +3,7 @@
 import React, { useEffect, useState } from "react";
 import { BarChart2, GitBranch, Layers, Plus, Sparkles } from "lucide-react";
 import AppShell from "@/components/layout/AppShell";
+import PermissionGuard from "@/components/common/PermissionGuard";
 import { IntelligentDashboardStudio } from "@/components/ai/IntelligentDashboardStudio";
 import { apiFetch } from "@/lib/api";
 import { useBi } from "@/lib/context";
@@ -149,6 +150,7 @@ export default function DatasetsPage() {
 
   return (
     <AppShell>
+      <PermissionGuard resourceType="dataset" action="view" fallbackPath="/dashboards">
       <div className="space-y-6">
         <div>
           <h1 className="text-xl font-bold flex items-center gap-2">
@@ -519,6 +521,7 @@ export default function DatasetsPage() {
           )}
         </div>
       </div>
+      </PermissionGuard>
     </AppShell>
   );
 }

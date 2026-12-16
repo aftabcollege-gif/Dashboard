@@ -22,6 +22,7 @@ import {
   Trash2,
 } from "lucide-react";
 import AppShell from "@/components/layout/AppShell";
+import PermissionGuard from "@/components/common/PermissionGuard";
 import { apiDownload, apiFetch } from "@/lib/api";
 import { useBi } from "@/lib/context";
 import {
@@ -535,6 +536,7 @@ export default function FormsPage() {
 
   return (
     <AppShell>
+      <PermissionGuard anyOf={[["form", "create"], ["form", "edit"], ["form", "submit"], ["form", "view"]]} fallbackPath="/dashboards">
       <div className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -1595,6 +1597,7 @@ export default function FormsPage() {
           </div>
         )}
       </div>
+      </PermissionGuard>
     </AppShell>
   );
 }

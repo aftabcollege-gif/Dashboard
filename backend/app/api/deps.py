@@ -1,6 +1,6 @@
 import ipaddress
 import secrets
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from typing import Optional
 from fastapi import Depends, HTTPException, Request, status
@@ -187,8 +187,32 @@ def get_current_user(
         if sexp < now:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session has expired")
 
+    idle_limit_minutes = int(getattr(settings, "SESSION_IDLE_TIMEOUT_MINUTES", 120) or 0)
+    last_act = sess.last_activity_at or sess.created_at
+    last_act_utc = (
+        (last_act if last_act.tzinfo else last_act.replace(tzinfo=timezone.utc))
+        if last_act
+        else now
+    )
+    if idle_limit_minutes > 0 and (now - last_act_utc) > timedelta(minutes=idle_limit_minutes):
+        sess.is_revoked = True
+        db.commit()
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session expired due to inactivity")
+
+    is_passive = (request.headers.get("x-session-check") or "").strip().lower() == "passive"
+    if not is_passive and (sess.last_activity_at is None or (now - last_act_utc).total_seconds() >= 30):
+        sess.last_activity_at = now
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+
     request.state.current_jti = jti
+    request.state.current_session_id = sess.id
     request.state.auth_mode = auth_mode
+    request.state.token_exp = payload.get("exp")
+    request.state.current_user_id = user.id
+    request.state.current_org_id = user.organization_id
     return user
 
 

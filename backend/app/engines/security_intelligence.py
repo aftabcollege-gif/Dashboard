@@ -13,25 +13,32 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 import hashlib
+import io
 import json
+import logging
 import math
+import os
 import re
 import statistics
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
+import pandas as pd
 from sqlalchemy.orm import Session
 
 from app.core.permissions import permission_resolver
 from app.core.rls_cls import build_data_security_context, build_security_projection_and_where
 from app.core.security import decrypt_secret
 from app.core.tenant import get_data_source_for_org, get_dataset_for_org
-from app.engines.connectors import DataConnectorEngine, validate_readonly_sql
+from app.core.validation import normalize_digits, normalize_persian_text, parse_flexible_date
+from app.engines.connectors import DataConnectorEngine, _guard_xlsx_zip_bomb, validate_readonly_sql
 from app.engines.security_classifier import (
     CATEGORY_LABEL_MAP,
     classify_security_text,
     load_custom_security_rules,
 )
 from app.engines.warehouse import sanitize_identifier, warehouse
+
+logger = logging.getLogger(__name__)
 from app.models.data import DataSource, DataSourceCredential, Dataset
 from app.models.identity import User
 from app.models.intelligence import (
@@ -242,27 +249,50 @@ ACTION_CANONICAL_MAP: dict[str, str] = {
     "alert": "Detect",
     "monitor": "Detect",
     "log": "Detect",
+    "هشدار": "Detect",
+    "تشخیص": "Detect",
     "block": "Block",
     "blocked": "Block",
     "deny": "Block",
     "denied": "Block",
     "drop": "Block",
     "reject": "Block",
+    "401": "Block",
+    "403": "Block",
+    "مسدود": "Block",
+    "مسدودسازی": "Block",
+    "رد": "Block",
+    "ممنوع": "Block",
     "quarantine": "Quarantine",
     "quarantined": "Quarantine",
     "isolate": "Quarantine",
+    "قرنطینه": "Quarantine",
+    "ایزوله": "Quarantine",
     "clean": "Clean",
     "cleaned": "Clean",
     "remediated": "Clean",
+    "پاکسازی": "Clean",
+    "رفع": "Clean",
     "fail": "Failed",
     "failed": "Failed",
     "error": "Failed",
     "failure": "Failed",
+    "500": "Failed",
+    "502": "Failed",
+    "503": "Failed",
+    "ناموفق": "Failed",
+    "خطا": "Failed",
+    "شکست": "Failed",
     "allow": "Allow",
     "allowed": "Allow",
     "accept": "Allow",
     "success": "Allow",
     "pass": "Allow",
+    "200": "Allow",
+    "201": "Allow",
+    "موفق": "Allow",
+    "مجاز": "Allow",
+    "تایید": "Allow",
 }
 
 SEVERITY_CANONICAL = {"critical", "high", "medium", "low", "info"}
@@ -278,9 +308,23 @@ def _parse_event_timestamp(raw_ts: Any, default_tz_name: str = "UTC") -> datetim
             return raw_ts.replace(tzinfo=tz).astimezone(timezone.utc)
         return raw_ts.astimezone(timezone.utc)
 
-    s = str(raw_ts or "").strip()
+    # Excel serial date support (e.g. 45678.5)
+    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
+        fval = float(raw_ts)
+        if 20000.0 <= fval <= 80000.0:
+            base = datetime(1899, 12, 30, tzinfo=timezone.utc)
+            return base + timedelta(days=fval)
+        if 1_000_000_000.0 <= fval <= 2_500_000_000.0:
+            return datetime.fromtimestamp(fval, tz=timezone.utc)
+
+    s = normalize_digits(raw_ts)
     if not s:
         raise ValueError("Missing event timestamp")
+
+    if re.fullmatch(r"\d{5}(?:\.\d+)?", s):
+        fval = float(s)
+        if 20000.0 <= fval <= 80000.0:
+            return datetime(1899, 12, 30, tzinfo=timezone.utc) + timedelta(days=fval)
 
     s_norm = s.replace("Z", "+00:00")
     dt: Optional[datetime] = None
@@ -295,6 +339,24 @@ def _parse_event_timestamp(raw_ts: Any, default_tz_name: str = "UTC") -> datetim
                 break
             except Exception:
                 continue
+
+    if dt is not None and 1200 <= dt.year <= 1600:
+        dt = None
+
+    if dt is None:
+        # Fallback to flexible Jalali / slash-formatted parser when standard ISO/Gregorian failed
+        try:
+            dt_flex = parse_flexible_date(s)
+            if dt_flex is not None:
+                # Re-attach default_tz_name when the raw string carried no explicit TZ offset
+                has_explicit_tz = bool(re.search(r"(?:Z|[+-]\d{2}:?\d{2})$", s, re.IGNORECASE))
+                if not has_explicit_tz:
+                    dt = dt_flex.replace(tzinfo=None)
+                else:
+                    dt = dt_flex
+        except Exception:
+            dt = None
+
     if dt is None:
         raise ValueError(f"Unparseable timestamp: {s[:60]}")
 
@@ -378,7 +440,7 @@ def parse_single_security_record(
 
     ts_raw = (
         obj.get("event_time") or obj.get("timestamp") or obj.get("@timestamp")
-        or obj.get("time") or obj.get("ts") or obj.get("occurred_at")
+        or obj.get("time") or obj.get("ts") or obj.get("occurred_at") or obj.get("date")
     )
     if not ts_raw:
         raise ValueError("Missing required timestamp / event_time field")
@@ -386,9 +448,14 @@ def parse_single_security_record(
 
     event_type = str(obj.get("event_type") or obj.get("category") or obj.get("type") or "").strip()
     raw_action = obj.get("action") or obj.get("disposition") or obj.get("decision") or ""
-    raw_result = str(obj.get("result") or obj.get("outcome") or obj.get("status") or "").strip()
+    raw_result = str(obj.get("result") or obj.get("outcome") or obj.get("status") or obj.get("status_code") or "").strip()
+    event_description = str(
+        obj.get("event_description") or obj.get("message") or obj.get("msg") or obj.get("description") or obj.get("status_text") or ""
+    ).strip()
+    if not raw_result and event_description:
+        raw_result = event_description[:240]
     if not event_type and not raw_action and not raw_result and not obj.get("rule_name") and not obj.get("threat_name"):
-        raise ValueError("Insufficient security attributes (requires event_type, action, result, rule_name, or threat_name)")
+        raise ValueError("Insufficient security attributes (requires event_type, action, result, event_description, rule_name, or threat_name)")
 
     vendor = str(obj.get("vendor") or obj.get("device_vendor") or "").strip()
     product = str(obj.get("product") or obj.get("device_product") or obj.get("app") or "").strip()
@@ -399,11 +466,6 @@ def parse_single_security_record(
     hostname = str(obj.get("hostname") or obj.get("host") or obj.get("computer_name") or obj.get("endpoint") or "").strip()
     threat_name = str(obj.get("threat_name") or obj.get("threat") or obj.get("signature") or obj.get("malware") or "").strip()
     malware_type = str(obj.get("malware_type") or obj.get("malware_family") or obj.get("virus_type") or "").strip()[:120]
-    event_description = str(
-        obj.get("event_description") or obj.get("message") or obj.get("msg") or obj.get("description") or obj.get("status_text") or ""
-    ).strip()
-    if not raw_result and event_description:
-        raw_result = event_description[:240]
     file_path = str(obj.get("file_path") or obj.get("path") or obj.get("target_file") or "").strip()
     file_hash = str(obj.get("file_hash") or obj.get("sha256") or obj.get("md5") or obj.get("hash") or "").strip()
     rule_name = str(obj.get("rule_name") or obj.get("rule") or obj.get("alert_rule") or "").strip()
@@ -533,7 +595,159 @@ def _sync_security_warehouse(db: Session, org_id: str) -> None:
         for r in rows
     ]
     df = pd.DataFrame(records)
-    warehouse.load_dataframe(tname, df, if_exists="replace")
+    warehouse.load_dataframe(tname, df, mode="replace")
+
+
+def _lookup_existing_hashes(db: Session, org_id: str, candidates: set[str]) -> set[str]:
+    if not candidates:
+        return set()
+    cand_list = list(candidates)
+    found: set[str] = set()
+    for start in range(0, len(cand_list), 500):
+        chunk = cand_list[start : start + 500]
+        rows = (
+            db.query(SecurityEvent.dedup_hash)
+            .filter(
+                SecurityEvent.organization_id == org_id,
+                SecurityEvent.dedup_hash.in_(chunk),
+            )
+            .all()
+        )
+        found.update(h[0] for h in rows if h and h[0])
+    return found
+
+
+def _parse_upload_to_security_rows(
+    file_bytes: bytes,
+    filename: str,
+    *,
+    sheet_name: Optional[str] = None,
+    max_rows: int = 50000,
+) -> dict[str, Any]:
+    fname = (filename or "upload.log").lower()
+    ext = os.path.splitext(fname)[1]
+    sheets: list[str] = []
+
+    if ext in (".xlsx", ".xls"):
+        if ext == ".xlsx":
+            _guard_xlsx_zip_bomb(file_bytes)
+            xl = pd.ExcelFile(io.BytesIO(file_bytes), engine="openpyxl")
+        else:
+            xl = pd.ExcelFile(io.BytesIO(file_bytes))
+        sheets = list(xl.sheet_names or [])
+        chosen_sheet = sheet_name if sheet_name in sheets else (sheets[0] if sheets else 0)
+        df = xl.parse(chosen_sheet, nrows=max_rows)
+        rows = df.where(df.notna(), None).to_dict(orient="records")
+        cols = [{"name": str(c), "type": str(df[c].dtype)} for c in df.columns]
+        return {"format": "excel", "sheets": sheets, "columns": cols, "rows": rows, "is_structured": True}
+
+    if ext in (".csv", ".tsv"):
+        sep = "\t" if ext == ".tsv" else ","
+        text_s = file_bytes.decode("utf-8", errors="replace")
+        df = pd.read_csv(io.StringIO(text_s), sep=sep, nrows=max_rows, on_bad_lines="skip")
+        rows = df.where(df.notna(), None).to_dict(orient="records")
+        cols = [{"name": str(c), "type": str(df[c].dtype)} for c in df.columns]
+        return {"format": "csv", "sheets": [], "columns": cols, "rows": rows, "is_structured": True}
+
+    if ext == ".json":
+        loaded = json.loads(file_bytes.decode("utf-8", errors="replace"))
+        if isinstance(loaded, dict):
+            for v in loaded.values():
+                if isinstance(v, list):
+                    loaded = v
+                    break
+            if isinstance(loaded, dict):
+                loaded = [loaded]
+        if isinstance(loaded, list) and loaded and isinstance(loaded[0], dict):
+            df = pd.json_normalize(loaded[:max_rows])
+            rows = df.where(df.notna(), None).to_dict(orient="records")
+            cols = [{"name": str(c), "type": str(df[c].dtype)} for c in df.columns]
+            return {"format": "json", "sheets": [], "columns": cols, "rows": rows, "is_structured": True}
+        return {"format": "json", "sheets": [], "columns": [], "rows": list(loaded or [])[:max_rows], "is_structured": False}
+
+    lines = [ln for ln in file_bytes.decode("utf-8", errors="replace").splitlines() if ln.strip()][:max_rows]
+    # Detect pure JSONL lines to offer column preview cleanly
+    json_objs = []
+    if lines and lines[0].lstrip().startswith("{"):
+        try:
+            json_objs = [json.loads(ln) for ln in lines[:100]]
+            if all(isinstance(o, dict) for o in json_objs):
+                all_keys = sorted({k for o in json_objs for k in o.keys()})
+                cols = [{"name": str(k), "type": "string"} for k in all_keys]
+                return {"format": "jsonl", "sheets": [], "columns": cols, "rows": lines, "sample_dicts": json_objs[:25], "is_structured": False}
+        except Exception:
+            pass
+    return {"format": "text_log", "sheets": [], "columns": [], "rows": lines, "is_structured": False}
+
+
+def preview_security_upload_file(
+    file_bytes: bytes,
+    filename: str,
+    *,
+    sheet_name: Optional[str] = None,
+) -> dict[str, Any]:
+    parsed = _parse_upload_to_security_rows(file_bytes, filename, sheet_name=sheet_name, max_rows=5000)
+    rows = parsed["rows"]
+    sample_dicts = parsed.get("sample_dicts") if not parsed["is_structured"] else rows[:25]
+    if not sample_dicts and rows:
+        sample_dicts = [{"raw_line": str(r)[:300]} for r in rows[:25]]
+    sample_clean = [
+        {
+            str(k): (v.isoformat() if hasattr(v, "isoformat") else (None if (isinstance(v, float) and math.isnan(v)) else v))
+            for k, v in (r.items() if isinstance(r, dict) else [("raw_line", str(r))])
+        }
+        for r in (sample_dicts or [])[:25]
+    ]
+    suggested = suggest_security_field_mapping(parsed["columns"]) if parsed["columns"] else {
+        "mapping": {}, "confidence": {}, "matched_count": 0, "total_fields": len(STANDARD_SECURITY_14_FIELDS),
+        "unmapped_standard_fields": [f["key"] for f in STANDARD_SECURITY_14_FIELDS],
+    }
+    return {
+        "filename": filename,
+        "format": parsed["format"],
+        "sheets": parsed["sheets"],
+        "total_rows": len(rows),
+        "columns": parsed["columns"],
+        "sample_rows": sample_clean,
+        "suggested_mapping": suggested["mapping"],
+        "confidence": suggested["confidence"],
+        "matched_count": suggested["matched_count"],
+        "unmapped_standard_fields": suggested["unmapped_standard_fields"],
+        "standard_fields": STANDARD_SECURITY_14_FIELDS,
+    }
+
+
+def extract_security_items_from_upload(
+    file_bytes: bytes,
+    filename: str,
+    *,
+    mapping: Optional[dict[str, str]] = None,
+    sheet_name: Optional[str] = None,
+    max_rows: int = 50000,
+) -> list[str | dict[str, Any]]:
+    parsed = _parse_upload_to_security_rows(file_bytes, filename, sheet_name=sheet_name, max_rows=max_rows)
+    if not parsed["is_structured"]:
+        return parsed["rows"]
+    rows: list[dict[str, Any]] = parsed["rows"]
+    eff_map = dict(mapping or {})
+    if not eff_map and parsed["columns"]:
+        eff_map = suggest_security_field_mapping(parsed["columns"])["mapping"]
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        mapped_obj: dict[str, Any] = {}
+        for std_field in STANDARD_SECURITY_14_FIELDS:
+            fkey = std_field["key"]
+            src_col = eff_map.get(fkey)
+            if src_col and src_col in row and row[src_col] is not None:
+                v = row[src_col]
+                mapped_obj[fkey] = v.isoformat() if hasattr(v, "isoformat") else v
+        if not mapped_obj.get("event_type"):
+            mapped_obj["event_type"] = "security_file_import"
+        for rk, rv in row.items():
+            if rk not in mapped_obj and rv is not None:
+                mapped_obj[f"src_{rk}"] = rv.isoformat() if hasattr(rv, "isoformat") else rv
+        items.append(mapped_obj)
+    return items
 
 
 def ingest_security_batch(
@@ -554,15 +768,8 @@ def ingest_security_batch(
     now_utc = datetime.now(timezone.utc)
     batch = items[:max_items]
     custom_rules = load_custom_security_rules(db, org_id)
-    existing_hashes = {
-        h[0]
-        for h in db.query(SecurityEvent.dedup_hash)
-        .filter(SecurityEvent.organization_id == org_id)
-        .all()
-    }
 
-    ingested = 0
-    deduplicated = 0
+    parsed_candidates: list[tuple[int, dict[str, Any]]] = []
     unparsed = 0
     unparsed_samples: list[dict[str, Any]] = []
 
@@ -571,34 +778,44 @@ def ingest_security_batch(
             norm = parse_single_security_record(
                 raw_item, default_tz=collector.default_timezone or "UTC", custom_rules=custom_rules
             )
-            if norm["dedup_hash"] in existing_hashes:
-                deduplicated += 1
-                continue
-            existing_hashes.add(norm["dedup_hash"])
-            ev = SecurityEvent(
+            parsed_candidates.append((line_no, norm))
+        except Exception as exc:
+            unparsed += 1
+            raw_line = raw_item if isinstance(raw_item, str) else json.dumps(raw_item, ensure_ascii=False)
+            db.add(
+                SecurityUnparsedEvent(
+                    organization_id=org_id,
+                    collector_id=collector.id,
+                    source_name=source_name,
+                    line_number=line_no,
+                    raw_line=raw_line[:4000],
+                    parse_error=str(exc),
+                    retry_count=0,
+                    status="quarantined",
+                )
+            )
+            if len(unparsed_samples) < 10:
+                unparsed_samples.append({"line": line_no, "error": str(exc)})
+
+    existing_hashes = _lookup_existing_hashes(
+        db, org_id, {norm["dedup_hash"] for _, norm in parsed_candidates}
+    )
+    ingested = 0
+    deduplicated = 0
+    for _line_no, norm in parsed_candidates:
+        if norm["dedup_hash"] in existing_hashes:
+            deduplicated += 1
+            continue
+        existing_hashes.add(norm["dedup_hash"])
+        db.add(
+            SecurityEvent(
                 organization_id=org_id,
                 collector_id=collector.id,
                 ingested_at=now_utc,
                 **norm,
             )
-            db.add(ev)
-            ingested += 1
-        except Exception as exc:
-            unparsed += 1
-            raw_line = raw_item if isinstance(raw_item, str) else json.dumps(raw_item, ensure_ascii=False)
-            q_row = SecurityUnparsedEvent(
-                organization_id=org_id,
-                collector_id=collector.id,
-                source_name=source_name,
-                line_number=line_no,
-                raw_line=raw_line[:4000],
-                parse_error=str(exc),
-                retry_count=0,
-                status="quarantined",
-            )
-            db.add(q_row)
-            if len(unparsed_samples) < 10:
-                unparsed_samples.append({"line": line_no, "error": str(exc)})
+        )
+        ingested += 1
 
     collector.last_run_at = now_utc
     collector.events_ingested = int(collector.events_ingested or 0) + ingested
@@ -608,10 +825,12 @@ def ingest_security_batch(
     collector.status = "degraded" if (unparsed > 0 and ingested == 0) else "active"
     db.commit()
 
+    sync_warning = None
     try:
         _sync_security_warehouse(db, org_id)
-    except Exception:
-        pass
+    except Exception as exc:
+        sync_warning = str(exc)
+        logger.warning("Security warehouse DuckDB sync failed for org %s: %s", org_id, exc)
 
     return {
         "collector_id": collector.id,
@@ -621,6 +840,7 @@ def ingest_security_batch(
         "unparsed_quarantined": unparsed,
         "unparsed_samples": unparsed_samples,
         "status": collector.status,
+        **({"warehouse_sync_warning": sync_warning} if sync_warning else {}),
     }
 
 
@@ -1389,9 +1609,8 @@ def inspect_security_source(
                 src.source_type, src.config_json or {}, creds, query=clean_sql, max_rows=lim
             )
         elif selected_table:
-            safe_tbl = sanitize_identifier(selected_table)
             df = DataConnectorEngine.extract_dataframe(
-                src.source_type, src.config_json or {}, creds, table_name=safe_tbl, max_rows=lim
+                src.source_type, src.config_json or {}, creds, table_name=selected_table, max_rows=lim
             )
         else:
             df = DataConnectorEngine.extract_dataframe(
@@ -1501,7 +1720,7 @@ def sync_security_source_connection(
                 )
             elif clean_tbl:
                 df = DataConnectorEngine.extract_dataframe(
-                    src.source_type, src.config_json or {}, creds, table_name=sanitize_identifier(clean_tbl), max_rows=max_rows
+                    src.source_type, src.config_json or {}, creds, table_name=clean_tbl, max_rows=max_rows
                 )
             else:
                 df = DataConnectorEngine.extract_dataframe(
@@ -1537,13 +1756,6 @@ def sync_security_source_connection(
         raise ValueError("فیلد اجباری «زمان رویداد (timestamp)» در نگاشت تعریف نشده است.")
 
     custom_rules = load_custom_security_rules(db, user.organization_id)
-    existing_hashes = {
-        h[0]
-        for h in db.query(SecurityEvent.dedup_hash)
-        .filter(SecurityEvent.organization_id == user.organization_id)
-        .all()
-    }
-
     provenance = {
         "connection_id": conn.id,
         "connection_name": conn.name,
@@ -1556,8 +1768,7 @@ def sync_security_source_connection(
         "synced_at": now_utc.isoformat(),
     }
 
-    ingested = 0
-    deduplicated = 0
+    parsed_rows: list[dict[str, Any]] = []
     unparsed = 0
     unparsed_samples: list[dict[str, Any]] = []
 
@@ -1587,20 +1798,7 @@ def sync_security_source_connection(
                     mapped_obj[f"src_{rk}"] = _clean_cell(rv)
 
             norm = parse_single_security_record(mapped_obj, default_tz="UTC", custom_rules=custom_rules)
-            # Ensure provenance does not alter deduplication across syncs, attach to extra_json
-            if norm["dedup_hash"] in existing_hashes:
-                deduplicated += 1
-                continue
-            existing_hashes.add(norm["dedup_hash"])
-            norm["extra_json"] = {**(norm.get("extra_json") or {}), "source_provenance": provenance}
-            ev = SecurityEvent(
-                organization_id=user.organization_id,
-                collector_id=None,
-                ingested_at=now_utc,
-                **norm,
-            )
-            db.add(ev)
-            ingested += 1
+            parsed_rows.append(norm)
         except Exception as exc:
             unparsed += 1
             raw_line = json.dumps(
@@ -1622,6 +1820,28 @@ def sync_security_source_connection(
             if len(unparsed_samples) < 10:
                 unparsed_samples.append({"row": idx, "error": str(exc)})
 
+    existing_hashes = _lookup_existing_hashes(
+        db, user.organization_id, {norm["dedup_hash"] for norm in parsed_rows}
+    )
+    ingested = 0
+    deduplicated = 0
+    for norm in parsed_rows:
+        # Ensure provenance does not alter deduplication across syncs, attach to extra_json
+        if norm["dedup_hash"] in existing_hashes:
+            deduplicated += 1
+            continue
+        existing_hashes.add(norm["dedup_hash"])
+        norm["extra_json"] = {**(norm.get("extra_json") or {}), "source_provenance": provenance}
+        db.add(
+            SecurityEvent(
+                organization_id=user.organization_id,
+                collector_id=None,
+                ingested_at=now_utc,
+                **norm,
+            )
+        )
+        ingested += 1
+
     conn.status = "synced"
     conn.last_synced_at = now_utc
     conn.last_synced_count = ingested
@@ -1629,10 +1849,12 @@ def sync_security_source_connection(
     conn.provenance_json = provenance
     db.commit()
 
+    sync_warning = None
     try:
         _sync_security_warehouse(db, user.organization_id)
-    except Exception:
-        pass
+    except Exception as exc:
+        sync_warning = str(exc)
+        logger.warning("Security warehouse DuckDB sync failed during source sync for org %s: %s", user.organization_id, exc)
 
     return {
         "connection_id": conn.id,
@@ -1645,5 +1867,6 @@ def sync_security_source_connection(
         "unparsed_samples": unparsed_samples,
         "status": conn.status,
         "provenance": provenance,
+        **({"warehouse_sync_warning": sync_warning} if sync_warning else {}),
     }
 

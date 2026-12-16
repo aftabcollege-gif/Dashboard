@@ -19,6 +19,7 @@ import {
   XCircle,
 } from "lucide-react";
 import AppShell from "@/components/layout/AppShell";
+import PermissionGuard from "@/components/common/PermissionGuard";
 import BpmnModelerCanvas from "@/components/bpmn/BpmnModelerCanvas";
 import { apiFetch, getStoredToken } from "@/lib/api";
 import { useBi } from "@/lib/context";
@@ -557,6 +558,7 @@ export default function ProcessStudioPage() {
 
   return (
     <AppShell>
+      <PermissionGuard anyOf={[["process_intel", "design"], ["process_intel", "extract_image"]]} fallbackPath="/dashboards">
       <div className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -1412,6 +1414,7 @@ export default function ProcessStudioPage() {
           </div>
         )}
       </div>
+      </PermissionGuard>
     </AppShell>
   );
 }

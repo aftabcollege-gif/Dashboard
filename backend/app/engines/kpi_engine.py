@@ -243,23 +243,49 @@ def _safe_float(v: Any) -> Optional[float]:
         return None
 
 
-def _format_kpi_value(val: Optional[float], format_type: str = "number", unit: str = "") -> str:
+def _format_kpi_value(
+    val: Optional[float], format_type: str = "number", unit: str = "", abbreviate: bool = True
+) -> str:
     if val is None:
         return "—"
     if format_type == "percentage":
         return f"{val:,.1f}%"
     if format_type == "currency":
         u = unit or "ریال"
-        if abs(val) >= 1_000_000_000:
-            return f"{val / 1_000_000_000:,.2f}B {u}".strip()
-        if abs(val) >= 1_000_000:
-            return f"{val / 1_000_000:,.2f}M {u}".strip()
+        if abbreviate:
+            if abs(val) >= 1_000_000_000:
+                num_s = f"{val / 1_000_000_000:,.2f}".rstrip("0").rstrip(".")
+                return f"{num_s}B {u}".strip()
+            if abs(val) >= 1_000_000:
+                num_s = f"{val / 1_000_000:,.2f}".rstrip("0").rstrip(".")
+                return f"{num_s}M {u}".strip()
+            if abs(val) >= 1_000:
+                num_s = f"{val / 1_000:,.1f}".rstrip("0").rstrip(".")
+                return f"{num_s}K {u}".strip()
         return f"{val:,.0f} {u}".strip()
     if format_type == "duration":
         u = unit or "ساعت"
         return f"{val:,.2f} {u}".strip()
     if format_type == "count":
+        if abbreviate and abs(val) >= 1_000_000_000:
+            num_s = f"{val / 1_000_000_000:,.2f}".rstrip("0").rstrip(".")
+            return f"{num_s}B {unit}".strip()
+        if abbreviate and abs(val) >= 1_000_000:
+            num_s = f"{val / 1_000_000:,.2f}".rstrip("0").rstrip(".")
+            return f"{num_s}M {unit}".strip()
+        if abbreviate and abs(val) >= 1_000:
+            num_s = f"{val / 1_000:,.1f}".rstrip("0").rstrip(".")
+            return f"{num_s}K {unit}".strip()
         return f"{int(round(val)):,} {unit}".strip()
+    if abbreviate and abs(val) >= 1_000_000_000:
+        num_s = f"{val / 1_000_000_000:,.2f}".rstrip("0").rstrip(".")
+        return f"{num_s}B {unit}".strip()
+    if abbreviate and abs(val) >= 1_000_000:
+        num_s = f"{val / 1_000_000:,.2f}".rstrip("0").rstrip(".")
+        return f"{num_s}M {unit}".strip()
+    if abbreviate and abs(val) >= 1_000:
+        num_s = f"{val / 1_000:,.1f}".rstrip("0").rstrip(".")
+        return f"{num_s}K {unit}".strip()
     return f"{_fmt_num(val)} {unit}".strip()
 
 

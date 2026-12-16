@@ -5,6 +5,25 @@ Version numbers are synchronized across `backend/app/version.py`, `backend/app/m
 
 ---
 
+## [1.5.0] - 2026-11-16
+
+### Added & Upgraded (9-Axis Platform Audit & Hardening)
+- **Axis 1 (Process Mining & BPMN):** Added Persian/Arabic numeral conversion, Jalali (`1405/...`) timestamp support, asymmetric-key-safe `suggest_step_mappings`, date range (`date_from`/`date_to`), `step_names`, and `only_bottlenecks` filters, plus stale result clearing on errors.
+- **Axis 2 (Data Sources -> All 7 Consumers):** Added identifier-safe quoting (`quote_safe_table_name`), full MongoDB/REST/GraphQL schema introspection, explicit `driver_capabilities` status indicators, and one-click `POST /data-sources/{id}/materialize-dataset`.
+- **Axis 3 (Security Log Intelligence):** Added Jalali/Persian/Excel serial timestamps, `replace` sync mode, chunked streaming dedup hashes, `POST /security-intel/ingest/file/preview` + up-to-50 MB `.xlsx/.xls/.csv/.tsv/.json/.jsonl/.log` ingestion with optional background job execution and 14-field mapping UI.
+- **Axis 4 (Central System Error Management):** Added `SystemErrorLog` persistence (`0010`), `X-Request-ID` propagation, structured JSON error envelopes (`error_code`, `request_id`, `detail`), `POST /monitoring/client-errors`, `/monitoring/errors` & `/resolve` endpoints, Next.js `error.tsx`/`global-error.tsx`, and the Central Error Log console in `/admin/monitoring`.
+- **Axis 5 (RBAC & Viewer Isolation):** Added centralized `hasPermission`/`hasAnyPermission`, `<PermissionGuard>` across all feature routes, permission-filtered sidebar navigation, home workspace gating, and Viewer toolbar isolation in `DashboardWorkspace`.
+- **Axis 6 (Active Directory):** Enforced connect/receive timeouts, safe `ldap3.Connection` paged searches, step-by-step AD connection diagnostics, and APScheduler `scheduled` AD sync policy.
+- **Axis 7 (End-to-End ETL & Joins):** Added DuckDB warehouse schema widening during merges, quoted incremental cursor columns (plus Jalali cursors), `auto_create` target dataset support in ETL pipelines, and live scheduler job synchronization.
+- **Axis 8 (Clean Compact Formatting & Non-Destructive Chart Viewing):** Fixed `1K/1M/1B` formatting across backend/frontend/tables/charts, added View-Mode non-destructive personal overlays (`chart_type`, `abbreviate_mode`, `sort_order`, `top_n`) persisted per user in `/dashboards/{id}/state` with one-click Reset.
+- **Axis 9 (5-Minute Idle Session Expiry UX):** Added server-enforced 300s idle timeout on `AuthSession.last_active_at` (with passive polling bypass via `X-Session-Check: passive`), `GET /auth/session-status`, `POST /auth/extend`, 60-second countdown modal, and graceful expiry handling.
+
+### Database Migrations & Backward Compatibility
+- **Migration:** `0010_session_idle_and_error_logs` (strictly additive).
+- **Rollback Path:** `alembic downgrade 0009_platform_v14_completion`.
+
+---
+
 ## [1.4.0] - 2026-11-16
 
 ### Added & Upgraded

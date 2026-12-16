@@ -18,6 +18,10 @@ from app.engines.composite_engine import materialize_composite_dataset
 from app.engines.connectors import (
     SUPPORTED_DB_TYPES,
     DataConnectorEngine,
+    _build_columns_meta,
+    _normalize_dataframe_chunk,
+    _sanitize_headers_and_renames,
+    compute_dataframe_quality,
     preview_file_from_path,
     stream_import_file_to_warehouse,
 )
@@ -61,6 +65,14 @@ class DataSourceCreate(BaseModel):
 class DirectQueryBody(BaseModel):
     query: str
     limit: int = 200
+
+
+class MaterializeDatasetRequest(BaseModel):
+    table_name: Optional[str] = None
+    sql_query: Optional[str] = None
+    dataset_name: Optional[str] = None
+    description: str = ""
+    max_rows: int = 100000
 
 
 class CompositeJoinSpec(BaseModel):
@@ -143,6 +155,7 @@ def get_supported_types():
     return {
         "databases": SUPPORTED_DB_TYPES,
         "files": ["xlsx", "xls", "csv", "tsv", "json", "jsonl", "ndjson", "log", "txt", "xml"],
+        "capabilities": {t: DataConnectorEngine.get_driver_capabilities(t) for t in SUPPORTED_DB_TYPES},
     }
 
 
@@ -161,6 +174,7 @@ def list_data_sources(user: User = Depends(get_current_user), db: Session = Depe
             "health_status": ds.health_status,
             "last_tested_at": ds.last_tested_at,
             "last_error": ds.last_error,
+            "driver_capabilities": DataConnectorEngine.get_driver_capabilities(ds.source_type),
             "created_at": ds.created_at,
         }
         for ds in rows
@@ -462,6 +476,127 @@ def execute_direct_source_query(
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception:
         raise HTTPException(status_code=400, detail="Direct data source query execution failed")
+
+
+@router.post("/{source_id}/materialize-dataset")
+def materialize_source_to_dataset(
+    source_id: str,
+    body: MaterializeDatasetRequest,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Materializes a live DataSource table or read-only SQL query into a full Warehouse Dataset consumable by all 7 BI modules."""
+    ip = get_client_ip(request)
+    src = get_data_source_for_org(db, source_id, user.organization_id)
+    enforce_permission(db, user, "data_source", src.id, "execute_query", ip_address=ip)
+    enforce_permission(db, user, "dataset", "*", "add", ip_address=ip)
+
+    if not body.table_name and not (body.sql_query and body.sql_query.strip()):
+        raise HTTPException(status_code=400, detail="انتخاب نام جدول یا نوشتن کوئری خواندنی الزامی است.")
+
+    cred_row = db.query(DataSourceCredential).filter(DataSourceCredential.data_source_id == src.id).first()
+    creds = json.loads(decrypt_secret(cred_row.encrypted_payload)) if cred_row else {}
+    bounded_rows = max(1, min(int(body.max_rows or 100000), settings.MAX_EXTRACT_ROWS))
+
+    try:
+        df = DataConnectorEngine.extract_dataframe(
+            src.source_type,
+            src.config_json,
+            creds,
+            query=body.sql_query.strip() if body.sql_query and body.sql_query.strip() else None,
+            table_name=body.table_name.strip() if body.table_name else None,
+            read_only=True,
+            max_rows=bounded_rows,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except TimeoutError as exc:
+        raise HTTPException(status_code=504, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"استخراج داده از منبع ناموفق بود: {exc}")
+
+    if len(df.columns) == 0:
+        raise HTTPException(status_code=400, detail="خروجی منبع داده بدون ستون است.")
+
+    raw_headers = [str(c).strip() or f"col_{i+1}" for i, c in enumerate(df.columns)]
+    safe_cols, display_map = _sanitize_headers_and_renames(raw_headers)
+    df.columns = safe_cols
+    df, null_counts = _normalize_dataframe_chunk(df)
+    dtypes_map = {str(c): str(df[c].dtype) for c in df.columns}
+    cols_meta = _build_columns_meta(df.columns, dtypes_map, display_map, null_counts)
+    dq = compute_dataframe_quality(df)
+
+    org_short = re.sub(r"[^a-z0-9]", "", user.organization_id.lower())[:6] or "org"
+    base_label = (body.dataset_name or "").strip() or (
+        f"{src.name} - {body.table_name}" if body.table_name else f"{src.name} (Query)"
+    )
+    slug = re.sub(r"_+", "_", sanitize_identifier(base_label)).strip("_")[:36] or "src"
+    wh_table = f"wh_src_{org_short}_{slug}_{uuid.uuid4().hex[:8]}"
+    now = datetime.now(timezone.utc)
+
+    warehouse.load_dataframe(wh_table, df, mode="replace")
+    ds = Dataset(
+        organization_id=user.organization_id,
+        data_source_id=src.id,
+        name=base_label[:180],
+        description=body.description or f"Materialized from {src.name}",
+        warehouse_table=wh_table,
+        schema_type="operational_source",
+        refresh_policy=src.refresh_policy or "manual",
+        row_count=len(df),
+        last_refreshed_at=now,
+        freshness_status="fresh",
+        profile_json={
+            "source_table": body.table_name,
+            "source_query": body.sql_query,
+            "data_quality": dq,
+        },
+    )
+    db.add(ds)
+    db.flush()
+    db.add_all(
+        [
+            DatasetField(
+                dataset_id=ds.id,
+                field_name=cm["field_name"],
+                display_name=cm["display_name"],
+                data_type=cm["data_type"],
+                semantic_role=cm["semantic_role"],
+            )
+            for cm in cols_meta
+        ]
+    )
+    db.add(
+        DataLineage(
+            source_type="data_source",
+            source_id=src.id,
+            target_type="dataset",
+            target_id=ds.id,
+            metadata_json={"table_name": body.table_name, "rows": len(df)},
+        )
+    )
+    record_audit(
+        db,
+        user.organization_id,
+        "data_source_materialized_to_dataset",
+        "dataset",
+        resource_id=ds.id,
+        user_id=user.id,
+        username=user.username,
+        ip_address=ip,
+        details={"data_source_id": src.id, "table_name": body.table_name, "rows": len(df)},
+        commit=False,
+    )
+    db.commit()
+    return {
+        "dataset_id": ds.id,
+        "name": ds.name,
+        "warehouse_table": wh_table,
+        "row_count": len(df),
+        "columns_count": len(cols_meta),
+        "data_quality": dq,
+    }
 
 
 @router.post("/files/preview")

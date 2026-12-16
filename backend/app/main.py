@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 import secrets
 import signal
 import threading
@@ -41,6 +42,7 @@ from app.config import settings
 from app.database import Base, db_session_scope, engine
 from app.engines.scheduler import start_scheduler, stop_scheduler
 from app.engines.warehouse import warehouse
+from app.models.performance import SystemErrorLog
 from app.seed.bootstrap import seed_database
 from app.version import (
     API_VERSION,
@@ -112,8 +114,90 @@ app = FastAPI(
 )
 
 
+_SAFE_REQ_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]{6,64}$")
+
+
+def _get_or_create_request_id(request: Request) -> str:
+    existing = getattr(request.state, "request_id", None)
+    if existing:
+        return str(existing)
+    incoming = (request.headers.get("x-request-id") or "").strip()
+    req_id = incoming if _SAFE_REQ_ID_RE.match(incoming) else f"req_{uuid.uuid4().hex[:12]}"
+    request.state.request_id = req_id
+    return req_id
+
+
+def _persist_system_error(
+    request: Request,
+    *,
+    error_code: str,
+    status_code: int,
+    message: str,
+    details: dict | None = None,
+) -> None:
+    try:
+        req_id = _get_or_create_request_id(request)
+        route = (request.url.path or "")[:240]
+        method = (request.method or "")[:16]
+        org_id = getattr(request.state, "current_org_id", None)
+        user_id = getattr(request.state, "current_user_id", None)
+        with db_session_scope() as db:
+            db.add(
+                SystemErrorLog(
+                    organization_id=org_id,
+                    user_id=user_id,
+                    source="backend",
+                    error_code=str(error_code)[:80],
+                    status_code=int(status_code),
+                    request_id=req_id,
+                    route=route,
+                    method=method,
+                    message=str(message)[:800],
+                    details_json=details or {},
+                )
+            )
+    except Exception:
+        logger.debug("Failed to persist SystemErrorLog entry", exc_info=False)
+
+
+@app.exception_handler(HTTPException)
+async def unified_http_exception_handler(request: Request, exc: HTTPException):
+    req_id = _get_or_create_request_id(request)
+    code_map = {
+        400: "BAD_REQUEST",
+        401: "UNAUTHORIZED",
+        403: "FORBIDDEN",
+        404: "NOT_FOUND",
+        409: "CONFLICT",
+        422: "VALIDATION_ERROR",
+        429: "RATE_LIMITED",
+    }
+    err_code = code_map.get(exc.status_code, f"HTTP_{exc.status_code}")
+    if exc.status_code == 401 and "inactivity" in str(exc.detail or "").lower():
+        err_code = "SESSION_IDLE_EXPIRED"
+    if exc.status_code >= 500:
+        _persist_system_error(
+            request,
+            error_code=err_code,
+            status_code=exc.status_code,
+            message=str(exc.detail or "Server error"),
+        )
+    headers = dict(exc.headers or {})
+    headers["X-Request-ID"] = req_id
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "detail": exc.detail,
+            "error_code": err_code,
+            "request_id": req_id,
+        },
+        headers=headers,
+    )
+
+
 @app.exception_handler(RequestValidationError)
 async def structured_validation_exception_handler(request: Request, exc: RequestValidationError):
+    req_id = _get_or_create_request_id(request)
     errs = []
     for err in exc.errors():
         loc = err.get("loc") or ()
@@ -130,23 +214,41 @@ async def structured_validation_exception_handler(request: Request, exc: Request
         content={
             "detail": exc.errors(),
             "errors": errs,
+            "error_code": "VALIDATION_ERROR",
+            "request_id": req_id,
         },
+        headers={"X-Request-ID": req_id},
     )
 
 
 @app.exception_handler(Exception)
 async def sanitized_unhandled_exception_handler(request: Request, exc: Exception):
+    req_id = _get_or_create_request_id(request)
     error_id = uuid.uuid4().hex[:12]
     logger.exception(
-        "Unhandled server error [%s] on %s %s",
+        "Unhandled server error [%s | %s] on %s %s",
         error_id,
+        req_id,
         request.method,
         request.url.path,
         exc_info=exc,
     )
+    _persist_system_error(
+        request,
+        error_code="INTERNAL_SERVER_ERROR",
+        status_code=500,
+        message=f"Unhandled {type(exc).__name__}",
+        details={"error_id": error_id, "exception_type": type(exc).__name__},
+    )
     return JSONResponse(
         status_code=500,
-        content={"detail": "Internal server error", "error_id": error_id},
+        content={
+            "detail": "Internal server error",
+            "error_id": error_id,
+            "error_code": "INTERNAL_SERVER_ERROR",
+            "request_id": req_id,
+        },
+        headers={"X-Request-ID": req_id},
     )
 
 
@@ -162,13 +264,18 @@ app.add_middleware(
         "X-Setup-Token",
         "X-Desktop-Control-Token",
         "X-Auth-Mode",
+        "X-Request-ID",
+        "X-Session-Check",
     ],
+    expose_headers=["X-Request-ID"],
 )
 
 
 @app.middleware("http")
 async def security_headers_middleware(request: Request, call_next):
+    req_id = _get_or_create_request_id(request)
     response = await call_next(request)
+    response.headers.setdefault("X-Request-ID", req_id)
     path = request.url.path or ""
 
     response.headers.setdefault("X-Content-Type-Options", "nosniff")

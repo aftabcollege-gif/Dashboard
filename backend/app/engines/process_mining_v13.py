@@ -122,10 +122,24 @@ def _sql_norm_col(col: str) -> str:
     )
 
 
+def _sql_ascii_digits(expr: str) -> str:
+    return (
+        f"TRANSLATE(CAST({expr} AS VARCHAR), "
+        f"'۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789')"
+    )
+
+
+def _sql_num_expr(col: str) -> str:
+    quoted_col = f'"{col}"'
+    cleaned = f"REPLACE(REPLACE(REPLACE(TRIM({_sql_ascii_digits(quoted_col)}), '٫', '.'), '٬', ''), ',', '')"
+    return f"TRY_CAST(NULLIF({cleaned}, '') AS DOUBLE)"
+
+
 def _sql_ts_expr(col: str) -> str:
+    norm_s = _sql_ascii_digits(f'"{col}"')
     return (
         f'COALESCE(TRY_CAST("{col}" AS TIMESTAMP), '
-        f"TRY_CAST(REPLACE(CAST(\"{col}\" AS VARCHAR), '/', '-') AS TIMESTAMP))"
+        f"TRY_CAST(REPLACE({norm_s}, '/', '-') AS TIMESTAMP))"
     )
 
 
@@ -181,12 +195,11 @@ def _extract_external_db_df(
             max_rows=max_rows,
         )
     else:
-        safe_tbl = sanitize_identifier(raw_tq)
         df = DataConnectorEngine.extract_dataframe(
             src.source_type,
             src.config_json or {},
             creds,
-            table_name=safe_tbl,
+            table_name=raw_tq,
             max_rows=max_rows,
         )
     return src, df
@@ -301,10 +314,13 @@ def suggest_step_mappings(
         proc_filter = col_map.get("process_name_value")
         if ds and step_col:
             cols_meta = warehouse.describe_table(ds.warehouse_table)
+            col_names = {c["column_name"] for c in cols_meta}
+            if step_col not in col_names:
+                raise ValueError(f"ستون گام «{step_col}» در دیتاست «{ds.name}» یافت نشد (ستون‌های موجود: {', '.join(sorted(col_names)[:15])}).")
             sec_ctx = build_data_security_context(db, user, dataset_id=ds.id)
             cte_sql, params, _ = build_security_cte_sql(ds.warehouse_table, cols_meta, sec_ctx)
             where_parts = [f"{_sql_norm_col(step_col)} <> ''"]
-            if proc_col and proc_filter:
+            if proc_col and proc_filter and proc_col in col_names:
                 where_parts.append(f"{_sql_norm_col(proc_col)} = ?")
                 params.append(normalize_persian_text(proc_filter))
             sql = (
@@ -316,8 +332,8 @@ def suggest_step_mappings(
                 res = warehouse.execute_query(sql, params, limit=250)
                 for r in res["rows"]:
                     excel_steps.append({"step_name": str(r["step_name"]), "row_count": int(r["cnt"])})
-            except Exception:
-                excel_steps = []
+            except Exception as exc:
+                raise ValueError(f"خطا در استخراج گام‌ها از دیتاست: {exc}") from exc
     elif link.source_mode == "external_db" and link.data_source_id:
         col_map = dict(link.column_mapping_json or {})
         step_col = col_map.get("activity") or col_map.get("step_name")
@@ -631,8 +647,21 @@ def run_process_mining_v13(
     version: Optional[ProcessVersion] = None,
     link: Optional[ProcessDatasetLink] = None,
     source_mode: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    step_names: Optional[list[str]] = None,
+    only_bottlenecks: bool = False,
 ) -> dict[str, Any]:
     """Executes full 18-KPI Process Mining + Conformance + Bottleneck + Suggestion generation and persists snapshot."""
+    dt_from = None
+    dt_to = None
+    if date_from and str(date_from).strip():
+        dt_from = parse_flexible_date(str(date_from).strip())
+    if date_to and str(date_to).strip():
+        dt_to = parse_flexible_date(str(date_to).strip())
+        if dt_to is not None and dt_to.hour == 0 and dt_to.minute == 0 and dt_to.second == 0:
+            dt_to = dt_to.replace(hour=23, minute=59, second=59)
+    step_filter_set = {normalize_persian_text(s) for s in (step_names or []) if str(s).strip()}
     if not version and process.active_version_id:
         version = db.query(ProcessVersion).filter(ProcessVersion.id == process.active_version_id).first()
     if not version:
@@ -728,11 +757,15 @@ def run_process_mining_v13(
         if proc_col and proc_filter and proc_col in visible_cols:
             where_parts.append(f"{_sql_norm_col(proc_col)} = ?")
             params.append(normalize_persian_text(proc_filter))
+        if step_filter_set:
+            placeholders = ", ".join("?" for _ in step_filter_set)
+            where_parts.append(f"{_sql_norm_col(step_col)} IN ({placeholders})")
+            params.extend(sorted(step_filter_set))
 
-        # 100% SQL pushdown step aggregation over full dataset
-        wait_expr = f'COALESCE(TRY_CAST("{wait_col}" AS DOUBLE), 0.0)' if wait_col and wait_col in visible_cols else "NULL"
-        proc_expr = f'COALESCE(TRY_CAST("{proc_dur_col}" AS DOUBLE), 0.0)' if proc_dur_col and proc_dur_col in visible_cols else "NULL"
-        sla_expr = f'TRY_CAST("{sla_col}" AS DOUBLE)' if sla_col and sla_col in visible_cols else "NULL"
+        # 100% SQL pushdown step aggregation over full dataset (handles Persian/Arabic numerals & decimals)
+        wait_expr = f"COALESCE({_sql_num_expr(wait_col)}, 0.0)" if wait_col and wait_col in visible_cols else "NULL"
+        proc_expr = f"COALESCE({_sql_num_expr(proc_dur_col)}, 0.0)" if proc_dur_col and proc_dur_col in visible_cols else "NULL"
+        sla_expr = _sql_num_expr(sla_col) if sla_col and sla_col in visible_cols else "NULL"
         pending_expr = (
             f"CASE WHEN LOWER(COALESCE(CAST(\"{status_col}\" AS VARCHAR), '')) IN ('completed','done','closed','approved','تکمیل','پایان','بسته') THEN 0 ELSE 1 END"
             if status_col and status_col in visible_cols
@@ -754,78 +787,156 @@ def run_process_mining_v13(
         )
         actor_sel = _sql_norm_col(actor_col) if actor_col and actor_col in visible_cols else "NULL"
 
-        agg_sql = (
-            f"WITH {cte_sql} "
-            f"SELECT {_sql_norm_col(step_col)} AS step_name, "
-            f"COUNT(*) AS volume_count, "
-            f"SUM({pending_expr}) AS pending_count, "
-            f"COUNT(*) - SUM({pending_expr}) AS completed_count, "
-            f"AVG({wait_expr}) AS avg_wait, "
-            f"MEDIAN({wait_expr}) AS median_wait, "
-            f"QUANTILE_CONT({wait_expr}, 0.9) AS p90_wait, "
-            f"MAX({wait_expr}) AS max_wait, "
-            f"AVG({proc_expr}) AS avg_proc, "
-            f"AVG({sla_expr}) AS sla_target, "
-            f"SUM({overdue_expr}) AS overdue_cnt, "
-            f"SUM({rework_expr}) AS rework_cnt, "
-            f"COUNT(DISTINCT {actor_sel}) AS unique_actors "
-            f'FROM "{ds.warehouse_table}" WHERE {" AND ".join(where_parts)} GROUP BY 1 ORDER BY volume_count DESC'
-        )
-        agg_res = warehouse.execute_query(agg_sql, params, limit=500)
-        step_rows = agg_res["rows"]
-        total_rows = sum(int(r.get("volume_count") or 0) for r in step_rows)
-
-        # Pull bounded ordered traces for conformance & handoff mining when case_id exists
-        if case_col and case_col in visible_cols:
-            ts_sel = _sql_ts_expr(ts_col) if ts_col and ts_col in visible_cols else "NULL"
+        # If date bounds are active and ts_col exists, fetch bounded filtered events so Jalali & Persian-digit timestamps filter accurately too
+        if (dt_from is not None or dt_to is not None) and ts_col and ts_col in visible_cols:
+            ts_sel = _sql_ts_expr(ts_col)
+            ts_raw_sel = f'CAST("{ts_col}" AS VARCHAR)'
+            cid_sel = _sql_norm_col(case_col) if case_col and case_col in visible_cols else "''"
             actor_tr_sel = _sql_norm_col(actor_col) if actor_col and actor_col in visible_cols else "''"
-            tr_where = where_parts + [f"{_sql_norm_col(case_col)} <> ''"]
-            trace_sql = (
+            flt_sql = (
                 f"WITH {cte_sql} "
-                f"SELECT {_sql_norm_col(case_col)} AS cid, {_sql_norm_col(step_col)} AS sname, "
-                f"{ts_sel} AS ts, {actor_tr_sel} AS actor, "
-                f"{wait_expr} AS wait_h, {sla_expr} AS sla_h, {rework_expr} AS rew "
-                f'FROM "{ds.warehouse_table}" WHERE {" AND ".join(tr_where)} '
-                f"ORDER BY cid, ts NULLS LAST LIMIT 50000"
+                f"SELECT {cid_sel} AS cid, {_sql_norm_col(step_col)} AS sname, "
+                f"{ts_sel} AS ts, {ts_raw_sel} AS ts_raw, {actor_tr_sel} AS actor, "
+                f"{wait_expr} AS wait_h, {proc_expr} AS proc_h, {sla_expr} AS sla_h, "
+                f"{pending_expr} AS pend, {overdue_expr} AS over_d, {rework_expr} AS rew "
+                f'FROM "{ds.warehouse_table}" WHERE {" AND ".join(where_parts)} LIMIT 50000'
             )
-            tr_res = warehouse.execute_query(trace_sql, params, limit=50000)
-            for tr in tr_res["rows"]:
+            flt_res = warehouse.execute_query(flt_sql, params, limit=50000)
+            grouped_flt: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for idx_f, tr in enumerate(flt_res["rows"]):
                 parsed_ts = None
-                if tr.get("ts") is not None:
+                raw_ts_v = tr.get("ts") if tr.get("ts") is not None else tr.get("ts_raw")
+                if raw_ts_v is not None:
                     try:
-                        parsed_ts = parse_flexible_date(tr.get("ts"))
+                        parsed_ts = parse_flexible_date(raw_ts_v)
                     except Exception:
                         parsed_ts = None
-                rows_events.append(
-                    {
-                        "case_code": str(tr["cid"]),
-                        "step_name": str(tr["sname"]),
-                        "ts": parsed_ts,
-                        "actor": str(tr.get("actor") or ""),
-                        "wait_hours": float(tr["wait_h"]) if tr.get("wait_h") is not None else None,
-                        "sla_hours": float(tr["sla_h"]) if tr.get("sla_h") is not None else None,
-                        "is_rework": bool(tr.get("rew")),
-                        "processing_hours": None,
-                        "status": "completed",
-                    }
+                if dt_from is not None and (parsed_ts is None or parsed_ts < dt_from):
+                    continue
+                if dt_to is not None and (parsed_ts is None or parsed_ts > dt_to):
+                    continue
+                sname = str(tr["sname"])
+                ev_item = {
+                    "case_code": str(tr["cid"] or f"ROW_{idx_f + 1}"),
+                    "step_name": sname,
+                    "ts": parsed_ts,
+                    "actor": str(tr.get("actor") or ""),
+                    "wait_hours": float(tr["wait_h"]) if tr.get("wait_h") is not None else None,
+                    "processing_hours": float(tr["proc_h"]) if tr.get("proc_h") is not None else None,
+                    "sla_hours": float(tr["sla_h"]) if tr.get("sla_h") is not None else None,
+                    "is_rework": bool(tr.get("rew")),
+                    "is_pending": bool(tr.get("pend")),
+                    "is_overdue": bool(tr.get("over_d")),
+                    "status": "pending" if tr.get("pend") else "completed",
+                }
+                grouped_flt[sname].append(ev_item)
+                if case_col and str(tr.get("cid") or "").strip():
+                    rows_events.append(ev_item)
+            rows_events.sort(key=lambda r: (r["case_code"], r["ts"].isoformat() if hasattr(r.get("ts"), "isoformat") else ""))
+            total_rows = sum(len(v) for v in grouped_flt.values())
+            step_sql_stats = {}
+            for sname, items in grouped_flt.items():
+                waits = [float(i["wait_hours"]) for i in items if i["wait_hours"] is not None]
+                procs = [float(i["processing_hours"]) for i in items if i["processing_hours"] is not None]
+                slas = [float(i["sla_hours"]) for i in items if i["sla_hours"] is not None]
+                sw = sorted(waits)
+                p90 = sw[min(len(sw) - 1, int(0.9 * len(sw)))] if sw else None
+                pending = sum(1 for i in items if i["is_pending"])
+                step_sql_stats[sname] = {
+                    "volume_count": len(items),
+                    "pending_count": pending,
+                    "completed_count": len(items) - pending,
+                    "avg_wait_hours": round(sum(waits) / len(waits), 2) if waits else None,
+                    "median_wait_hours": round(statistics.median(waits), 2) if waits else None,
+                    "p90_wait_hours": round(p90, 2) if p90 is not None else None,
+                    "max_wait_hours": round(max(waits), 2) if waits else None,
+                    "avg_processing_hours": round(sum(procs) / len(procs), 2) if procs else None,
+                    "sla_target_hours": round(sum(slas) / len(slas), 2) if slas else None,
+                    "overdue_count": sum(1 for i in items if i["is_overdue"]),
+                    "rework_count": sum(1 for i in items if i["is_rework"]),
+                    "unique_actors": len({i["actor"] for i in items if i["actor"]}),
+                }
+        else:
+            agg_sql = (
+                f"WITH {cte_sql} "
+                f"SELECT {_sql_norm_col(step_col)} AS step_name, "
+                f"COUNT(*) AS volume_count, "
+                f"SUM({pending_expr}) AS pending_count, "
+                f"COUNT(*) - SUM({pending_expr}) AS completed_count, "
+                f"AVG({wait_expr}) AS avg_wait, "
+                f"MEDIAN({wait_expr}) AS median_wait, "
+                f"QUANTILE_CONT({wait_expr}, 0.9) AS p90_wait, "
+                f"MAX({wait_expr}) AS max_wait, "
+                f"AVG({proc_expr}) AS avg_proc, "
+                f"AVG({sla_expr}) AS sla_target, "
+                f"SUM({overdue_expr}) AS overdue_cnt, "
+                f"SUM({rework_expr}) AS rework_cnt, "
+                f"COUNT(DISTINCT {actor_sel}) AS unique_actors "
+                f'FROM "{ds.warehouse_table}" WHERE {" AND ".join(where_parts)} GROUP BY 1 ORDER BY volume_count DESC'
+            )
+            agg_res = warehouse.execute_query(agg_sql, params, limit=500)
+            step_rows = agg_res["rows"]
+            total_rows = sum(int(r.get("volume_count") or 0) for r in step_rows)
+
+            # Pull bounded ordered traces for conformance & handoff mining when case_id exists
+            if case_col and case_col in visible_cols:
+                ts_sel = _sql_ts_expr(ts_col) if ts_col and ts_col in visible_cols else "NULL"
+                ts_raw_sel = f'CAST("{ts_col}" AS VARCHAR)' if ts_col and ts_col in visible_cols else "NULL"
+                actor_tr_sel = _sql_norm_col(actor_col) if actor_col and actor_col in visible_cols else "''"
+                tr_where = where_parts + [f"{_sql_norm_col(case_col)} <> ''"]
+                trace_sql = (
+                    f"WITH {cte_sql} "
+                    f"SELECT {_sql_norm_col(case_col)} AS cid, {_sql_norm_col(step_col)} AS sname, "
+                    f"{ts_sel} AS ts, {ts_raw_sel} AS ts_raw, {actor_tr_sel} AS actor, "
+                    f"{wait_expr} AS wait_h, {sla_expr} AS sla_h, {rework_expr} AS rew "
+                    f'FROM "{ds.warehouse_table}" WHERE {" AND ".join(tr_where)} '
+                    f"ORDER BY cid, ts NULLS LAST LIMIT 50000"
                 )
-        step_sql_stats = {
-            str(r["step_name"]): {
-                "volume_count": int(r.get("volume_count") or 0),
-                "pending_count": int(r.get("pending_count") or 0),
-                "completed_count": int(r.get("completed_count") or 0),
-                "avg_wait_hours": round(float(r["avg_wait"]), 2) if r.get("avg_wait") is not None else None,
-                "median_wait_hours": round(float(r["median_wait"]), 2) if r.get("median_wait") is not None else None,
-                "p90_wait_hours": round(float(r["p90_wait"]), 2) if r.get("p90_wait") is not None else None,
-                "max_wait_hours": round(float(r["max_wait"]), 2) if r.get("max_wait") is not None else None,
-                "avg_processing_hours": round(float(r["avg_proc"]), 2) if r.get("avg_proc") is not None else None,
-                "sla_target_hours": round(float(r["sla_target"]), 2) if r.get("sla_target") is not None else None,
-                "overdue_count": int(r.get("overdue_cnt") or 0),
-                "rework_count": int(r.get("rework_cnt") or 0),
-                "unique_actors": int(r.get("unique_actors") or 0),
+                tr_res = warehouse.execute_query(trace_sql, params, limit=50000)
+                for tr in tr_res["rows"]:
+                    parsed_ts = None
+                    raw_ts_v = tr.get("ts") if tr.get("ts") is not None else tr.get("ts_raw")
+                    if raw_ts_v is not None:
+                        try:
+                            parsed_ts = parse_flexible_date(raw_ts_v)
+                        except Exception:
+                            parsed_ts = None
+                    rows_events.append(
+                        {
+                            "case_code": str(tr["cid"]),
+                            "step_name": str(tr["sname"]),
+                            "ts": parsed_ts,
+                            "actor": str(tr.get("actor") or ""),
+                            "wait_hours": float(tr["wait_h"]) if tr.get("wait_h") is not None else None,
+                            "sla_hours": float(tr["sla_h"]) if tr.get("sla_h") is not None else None,
+                            "is_rework": bool(tr.get("rew")),
+                            "processing_hours": None,
+                            "status": "completed",
+                        }
+                    )
+                rows_events.sort(
+                    key=lambda r: (
+                        r["case_code"],
+                        r["ts"].isoformat() if hasattr(r.get("ts"), "isoformat") else "",
+                    )
+                )
+            step_sql_stats = {
+                str(r["step_name"]): {
+                    "volume_count": int(r.get("volume_count") or 0),
+                    "pending_count": int(r.get("pending_count") or 0),
+                    "completed_count": int(r.get("completed_count") or 0),
+                    "avg_wait_hours": round(float(r["avg_wait"]), 2) if r.get("avg_wait") is not None else None,
+                    "median_wait_hours": round(float(r["median_wait"]), 2) if r.get("median_wait") is not None else None,
+                    "p90_wait_hours": round(float(r["p90_wait"]), 2) if r.get("p90_wait") is not None else None,
+                    "max_wait_hours": round(float(r["max_wait"]), 2) if r.get("max_wait") is not None else None,
+                    "avg_processing_hours": round(float(r["avg_proc"]), 2) if r.get("avg_proc") is not None else None,
+                    "sla_target_hours": round(float(r["sla_target"]), 2) if r.get("sla_target") is not None else None,
+                    "overdue_count": int(r.get("overdue_cnt") or 0),
+                    "rework_count": int(r.get("rework_cnt") or 0),
+                    "unique_actors": int(r.get("unique_actors") or 0),
+                }
+                for r in step_rows
             }
-            for r in step_rows
-        }
     elif mode == "external_db":
         if not (link and link.data_source_id):
             raise ValueError("برای اجرای کاوش آنلاین (external_db)، اتصال پایگاه‌داده ثبت‌شده الزامی است.")
@@ -894,6 +1005,18 @@ def run_process_mining_v13(
             sname = normalize_persian_text(str(row.get(step_col) or ""))
             if not sname:
                 continue
+            if step_filter_set and sname not in step_filter_set:
+                continue
+            parsed_ts = None
+            if ts_col and ts_col in row and row.get(ts_col) is not None:
+                try:
+                    parsed_ts = parse_flexible_date(row.get(ts_col))
+                except Exception:
+                    parsed_ts = None
+            if dt_from is not None and (parsed_ts is None or parsed_ts < dt_from):
+                continue
+            if dt_to is not None and (parsed_ts is None or parsed_ts > dt_to):
+                continue
             total_rows += 1
             wait_v = _to_float(row.get(wait_col)) if wait_col and wait_col in row else None
             proc_v = _to_float(row.get(proc_dur_col)) if proc_dur_col and proc_dur_col in row else None
@@ -908,13 +1031,6 @@ def run_process_mining_v13(
                 or ("تاخیر" in status_raw)
                 or ("overdue" in status_raw)
             )
-
-            parsed_ts = None
-            if ts_col and ts_col in row and row.get(ts_col) is not None:
-                try:
-                    parsed_ts = parse_flexible_date(row.get(ts_col))
-                except Exception:
-                    parsed_ts = None
 
             case_val = (
                 normalize_persian_text(str(row.get(case_col) or ""))
@@ -986,10 +1102,18 @@ def run_process_mining_v13(
             .order_by(ProcessInstanceEvent.instance_id, ProcessInstanceEvent.started_at)
             .all()
         )
-        total_rows = len(evs)
         grouped: dict[str, list[ProcessInstanceEvent]] = defaultdict(list)
         for ev in evs:
             sname = ev.activity_name
+            if step_filter_set and normalize_persian_text(sname) not in step_filter_set:
+                continue
+            ev_ts = None
+            if ev.started_at:
+                ev_ts = ev.started_at if ev.started_at.tzinfo else ev.started_at.replace(tzinfo=timezone.utc)
+            if dt_from is not None and (ev_ts is None or ev_ts < dt_from):
+                continue
+            if dt_to is not None and (ev_ts is None or ev_ts > dt_to):
+                continue
             grouped[sname].append(ev)
             rows_events.append(
                 {
@@ -1005,6 +1129,7 @@ def run_process_mining_v13(
                     "status": ev.status,
                 }
             )
+        total_rows = sum(len(v) for v in grouped.values())
         step_sql_stats = {}
         for sname, items in grouped.items():
             waits = [float(i.wait_hours) for i in items if i.wait_hours is not None]
@@ -1173,6 +1298,7 @@ def run_process_mining_v13(
             "p90_wait_hours": st["p90_wait_hours"],
             "max_wait_hours": st["max_wait_hours"],
             "avg_processing_hours": avg_p,
+            "duration_hours": cycle_h if cycle_h is not None else avg_w,
             "cycle_time_hours": cycle_h,
             "lead_time_hours": avg_lead_h,
             "sla_target_hours": sla_target,
@@ -1198,27 +1324,12 @@ def run_process_mining_v13(
         )
 
     step_results.sort(key=lambda x: x["bottleneck_score"], reverse=True)
+    if only_bottlenecks:
+        filtered_bn = [s for s in step_results if s["bottleneck_level"] in ("medium", "high", "critical") or float(s["bottleneck_score"] or 0) >= 35.0]
+        if filtered_bn:
+            step_results = filtered_bn
     for idx, sr in enumerate(step_results):
         sr["rank_order"] = idx + 1
-
-    # Process-level 18-KPI summary
-    waits_all = [s["kpis"]["avg_wait_hours"] for s in step_results if s["kpis"]["avg_wait_hours"] is not None]
-    slas_breach = [s["kpis"]["sla_breach_pct"] for s in step_results]
-    proc_kpis = {
-        "volume_count": total_rows,
-        "pending_count": sum(s["kpis"]["pending_count"] for s in step_results),
-        "completed_count": sum(s["kpis"]["completed_count"] for s in step_results),
-        "avg_wait_hours": round(sum(waits_all) / len(waits_all), 2) if waits_all else None,
-        "max_wait_hours": max((s["kpis"]["max_wait_hours"] for s in step_results if s["kpis"]["max_wait_hours"] is not None), default=None),
-        "lead_time_hours": avg_lead_h,
-        "sla_compliance_pct": round(100.0 - (sum(slas_breach) / max(1, len(slas_breach))), 1),
-        "sla_breach_pct": round(sum(slas_breach) / max(1, len(slas_breach)), 1),
-        "rework_rate_pct": round(sum(s["kpis"]["rework_rate_pct"] for s in step_results) / max(1, len(step_results)), 1),
-        "loop_count": sum(s["kpis"]["loop_count"] for s in step_results),
-        "handoff_count": sum(s["kpis"]["handoff_count"] for s in step_results),
-        "conformance_rate": conformance_rate,
-        "bottleneck_count": sum(1 for s in step_results if s["bottleneck_level"] in ("high", "critical")),
-    }
 
     variants = [
         {"path": list(path), "case_count": cnt, "share_pct": round((cnt / max(1, total_cases)) * 100.0, 1)}
@@ -1228,6 +1339,33 @@ def run_process_mining_v13(
         {"from": f, "to": t, "count": cnt}
         for (f, t), cnt in transitions.most_common(40)
     ]
+
+    # Process-level 18-KPI summary (with UI-aligned & backward-compatible aliases)
+    waits_all = [s["kpis"]["avg_wait_hours"] for s in step_results if s["kpis"]["avg_wait_hours"] is not None]
+    slas_breach = [s["kpis"]["sla_breach_pct"] for s in step_results]
+    overall_sla = round(100.0 - (sum(slas_breach) / max(1, len(slas_breach))), 1)
+    top_bn_step = step_results[0]["step_name"] if step_results else None
+    dom_var_pct = variants[0]["share_pct"] if variants else 0.0
+    proc_kpis = {
+        "volume_count": total_rows,
+        "pending_count": sum(s["kpis"]["pending_count"] for s in step_results),
+        "completed_count": sum(s["kpis"]["completed_count"] for s in step_results),
+        "avg_wait_hours": round(sum(waits_all) / len(waits_all), 2) if waits_all else None,
+        "max_wait_hours": max((s["kpis"]["max_wait_hours"] for s in step_results if s["kpis"]["max_wait_hours"] is not None), default=None),
+        "lead_time_hours": avg_lead_h,
+        "avg_lead_time_hours": avg_lead_h,
+        "sla_compliance_pct": overall_sla,
+        "overall_sla_compliance_pct": overall_sla,
+        "sla_breach_pct": round(sum(slas_breach) / max(1, len(slas_breach)), 1),
+        "rework_rate_pct": round(sum(s["kpis"]["rework_rate_pct"] for s in step_results) / max(1, len(step_results)), 1),
+        "loop_count": sum(s["kpis"]["loop_count"] for s in step_results),
+        "handoff_count": sum(s["kpis"]["handoff_count"] for s in step_results),
+        "conformance_rate": conformance_rate,
+        "bottleneck_count": sum(1 for s in step_results if s["bottleneck_level"] in ("high", "critical")),
+        "top_bottleneck_step": top_bn_step,
+        "dominant_variant_pct": dom_var_pct,
+        "total_deviations": len(deviations_list),
+    }
 
     # Persist Snapshot + Bottlenecks + Deviations + Evidence-backed Improvement Suggestions
     snap = ProcessAnalysisSnapshot(

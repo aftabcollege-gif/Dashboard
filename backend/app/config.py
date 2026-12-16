@@ -71,6 +71,8 @@ class Settings(BaseSettings):
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = int(os.environ.get("ACCESS_TOKEN_EXPIRE_MINUTES", "480"))
     REFRESH_TOKEN_EXPIRE_DAYS: int = int(os.environ.get("REFRESH_TOKEN_EXPIRE_DAYS", "7"))
+    SESSION_IDLE_TIMEOUT_MINUTES: int = int(os.environ.get("SESSION_IDLE_TIMEOUT_MINUTES", "5"))
+    SESSION_WARNING_SECONDS: int = int(os.environ.get("SESSION_WARNING_SECONDS", "60"))
 
     # Fernet key for encrypting DB source credentials & AD bind accounts (base64 32-byte)
     CREDENTIAL_ENCRYPTION_KEY: str = (

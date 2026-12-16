@@ -11,6 +11,7 @@ from app.config import settings
 from app.core.cache import cache_manager
 from app.database import db_session_scope, engine
 from app.models.etl import EtlPipeline, EtlSchedule
+from app.models.identity import DirectoryConnection
 
 logger = logging.getLogger(__name__)
 
@@ -173,6 +174,24 @@ def _execute_scheduled_pipeline(pipeline_id: str) -> None:
         run_etl_pipeline(db, pipeline_id, trigger_type="scheduled", simulate_retry_sync=False)
 
 
+def _execute_scheduled_ad_sync(conn_id: str) -> None:
+    if not _acquire_or_renew_leader_lease():
+        with _scheduler_lock:
+            _shutdown_apscheduler_unlocked()
+        return
+    from app.engines.ad_ldap import ActiveDirectoryEngine
+
+    with db_session_scope() as db:
+        dc = db.query(DirectoryConnection).filter(DirectoryConnection.id == conn_id).first()
+        if not dc or not dc.is_active or dc.sync_policy != "scheduled":
+            return
+        try:
+            ActiveDirectoryEngine.sync_directory(db, dc, sync_type="scheduled")
+            cache_manager.invalidate_org(dc.organization_id)
+        except Exception as exc:
+            logger.warning("Scheduled AD sync failed for connection %s: %s", conn_id, exc)
+
+
 def sync_scheduler_jobs() -> None:
     with _scheduler_lock:
         sched_inst = _scheduler
@@ -215,8 +234,35 @@ def sync_scheduler_jobs() -> None:
                 job = sched_inst.get_job(job_id)
                 if job and job.next_run_time:
                     s.next_run_at = job.next_run_time
+
+            ad_conns = (
+                db.query(DirectoryConnection)
+                .filter(DirectoryConnection.is_active == True, DirectoryConnection.sync_policy == "scheduled")
+                .all()
+            )
+            active_ad_ids = set()
+            for dc in ad_conns:
+                ad_job_id = f"ad_sync_{dc.id}"
+                active_ad_ids.add(ad_job_id)
+                trigger = IntervalTrigger(minutes=60)
+                existing_ad = sched_inst.get_job(ad_job_id)
+                if existing_ad:
+                    sched_inst.reschedule_job(ad_job_id, trigger=trigger)
+                else:
+                    sched_inst.add_job(
+                        _execute_scheduled_ad_sync,
+                        trigger=trigger,
+                        id=ad_job_id,
+                        args=[dc.id],
+                        replace_existing=True,
+                        max_instances=1,
+                        coalesce=True,
+                    )
+
             for job in sched_inst.get_jobs():
                 if job.id.startswith("etl_") and job.id not in active_ids:
+                    sched_inst.remove_job(job.id)
+                elif job.id.startswith("ad_sync_") and job.id not in active_ad_ids:
                     sched_inst.remove_job(job.id)
             db.commit()
 

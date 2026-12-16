@@ -293,6 +293,7 @@ def bootstrap_admin(
                 jti=jti,
                 ip_address=ip,
                 user_agent=request.headers.get("user-agent", "")[:280],
+                last_activity_at=now,
                 expires_at=refresh_exp,
             )
         )
@@ -455,6 +456,7 @@ def login(body: LoginRequest, request: Request, response: Response, db: Session 
             jti=jti,
             ip_address=ip,
             user_agent=request.headers.get("user-agent", "")[:280],
+            last_activity_at=now,
             expires_at=refresh_exp,
         )
     )
@@ -481,6 +483,10 @@ def login(body: LoginRequest, request: Request, response: Response, db: Session 
         "is_super_admin": eff["is_super_admin"],
     }
 
+    idle_limit_minutes = int(getattr(settings, "SESSION_IDLE_TIMEOUT_MINUTES", 5) or 0)
+    idle_timeout_seconds = idle_limit_minutes * 60 if idle_limit_minutes > 0 else 0
+    warning_before_seconds = int(getattr(settings, "SESSION_WARNING_SECONDS", 60) or 60)
+
     if _wants_bearer_tokens(request):
         return {
             "mfa_required": False,
@@ -488,6 +494,8 @@ def login(body: LoginRequest, request: Request, response: Response, db: Session 
             "access_token": access_token,
             "refresh_token": refresh_token,
             "token_type": "bearer",
+            "idle_timeout_seconds": idle_timeout_seconds,
+            "warning_before_seconds": warning_before_seconds,
             "user": user_payload,
             "effective_permissions": eff,
         }
@@ -498,6 +506,8 @@ def login(body: LoginRequest, request: Request, response: Response, db: Session 
         "auth_mode": "cookie",
         "csrf_token": csrf_token,
         "token_type": "cookie",
+        "idle_timeout_seconds": idle_timeout_seconds,
+        "warning_before_seconds": warning_before_seconds,
         "user": user_payload,
         "effective_permissions": eff,
     }
@@ -564,6 +574,15 @@ def refresh_token(
             db.commit()
             raise HTTPException(status_code=401, detail="Refresh session expired")
 
+    idle_limit_minutes = int(getattr(settings, "SESSION_IDLE_TIMEOUT_MINUTES", 120) or 0)
+    last_act = sess.last_activity_at or sess.created_at
+    if last_act and idle_limit_minutes > 0:
+        last_act_utc = last_act if last_act.tzinfo else last_act.replace(tzinfo=timezone.utc)
+        if (now - last_act_utc) > timedelta(minutes=idle_limit_minutes):
+            sess.is_revoked = True
+            db.commit()
+            raise HTTPException(status_code=401, detail="Session expired due to inactivity")
+
     # Atomic compare-and-swap rotation prevents concurrent refresh token replay races
     updated = (
         db.query(UserSession)
@@ -596,6 +615,7 @@ def refresh_token(
             jti=new_jti,
             ip_address=ip,
             user_agent=request.headers.get("user-agent", "")[:280],
+            last_activity_at=now,
             expires_at=new_refresh_exp,
         )
     )
@@ -611,6 +631,145 @@ def refresh_token(
 
     csrf_token = _set_auth_cookies(response, request, access_token, new_refresh)
     return {
+        "auth_mode": "cookie",
+        "csrf_token": csrf_token,
+        "token_type": "cookie",
+    }
+
+
+@router.get("/session-status")
+def get_session_status(
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    now = datetime.now(timezone.utc)
+    jti = getattr(request.state, "current_jti", None)
+    sess = (
+        db.query(UserSession)
+        .filter(UserSession.jti == jti, UserSession.user_id == user.id)
+        .first()
+        if jti
+        else None
+    )
+    idle_limit_minutes = int(getattr(settings, "SESSION_IDLE_TIMEOUT_MINUTES", 5) or 0)
+    idle_timeout_seconds = idle_limit_minutes * 60 if idle_limit_minutes > 0 else 0
+    warning_seconds = int(getattr(settings, "SESSION_WARNING_SECONDS", 60) or 60)
+
+    last_act = (sess.last_activity_at or sess.created_at) if sess else now
+    last_act_utc = last_act if last_act.tzinfo else last_act.replace(tzinfo=timezone.utc)
+    idle_remaining_seconds = (
+        max(0, int(idle_timeout_seconds - (now - last_act_utc).total_seconds()))
+        if idle_timeout_seconds > 0
+        else 86400
+    )
+
+    sexp = sess.expires_at if (sess and sess.expires_at) else (now + timedelta(days=1))
+    sexp_utc = sexp if sexp.tzinfo else sexp.replace(tzinfo=timezone.utc)
+    absolute_remaining_seconds = max(0, int((sexp_utc - now).total_seconds()))
+
+    token_exp = getattr(request.state, "token_exp", None)
+    access_remaining_seconds = (
+        max(0, int(float(token_exp) - now.timestamp()))
+        if token_exp
+        else settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60
+    )
+    effective_remaining_seconds = min(
+        idle_remaining_seconds if idle_timeout_seconds > 0 else absolute_remaining_seconds,
+        access_remaining_seconds,
+        absolute_remaining_seconds,
+    )
+    warning_active = bool(idle_timeout_seconds > 0 and 0 < effective_remaining_seconds <= warning_seconds)
+    return {
+        "authenticated": True,
+        "expired": False,
+        "session_id": sess.id if sess else None,
+        "auth_mode": getattr(request.state, "auth_mode", "cookie"),
+        "last_activity_at": last_act_utc.isoformat(),
+        "expires_at": sexp_utc.isoformat(),
+        "idle_timeout_seconds": idle_timeout_seconds,
+        "idle_remaining_seconds": idle_remaining_seconds,
+        "access_remaining_seconds": access_remaining_seconds,
+        "absolute_remaining_seconds": absolute_remaining_seconds,
+        "effective_remaining_seconds": effective_remaining_seconds,
+        "remaining_seconds": effective_remaining_seconds,
+        "warning_seconds": warning_seconds,
+        "warning_threshold_seconds": warning_seconds,
+        "warning_active": warning_active,
+        "server_time": now.isoformat(),
+    }
+
+
+@router.post("/extend")
+def extend_session(
+    request: Request,
+    response: Response,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    ip = get_client_ip(request)
+    now = datetime.now(timezone.utc)
+    jti = getattr(request.state, "current_jti", None)
+    auth_mode = getattr(request.state, "auth_mode", "cookie")
+    if jti:
+        db.query(UserSession).filter(
+            UserSession.jti == jti,
+            UserSession.user_id == user.id,
+            UserSession.is_revoked == False,
+        ).update({"is_revoked": True}, synchronize_session=False)
+
+    access_token, new_jti, _ = create_access_token(
+        user.id, user.username, user.organization_id, user.permission_version
+    )
+    new_refresh, new_refresh_exp = create_refresh_token(user.id, user.organization_id, new_jti)
+    db.add(
+        UserSession(
+            user_id=user.id,
+            jti=new_jti,
+            ip_address=ip,
+            user_agent=request.headers.get("user-agent", "")[:280],
+            last_activity_at=now,
+            expires_at=new_refresh_exp,
+        )
+    )
+    record_audit(
+        db,
+        user.organization_id,
+        "session_extended",
+        "user",
+        status="success",
+        user_id=user.id,
+        username=user.username,
+        resource_id=user.id,
+        ip_address=ip,
+        commit=False,
+    )
+    db.commit()
+
+    idle_limit_minutes = int(getattr(settings, "SESSION_IDLE_TIMEOUT_MINUTES", 5) or 0)
+    idle_remaining_seconds = idle_limit_minutes * 60 if idle_limit_minutes > 0 else 86400
+    warning_seconds = int(getattr(settings, "SESSION_WARNING_SECONDS", 60) or 60)
+    payload = {
+        "extended": True,
+        "expires_at": new_refresh_exp.isoformat(),
+        "idle_remaining_seconds": idle_remaining_seconds,
+        "remaining_seconds": idle_remaining_seconds,
+        "access_remaining_seconds": settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        "warning_seconds": warning_seconds,
+        "warning_threshold_seconds": warning_seconds,
+        "warning_active": False,
+    }
+    if auth_mode == "bearer" or _wants_bearer_tokens(request):
+        return {
+            **payload,
+            "auth_mode": "bearer",
+            "access_token": access_token,
+            "refresh_token": new_refresh,
+            "token_type": "bearer",
+        }
+    csrf_token = _set_auth_cookies(response, request, access_token, new_refresh)
+    return {
+        **payload,
         "auth_mode": "cookie",
         "csrf_token": csrf_token,
         "token_type": "cookie",

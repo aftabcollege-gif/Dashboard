@@ -430,6 +430,24 @@ class AnalyticalWarehouse:
                     updated = 0
                 elif mode == "merge" and pk_column:
                     pk = sanitize_identifier(pk_column)
+                    cur.execute(f'DESCRIBE "{tname}"')
+                    tgt_cols = {str(r[0]): str(r[1]) for r in cur.fetchall()}
+                    cur.execute(f'DESCRIBE "{stg_name}"')
+                    stg_cols = [(str(r[0]), str(r[1])) for r in cur.fetchall()]
+                    for cname, stype in stg_cols:
+                        if cname not in tgt_cols:
+                            safe_t = "VARCHAR" if "NULL" in stype.upper() else stype
+                            cur.execute(f'ALTER TABLE "{tname}" ADD COLUMN "{cname}" {safe_t}')
+                            tgt_cols[cname] = safe_t
+                        else:
+                            wider = self._widen_duckdb_type(tgt_cols[cname], stype)
+                            if wider != tgt_cols[cname].upper():
+                                try:
+                                    cur.execute(f'ALTER TABLE "{tname}" ALTER COLUMN "{cname}" TYPE {wider}')
+                                    tgt_cols[cname] = wider
+                                except Exception:
+                                    cur.execute(f'ALTER TABLE "{tname}" ALTER COLUMN "{cname}" TYPE VARCHAR')
+                                    tgt_cols[cname] = "VARCHAR"
                     cur.execute(
                         f'SELECT count(*) FROM "{stg_name}" s INNER JOIN "{tname}" t ON s."{pk}" = t."{pk}"'
                     )
@@ -438,7 +456,8 @@ class AnalyticalWarehouse:
                     cur.execute(
                         f'DELETE FROM "{tname}" WHERE "{pk}" IN (SELECT "{pk}" FROM "{stg_name}")'
                     )
-                    cur.execute(f'INSERT INTO "{tname}" SELECT * FROM "{stg_name}"')
+                    col_list = ", ".join(f'"{c}"' for c, _ in stg_cols)
+                    cur.execute(f'INSERT INTO "{tname}" ({col_list}) SELECT {col_list} FROM "{stg_name}"')
                     cur.execute(f'DROP TABLE IF EXISTS "{stg_name}"')
                 else:
                     cur.execute(f'DROP TABLE IF EXISTS "{tname}"')

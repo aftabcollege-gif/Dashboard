@@ -1,7 +1,7 @@
-export const APP_VERSION = "1.4.0";
-export const PREVIOUS_VERSION = "1.3.0";
+export const APP_VERSION = "1.5.0";
+export const PREVIOUS_VERSION = "1.4.0";
 export const RELEASE_DATE = "2026-11-16";
-export const SCHEMA_VERSION = "0009_platform_v14_completion";
+export const SCHEMA_VERSION = "0010_session_idle_and_error_logs";
 
 export interface ReleaseNoteEntry {
   version: string;
@@ -16,6 +16,25 @@ export interface ReleaseNoteEntry {
 }
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
+  {
+    version: "1.5.0",
+    date: "2026-11-16",
+    titleFa: "ارتقای جامع ۹ محور: مرکز خطایابی، نشست ۵ دقیقه‌ای، ایزوله‌سازی کامل بیننده، ETL/AD/SOC کامل و نمایش غیرمخرب نمودار",
+    titleEn: "9-Axis Enterprise Audit Hardening: Central Error Center, 5-Min Session Expiry, Strict RBAC Isolation, Non-Destructive Chart Views & Compact Formatting",
+    migrations: ["0010_session_idle_and_error_logs (افزایشی بدون حذف داده و سازگار با نسخه ۱.۴.۰)"],
+    breakingChanges: [],
+    upgradeNotesFa:
+      "ارتقای افزایشی مستقیم روی نسخه ۱.۴.۰؛ ستون زمان آخرین فعالیت نشست و جدول لاگ خطاهای مرکزی بدون هیچ تغییری در داده‌های قبلی اضافه می‌شوند.",
+    rollbackNotesFa:
+      "در صورت نیاز به بازگشت، اجرای `alembic downgrade 0009_platform_v14_completion` بدون دست‌زدن به داده‌های قبلی انجام می‌شود.",
+    highlightsFa: [
+      "پشتیبانی تاریخ شمسی و اعداد فارسی در کاوش فرآیند، فیلتر بازه زمانی/گام/گلوگاه و اعتبارسنجی دقیق نگاشت BPMN",
+      "استخراج کامل اسکیما برای MongoDB، REST/GraphQL و دیتابیس‌های SQL با تبدیل یک‌کلیکی جدول به دیتاست مشترک",
+      "آپلود فایل لاگ امنیتی تا ۵۰ مگابایت (Excel/CSV/JSON/Log) با پیش‌نمایش و نگاشت ۱۴ فیلد و تاریخ شمسی",
+      "مرکز متمرکز خطاهای سامانه (/admin/monitoring) با کد خطا و Request ID و ثبت خطاهای کلاینت",
+      "ایزوله‌سازی کامل بیننده، دیباگ گام‌به‌گام Active Directory، فرمت تمیز 1K/1M/1B، فیلتر و مرتب‌سازی شخصی غیرمخرب داشبورد و مهلت عدم فعالیت ۵ دقیقه‌ای با هشدار ۶۰ ثانیه‌ای",
+    ],
+  },
   {
     version: "1.4.0",
     date: "2026-11-16",

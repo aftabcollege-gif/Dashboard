@@ -30,6 +30,7 @@ import { apiFetch, setStoredToken } from "@/lib/api";
 import ErrorBoundary from "@/components/common/ErrorBoundary";
 import { isDemoPreviewMode } from "@/lib/demoStore";
 import { useBi } from "@/lib/context";
+import { hasAnyPermission, hasPermission } from "@/lib/permissions";
 import { APP_VERSION } from "@/lib/version";
 
 function InitialSetupScreen() {
@@ -241,7 +242,7 @@ function InitialSetupScreen() {
 }
 
 function LoginScreen() {
-  const { t, locale, setLocale, refreshUser, showToast, authStatus } = useBi();
+  const { t, locale, setLocale, refreshUser, showToast, authStatus, sessionExpiredReason } = useBi();
   const demoMode = authStatus?.demo_mode === true;
   const configuredDomains = Array.isArray(authStatus?.ad_domains) ? authStatus.ad_domains : [];
   const firstAdDomain = configuredDomains[0] || "";
@@ -418,6 +419,11 @@ function LoginScreen() {
               />
             </div>
           )}
+          {sessionExpiredReason && !error && (
+            <div role="status" className="text-xs px-3 py-2 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-300 font-medium">
+              {sessionExpiredReason}
+            </div>
+          )}
           {error && (
             <div role="alert" aria-live="polite" className="text-xs text-red-500 font-medium">
               {error}
@@ -468,7 +474,20 @@ function LoginScreen() {
 }
 
 export default function AppShell({ children }: { children: React.ReactNode }) {
-  const { user, authStatus, loadingAuth, t, locale, setLocale, logout, preferences, updatePreferences } = useBi();
+  const {
+    user,
+    authStatus,
+    loadingAuth,
+    t,
+    locale,
+    setLocale,
+    logout,
+    preferences,
+    updatePreferences,
+    sessionRemainingSec,
+    sessionWarningActive,
+    extendSession,
+  } = useBi();
   const pathname = usePathname();
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
@@ -488,47 +507,49 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     return <LoginScreen />;
   }
 
-  const hasScopeAccess = (resourceType: string, action: string = "view"): boolean => {
-    const ep = user?.effective_permissions;
-    if (!ep) return true;
-    if (ep.is_super_admin) return true;
-    const rolePerms: any[] = ep.role_permissions || [];
-    const resPerms: any[] = ep.resource_permissions || [];
-    const denied =
-      rolePerms.some((p) => p.resource_type === resourceType && p.action === action && p.effect === "deny") ||
-      resPerms.some((p) => p.resource_type === resourceType && p.action === action && p.effect === "deny");
-    if (denied) return false;
-    return (
-      rolePerms.some((p) => p.resource_type === resourceType && p.action === action && p.effect === "allow") ||
-      resPerms.some((p) => p.resource_type === resourceType && p.action === action && p.effect === "allow")
-    );
-  };
-
   const navItems = [
     { href: "/", label: t("home"), icon: Home },
-    { href: "/dashboards", label: t("dashboards"), icon: FolderKanban },
-    { href: "/descriptive-builder", label: t("descriptiveBuilder"), icon: Sparkles },
-    ...(hasScopeAccess("process_intel", "view")
-      ? [
-          { href: "/process-studio", label: t("processStudio"), icon: GitBranch },
-          { href: "/process-intelligence", label: t("processIntelligence"), icon: Workflow },
-        ]
+    ...(hasPermission(user, "dashboard", "view")
+      ? [{ href: "/dashboards", label: t("dashboards"), icon: FolderKanban }]
       : []),
-    ...(hasScopeAccess("form", "create") || hasScopeAccess("form", "edit")
+    ...(hasAnyPermission(user, [["dashboard", "add"], ["dashboard", "edit"]])
+      ? [{ href: "/descriptive-builder", label: t("descriptiveBuilder"), icon: Sparkles }]
+      : []),
+    ...(hasAnyPermission(user, [["process_intel", "design"], ["process_intel", "extract_image"]])
+      ? [{ href: "/process-studio", label: t("processStudio"), icon: GitBranch }]
+      : []),
+    ...(hasPermission(user, "process_intel", "view")
+      ? [{ href: "/process-intelligence", label: t("processIntelligence"), icon: Workflow }]
+      : []),
+    ...(hasAnyPermission(user, [["form", "create"], ["form", "edit"]])
       ? [{ href: "/forms", label: t("formsBuilder"), icon: ClipboardList }]
-      : hasScopeAccess("form", "submit") || hasScopeAccess("form", "view")
+      : hasAnyPermission(user, [["form", "submit"], ["form", "view"]])
       ? [{ href: "/forms", label: t("dataEntryForms"), icon: ClipboardList }]
       : []),
-    ...(hasScopeAccess("security_log", "view")
+    ...(hasPermission(user, "security_log", "view")
       ? [{ href: "/security-intel", label: t("securityIntel"), icon: ShieldAlert }]
       : []),
-    { href: "/data-sources", label: t("dataSources"), icon: Database },
-    { href: "/datasets", label: t("datasets"), icon: Layers },
-    { href: "/query-builder", label: t("queryBuilder"), icon: Terminal },
-    { href: "/etl", label: t("etl"), icon: RefreshCw },
-    { href: "/reports", label: t("reports"), icon: FileSpreadsheet },
-    { href: "/admin/security", label: t("security"), icon: ShieldCheck },
-    { href: "/admin/monitoring", label: t("monitoring"), icon: Activity },
+    ...(hasPermission(user, "data_source", "view")
+      ? [{ href: "/data-sources", label: t("dataSources"), icon: Database }]
+      : []),
+    ...(hasPermission(user, "dataset", "view")
+      ? [{ href: "/datasets", label: t("datasets"), icon: Layers }]
+      : []),
+    ...(hasAnyPermission(user, [["query", "execute"], ["query", "view"]])
+      ? [{ href: "/query-builder", label: t("queryBuilder"), icon: Terminal }]
+      : []),
+    ...(hasAnyPermission(user, [["data_source", "edit"], ["dataset", "add"], ["dataset", "edit"]])
+      ? [{ href: "/etl", label: t("etl"), icon: RefreshCw }]
+      : []),
+    ...(hasAnyPermission(user, [["export", "view"], ["dashboard", "view"]])
+      ? [{ href: "/reports", label: t("reports"), icon: FileSpreadsheet }]
+      : []),
+    ...(hasPermission(user, "admin", "view")
+      ? [
+          { href: "/admin/security", label: t("security"), icon: ShieldCheck },
+          { href: "/admin/monitoring", label: t("monitoring"), icon: Activity },
+        ]
+      : []),
     { href: "/settings", label: t("settings"), icon: Palette },
   ];
 
@@ -698,6 +719,51 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
           </ErrorBoundary>
         </main>
       </div>
+
+      {/* Axis 9: Session Idle Expiry Countdown Modal */}
+      {sessionWarningActive && sessionRemainingSec !== null && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-[120] bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div className="bi-card max-w-sm w-full p-5 space-y-4 border border-amber-500/40 shadow-2xl">
+            <div className="flex items-center gap-2.5 text-amber-500">
+              <ShieldAlert className="w-5 h-5 shrink-0" />
+              <h3 className="text-sm font-bold">
+                {locale === "fa" ? "هشدار پایان مهلت نشست" : "Session Expiring Soon"}
+              </h3>
+            </div>
+            <p className="text-xs leading-relaxed" style={{ color: "var(--bi-muted)" }}>
+              {locale === "fa"
+                ? "به دلیل عدم فعالیت، نشست کاری شما تا چند لحظه دیگر به‌صورت خودکار بسته می‌شود:"
+                : "Your session is about to expire due to inactivity:"}
+            </p>
+            <div className="text-center py-2 rounded-lg bg-amber-500/10 font-mono text-2xl font-bold text-amber-600 dark:text-amber-300">
+              {String(Math.floor(sessionRemainingSec / 60)).padStart(2, "0")}:
+              {String(sessionRemainingSec % 60).padStart(2, "0")}
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={logout}
+                className="px-3 py-2 rounded-lg border text-xs font-semibold hover:opacity-80"
+                style={{ borderColor: "var(--bi-border)" }}
+              >
+                {locale === "fa" ? "خروج" : "Sign Out"}
+              </button>
+              <button
+                type="button"
+                onClick={extendSession}
+                className="px-4 py-2 rounded-lg text-xs font-semibold text-white hover:opacity-90"
+                style={{ background: "var(--bi-primary)" }}
+              >
+                {locale === "fa" ? "تمدید نشست" : "Stay Signed In"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -23,6 +23,7 @@ from app.core.rls_cls import (
     build_data_security_context,
     build_security_projection_and_where,
 )
+from app.core.validation import parse_flexible_date
 from app.engines.bottleneck_rules import load_active_bottleneck_rule, score_steps_with_rule
 from app.engines.warehouse import warehouse
 from app.models.data import Dataset, DatasetField
@@ -137,15 +138,28 @@ def _sql_norm_col(col_name: str) -> str:
 
 
 def _sql_ts_expr(col_name: str) -> str:
+    norm_s = f"TRANSLATE(CAST(\"{col_name}\" AS VARCHAR), '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789')"
     return (
         f'COALESCE(TRY_CAST("{col_name}" AS TIMESTAMP), '
-        f"TRY_CAST(REPLACE(CAST(\"{col_name}\" AS VARCHAR), '/', '-') AS TIMESTAMP))"
+        f"TRY_CAST(REPLACE({norm_s}, '/', '-') AS TIMESTAMP))"
     )
+
+
+def _sql_num_expr(col_name: str) -> str:
+    digits = f"TRANSLATE(CAST(\"{col_name}\" AS VARCHAR), '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789')"
+    cleaned = f"REPLACE(REPLACE(REPLACE(TRIM({digits}), '٫', '.'), '٬', ''), ',', '')"
+    return f"TRY_CAST(NULLIF({cleaned}, '') AS DOUBLE)"
 
 
 def _parse_ts(val: Any) -> Optional[datetime]:
     if val is None or val == "":
         return None
+    try:
+        dt = parse_flexible_date(val)
+        if dt is not None:
+            return dt
+    except Exception:
+        pass
     if isinstance(val, datetime):
         return val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val.astimezone(timezone.utc)
     s = str(val).strip()
@@ -515,7 +529,7 @@ def discover_dataset_processes(
     case_expr = f"COUNT(DISTINCT NULLIF({norm_case}, ''))" if norm_case else "COUNT(*)"
     step_expr = f"COUNT(DISTINCT NULLIF({norm_act}, ''))" if norm_act else "0"
     wait_expr = (
-        f'ROUND(AVG(TRY_CAST("{wait_col}" AS DOUBLE)), 2)'
+        f"ROUND(AVG({_sql_num_expr(wait_col)}), 2)"
         if wait_col and wait_col in vis_set
         else "NULL"
     )
@@ -575,8 +589,8 @@ def _step_summary_only_analysis(
     status_col = mapping.get("status") if mapping.get("status") in vis_set else None
 
     norm_act = _sql_norm_col(act_col)
-    wait_expr = f'TRY_CAST("{wait_col}" AS DOUBLE)' if wait_col else "NULL"
-    sla_expr = f'TRY_CAST("{sla_col}" AS DOUBLE)' if sla_col else "NULL"
+    wait_expr = _sql_num_expr(wait_col) if wait_col else "NULL"
+    sla_expr = _sql_num_expr(sla_col) if sla_col else "NULL"
     norm_actor = _sql_norm_col(actor_col) if actor_col else ""
     actor_cnt_expr = f"COUNT(DISTINCT NULLIF({norm_actor}, ''))" if actor_col else "0"
     sla_eval_expr = (
@@ -796,7 +810,7 @@ def analyze_process_intelligence(
         na_sql = _sql_norm_col(act_col)
         nc_sql = _sql_norm_col(case_col) if case_col else ""
         c_cnt = f"COUNT(DISTINCT NULLIF({nc_sql}, ''))" if case_col else "COUNT(*)"
-        w_avg = f'ROUND(AVG(TRY_CAST("{wait_col}" AS DOUBLE)), 2)' if wait_col else "NULL"
+        w_avg = f"ROUND(AVG({_sql_num_expr(wait_col)}), 2)" if wait_col else "NULL"
         pr_res = warehouse.execute_query(
             f"WITH {base_all_cte} "
             f"SELECT {np_sql} AS process_name, COUNT(*) AS event_count, {c_cnt} AS case_count, "
@@ -867,8 +881,8 @@ def analyze_process_intelligence(
         cid_expr = raw_cid_expr
 
     act_expr = _sql_norm_col(act_col)
-    wait_explicit_expr = f'TRY_CAST("{wait_col}" AS DOUBLE)' if wait_col else "CAST(NULL AS DOUBLE)"
-    sla_val_expr = f'TRY_CAST("{sla_col}" AS DOUBLE)' if sla_col else "CAST(NULL AS DOUBLE)"
+    wait_explicit_expr = _sql_num_expr(wait_col) if wait_col else "CAST(NULL AS DOUBLE)"
+    sla_val_expr = _sql_num_expr(sla_col) if sla_col else "CAST(NULL AS DOUBLE)"
     actor_raw_col = f'CAST("{actor_col}" AS VARCHAR)' if actor_col else "''"
     dept_expr = _sql_norm_col(dept_col) if dept_col else "''"
     status_expr = f'LOWER(TRIM(COALESCE(CAST("{status_col}" AS VARCHAR), \'\')))' if status_col else "''"
@@ -1418,9 +1432,9 @@ def list_or_get_case_details(
         if dept_col:
             sel_parts.append(f'CAST("{dept_col}" AS VARCHAR) AS "{dept_col}"')
         if wait_col:
-            sel_parts.append(f'TRY_CAST("{wait_col}" AS DOUBLE) AS wait_hours')
+            sel_parts.append(f"{_sql_num_expr(wait_col)} AS wait_hours")
         if sla_col:
-            sel_parts.append(f'TRY_CAST("{sla_col}" AS DOUBLE) AS sla_hours')
+            sel_parts.append(f"{_sql_num_expr(sla_col)} AS sla_hours")
         if status_col:
             sel_parts.append(f'CAST("{status_col}" AS VARCHAR) AS status')
         if rework_col:
@@ -1456,8 +1470,8 @@ def list_or_get_case_details(
         }
 
     # SQL case aggregation across 100% of rows
-    wait_expr = f'TRY_CAST("{wait_col}" AS DOUBLE)' if wait_col else "CAST(NULL AS DOUBLE)"
-    sla_expr = f'TRY_CAST("{sla_col}" AS DOUBLE)' if sla_col else "CAST(NULL AS DOUBLE)"
+    wait_expr = _sql_num_expr(wait_col) if wait_col else "CAST(NULL AS DOUBLE)"
+    sla_expr = _sql_num_expr(sla_col) if sla_col else "CAST(NULL AS DOUBLE)"
     rw_sql = (
         f"CASE WHEN LOWER(TRIM(COALESCE(CAST(\"{rework_col}\" AS VARCHAR), ''))) IN ('1','true','yes','y','rework','returned','بله') THEN 1 ELSE 0 END"
         if rework_col

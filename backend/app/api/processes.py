@@ -134,6 +134,10 @@ class AnalyzeProcessRequest(BaseModel):
     process_version_id: Optional[str] = None
     link_id: Optional[str] = None
     source_mode: Optional[str] = Field(default=None, pattern="^(offline_dataset|live_instances|external_db)$")
+    date_from: Optional[str] = None
+    date_to: Optional[str] = None
+    step_names: Optional[list[str]] = None
+    only_bottlenecks: bool = False
 
 
 class BottleneckRuleRequest(BaseModel):
@@ -1323,6 +1327,10 @@ def analyze_process_endpoint(
             version=ver,
             link=link,
             source_mode=body.source_mode,
+            date_from=body.date_from,
+            date_to=body.date_to,
+            step_names=body.step_names,
+            only_bottlenecks=body.only_bottlenecks,
         )
     except PermissionError as pe:
         raise HTTPException(status_code=403, detail=str(pe))

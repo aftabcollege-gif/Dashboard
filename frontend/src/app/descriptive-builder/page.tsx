@@ -26,6 +26,7 @@ import {
   Upload,
 } from "lucide-react";
 import AppShell from "@/components/layout/AppShell";
+import PermissionGuard from "@/components/common/PermissionGuard";
 import { IntelligentDashboardStudio } from "@/components/ai/IntelligentDashboardStudio";
 import { DescriptivePreviewPanel } from "@/components/descriptive-builder/DescriptivePreviewPanel";
 import { FormulaStudioPanel } from "@/components/descriptive-builder/FormulaStudioPanel";
@@ -433,6 +434,7 @@ export default function DescriptiveBuilderPage() {
 
   return (
     <AppShell>
+      <PermissionGuard anyOf={[["dashboard", "add"], ["dashboard", "edit"]]} fallbackPath="/dashboards">
       <div className="space-y-5 max-w-[1440px] mx-auto">
         {/* Top Studio Header */}
         <div className="bi-card p-4 flex flex-wrap items-center justify-between gap-3">
@@ -1506,6 +1508,7 @@ export default function DescriptiveBuilderPage() {
           </div>
         )}
       </div>
+      </PermissionGuard>
     </AppShell>
   );
 }

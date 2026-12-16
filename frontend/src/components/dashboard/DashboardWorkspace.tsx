@@ -38,8 +38,9 @@ import PropertiesPanel from "@/components/dashboard/PropertiesPanel";
 import { PersianAssistantPanel } from "@/components/ai/PersianAssistantPanel";
 import { IntelligentDashboardStudio } from "@/components/ai/IntelligentDashboardStudio";
 import { apiDownload, apiFetch } from "@/lib/api";
-import { CHART_REGISTRY } from "@/lib/chart-registry";
+import { CHART_REGISTRY, normalizePersonalOverlay, PersonalWidgetOverlay } from "@/lib/chart-registry";
 import { useBi } from "@/lib/context";
+import { hasPermission } from "@/lib/permissions";
 import {
   addDemoCustomWidget,
   applyDemoDashboardOverrides,
@@ -58,7 +59,7 @@ import {
 } from "@/types/bi";
 
 export default function DashboardWorkspace({ dashboardId }: { dashboardId: string }) {
-  const { locale, t, authStatus, themes, applyThemeTokens, showToast } = useBi();
+  const { user, locale, t, authStatus, themes, applyThemeTokens, showToast } = useBi();
 
   const [dash, setDash] = useState<DashboardDetail | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -95,7 +96,7 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
   >({});
   const [bpmnProcessMap, setBpmnProcessMap] = useState<Record<string, string>>({});
   const [bpmnFieldOverridesMap, setBpmnFieldOverridesMap] = useState<Record<string, Record<string, string | null>>>({});
-  const [widgetChartOverrides, setWidgetChartOverrides] = useState<Record<string, string>>({});
+  const [widgetChartOverrides, setWidgetChartOverrides] = useState<Record<string, string | PersonalWidgetOverlay>>({});
   const [clickModes, setClickModes] = useState<Record<string, "drill" | "cross_filter">>({});
 
   // Undo / Redo Stack for Layout & Edits
@@ -974,7 +975,40 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
     const wd = widgetData[w.id];
     const isSelected = selectedWidgetId === w.id;
     const autoType = wd?.effective_chart_type || w.chart_type;
-    const effType = widgetChartOverrides[w.id] || autoType;
+    const personalOverlay = normalizePersonalOverlay(widgetChartOverrides[w.id]);
+    const effType = personalOverlay.chart_type || autoType;
+    const hasPersonalOverlay = Boolean(
+      personalOverlay.chart_type ||
+        (personalOverlay.abbreviate_mode && personalOverlay.abbreviate_mode !== "inherit") ||
+        (personalOverlay.sort_order && personalOverlay.sort_order !== "default") ||
+        (personalOverlay.top_n && personalOverlay.top_n > 0)
+    );
+    const updatePersonalWidgetOverlay = (patch: Partial<PersonalWidgetOverlay>) => {
+      setWidgetChartOverrides((prev) => {
+        const cur = normalizePersonalOverlay(prev[w.id]);
+        const merged: PersonalWidgetOverlay = { ...cur, ...patch };
+        if (merged.chart_type === autoType) delete merged.chart_type;
+        if (!merged.abbreviate_mode || merged.abbreviate_mode === "inherit") delete merged.abbreviate_mode;
+        if (!merged.sort_order || merged.sort_order === "default") delete merged.sort_order;
+        if (!merged.top_n) delete merged.top_n;
+        const nextMap = { ...prev };
+        if (Object.keys(merged).length === 0) {
+          delete nextMap[w.id];
+        } else {
+          nextMap[w.id] = merged;
+        }
+        apiFetch(`/dashboards/${dash.id}/state`, {
+          method: "PUT",
+          body: JSON.stringify({
+            active_page_id: activePageId,
+            filter_state: filterValues,
+            drill_state: drillStates,
+            widget_overrides: nextMap,
+          }),
+        }).catch(() => {});
+        return nextMap;
+      });
+    };
     const drillCrumbs = wd?.drill?.breadcrumbs || [];
     const hasDrill = (w.drill_rule?.hierarchy?.length || 0) > 0;
     const isDrilled = drillCrumbs.length > 1;
@@ -1157,16 +1191,22 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
                 onChange={(e) => {
                   e.stopPropagation();
                   const nextChart = e.target.value;
-                  setWidgetChartOverrides((prev) => ({ ...prev, [w.id]: nextChart }));
-                  if (dash.permissions.edit) {
+                  if (editMode && dash.permissions.edit) {
+                    setWidgetChartOverrides((prev) => ({
+                      ...prev,
+                      [w.id]: { ...normalizePersonalOverlay(prev[w.id]), chart_type: nextChart },
+                    }));
                     apiFetch(`/dashboards/widgets/${w.id}/switch-chart`, {
                       method: "POST",
                       body: JSON.stringify({ target_chart_type: nextChart }),
                     }).catch((err: any) => {
                       showToast(err?.message || (locale === "fa" ? "تغییر موقت است و در سرور ذخیره نشد" : "Temporary switch failed to persist"));
                     });
+                    showToast(locale === "fa" ? `ویجت به ${nextChart} تغییر و ذخیره شد` : `Widget saved as ${nextChart}`);
+                  } else {
+                    updatePersonalWidgetOverlay({ chart_type: nextChart });
+                    showToast(locale === "fa" ? `نمایش شخصی به ${nextChart} تغییر یافت` : `Personal view switched to ${nextChart}`);
                   }
-                  showToast(locale === "fa" ? `ویجت به ${nextChart} تبدیل شد` : `Widget converted to ${nextChart}`);
                 }}
                 className={`text-[10px] px-1.5 py-1 sm:py-0.5 rounded border font-semibold cursor-pointer max-w-[125px] ${
                   isDrilled ? "border-violet-500/60 text-violet-500" : ""
@@ -1176,7 +1216,11 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
                   color: isDrilled ? undefined : "var(--bi-text)",
                   borderColor: isDrilled ? undefined : "var(--bi-border)",
                 }}
-                title={locale === "fa" ? "تبدیل نوع ویجت (قبل یا بعد از دریل‌داون)" : "Convert widget type (works after drill-down too)"}
+                title={
+                  editMode && dash.permissions.edit
+                    ? (locale === "fa" ? "تغییر نوع نمودار (ذخیره برای همه)" : "Change chart type (shared)")
+                    : (locale === "fa" ? "تغییر شخصی نوع نمودار (بدون تغییر داشبورد)" : "Personal chart view (non-destructive)")
+                }
               >
                 {convertOptions.map((ct) => {
                   const meta = CHART_REGISTRY.find((c) => c.id === ct);
@@ -1187,6 +1231,77 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
                   );
                 })}
               </select>
+            )}
+            {/* Non-destructive personal compact number & Top-N / sort controls */}
+            {!editMode && effType !== "bpmn" && (
+              <>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    const order: Array<"inherit" | "abbreviate" | "exact"> = ["inherit", "abbreviate", "exact"];
+                    const cur = personalOverlay.abbreviate_mode || "inherit";
+                    const nextMode = order[(order.indexOf(cur) + 1) % order.length];
+                    updatePersonalWidgetOverlay({ abbreviate_mode: nextMode });
+                  }}
+                  className={`text-[10px] px-1.5 py-0.5 rounded border font-mono font-semibold ${
+                    personalOverlay.abbreviate_mode && personalOverlay.abbreviate_mode !== "inherit"
+                      ? "border-blue-500/50 bg-blue-500/10 text-blue-500"
+                      : ""
+                  }`}
+                  style={{ borderColor: personalOverlay.abbreviate_mode && personalOverlay.abbreviate_mode !== "inherit" ? undefined : "var(--bi-border)" }}
+                  title={locale === "fa" ? "تغییر شخصی فرمت اعداد (K/M/B ↔ دقیق)" : "Personal K/M/B vs Exact toggle"}
+                >
+                  {personalOverlay.abbreviate_mode === "abbreviate"
+                    ? "K/M"
+                    : personalOverlay.abbreviate_mode === "exact"
+                    ? "1,234"
+                    : "Auto"}
+                </button>
+                {w.chart_type !== "kpi" && w.chart_type !== "gauge" && (
+                  <select
+                    aria-label={`Sort or Top-N ${w.title}`}
+                    value={`${personalOverlay.sort_order || "default"}:${personalOverlay.top_n || 0}`}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) => {
+                      e.stopPropagation();
+                      const [sOrd, topS] = e.target.value.split(":");
+                      updatePersonalWidgetOverlay({
+                        sort_order: sOrd as "default" | "desc" | "asc",
+                        top_n: Number(topS) || null,
+                      });
+                    }}
+                    className="text-[10px] px-1 py-0.5 rounded border cursor-pointer max-w-[85px]"
+                    style={{ background: "var(--bi-surface)", color: "var(--bi-text)", borderColor: "var(--bi-border)" }}
+                    title={locale === "fa" ? "مرتب‌سازی / Top-N شخصی" : "Personal Sort / Top-N"}
+                  >
+                    <option value="default:0">{locale === "fa" ? "ترتیب پیش‌فرض" : "Default"}</option>
+                    <option value="desc:0">{locale === "fa" ? "مرتب نزولی" : "Sort Desc"}</option>
+                    <option value="asc:0">{locale === "fa" ? "مرتب صعودی" : "Sort Asc"}</option>
+                    <option value="desc:5">{locale === "fa" ? "برتر ۵" : "Top 5"}</option>
+                    <option value="desc:10">{locale === "fa" ? "برتر ۱۰" : "Top 10"}</option>
+                  </select>
+                )}
+              </>
+            )}
+            {hasPersonalOverlay && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  updatePersonalWidgetOverlay({
+                    chart_type: autoType,
+                    abbreviate_mode: "inherit",
+                    sort_order: "default",
+                    top_n: null,
+                  });
+                  showToast(locale === "fa" ? "نمایش ویجت به حالت پیش‌فرض بازنشانی شد" : "Widget reset to default");
+                }}
+                className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-amber-300 font-semibold"
+                title={locale === "fa" ? "بازنشانی تغییرات شخصی این ویجت" : "Reset personal widget overrides"}
+              >
+                {locale === "fa" ? "بازنشانی" : "Reset"}
+              </button>
             )}
             {w.drill_rule?.drill_through_page_id &&
               dash.pages.some((p) => p.id === w.drill_rule?.drill_through_page_id) && (
@@ -1291,6 +1406,7 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
                 vizConfig={w.config.visualization}
                 visualSpec={w.query.visual_spec}
                 dashboardSettings={dash.settings}
+                personalOverride={personalOverlay}
                 onPointClick={(field, val) => handleWidgetPointClick(w, field, val)}
                 widgetId={w.id}
                 datasetId={w.dataset_id || undefined}
@@ -1517,7 +1633,7 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
           )}
 
           {/* Theme / Visual Template Selector */}
-          {(dash.permissions.change_theme || themes.length > 0) && (
+          {dash.permissions.change_theme && themes.length > 0 && (
             <select
               aria-label={locale === "fa" ? "انتخاب تم و قالب ظاهری" : "Dashboard Theme / Template"}
               value={dash.theme_id || ""}
@@ -1577,37 +1693,43 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
           <button onClick={savePersonalState} className="p-1.5 rounded-lg border hover:opacity-80" style={{ borderColor: "var(--bi-border)" }} title={t("saveState")}>
             <BookmarkCheck className="w-3.5 h-3.5" />
           </button>
-          <button
-            type="button"
-            onClick={() => setShowEditKpisModal(true)}
-            className="px-2.5 py-1.5 rounded-lg border border-violet-500/40 text-violet-600 dark:text-violet-300 text-xs font-semibold flex items-center gap-1 hover:bg-violet-500/10"
-            title={locale === "fa" ? "انتخاب و ویرایش شاخص‌های کلیدی این داشبورد" : "Edit & Re-confirm Dashboard KPIs"}
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            {locale === "fa" ? "ویرایش KPIها" : "Edit KPIs"}
-          </button>
+          {dash.permissions.edit && (
+            <>
+              <button
+                type="button"
+                onClick={() => setShowEditKpisModal(true)}
+                className="px-2.5 py-1.5 rounded-lg border border-violet-500/40 text-violet-600 dark:text-violet-300 text-xs font-semibold flex items-center gap-1 hover:bg-violet-500/10"
+                title={locale === "fa" ? "انتخاب و ویرایش شاخص‌های کلیدی این داشبورد" : "Edit & Re-confirm Dashboard KPIs"}
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                {locale === "fa" ? "ویرایش KPIها" : "Edit KPIs"}
+              </button>
 
-          <button
-            onClick={() => {
-              setAssistantEditWidgetId(null);
-              setAssistantMode("auto");
-              setAiTab("builder");
-              setShowAiDrawer((s) => !s);
-            }}
-            className="px-2.5 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1 text-violet-500"
-            style={{ borderColor: "var(--bi-border)" }}
-          >
-            <Wand2 className="w-3.5 h-3.5" /> {locale === "fa" ? "دستیار فارسی ساخت و ویرایش" : "Persian AI Assistant"}
-          </button>
-          <button onClick={openVersions} className="p-1.5 rounded-lg border" style={{ borderColor: "var(--bi-border)" }} title={t("versions")}>
-            <History className="w-3.5 h-3.5" />
-          </button>
+              <button
+                onClick={() => {
+                  setAssistantEditWidgetId(null);
+                  setAssistantMode("auto");
+                  setAiTab("builder");
+                  setShowAiDrawer((s) => !s);
+                }}
+                className="px-2.5 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1 text-violet-500"
+                style={{ borderColor: "var(--bi-border)" }}
+              >
+                <Wand2 className="w-3.5 h-3.5" /> {locale === "fa" ? "دستیار فارسی ساخت و ویرایش" : "Persian AI Assistant"}
+              </button>
+              <button onClick={openVersions} className="p-1.5 rounded-lg border" style={{ borderColor: "var(--bi-border)" }} title={t("versions")}>
+                <History className="w-3.5 h-3.5" />
+              </button>
+            </>
+          )}
           <button onClick={openComments} className="p-1.5 rounded-lg border" style={{ borderColor: "var(--bi-border)" }} title={t("comments")}>
             <MessageSquare className="w-3.5 h-3.5" />
           </button>
-          <button onClick={handleShare} className="p-1.5 rounded-lg border" style={{ borderColor: "var(--bi-border)" }} title={t("share")}>
-            <Share2 className="w-3.5 h-3.5" />
-          </button>
+          {hasPermission(user, "dashboard", "share", dash.id) && (
+            <button onClick={handleShare} className="p-1.5 rounded-lg border" style={{ borderColor: "var(--bi-border)" }} title={t("share")}>
+              <Share2 className="w-3.5 h-3.5" />
+            </button>
+          )}
 
           {dash.permissions.export && (
             <div className="flex items-center border rounded-lg overflow-hidden text-[11px]" style={{ borderColor: "var(--bi-border)" }}>
@@ -1820,7 +1942,7 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
         )}
 
         {/* AI Assistant Drawer */}
-        {showAiDrawer && (
+        {showAiDrawer && dash.permissions.edit && (
           <div className="fixed inset-0 z-50 bg-black/50 p-3 flex items-end sm:items-center justify-center lg:static lg:inset-auto lg:bg-transparent lg:p-0 lg:block shrink-0">
             <div className="w-full max-w-md lg:w-96 shrink-0 bi-card p-4 space-y-3 max-h-[88vh] lg:h-[calc(100vh-140px)] overflow-y-auto lg:sticky lg:top-4">
               <div className="flex items-center justify-between border-b pb-2" style={{ borderColor: "var(--bi-border)" }}>

@@ -50,6 +50,51 @@ export class ApiError extends Error {
   }
 }
 
+let _lastClientErrSig = "";
+let _lastClientErrAt = 0;
+
+export async function reportClientError(payload: {
+  message: string;
+  severity?: "error" | "warning" | "critical";
+  error_code?: string;
+  route?: string;
+  stack_preview?: string;
+  request_id?: string;
+  metadata?: Record<string, any>;
+}): Promise<void> {
+  if (typeof window === "undefined" || isDemoPreviewMode()) return;
+  const sig = `${payload.error_code || ""}:${payload.message || ""}`;
+  const now = Date.now();
+  if (sig === _lastClientErrSig && now - _lastClientErrAt < 5000) return;
+  _lastClientErrSig = sig;
+  _lastClientErrAt = now;
+  try {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    const csrf = getCsrfCookie();
+    if (csrf) headers["X-CSRF-Token"] = csrf;
+    await fetch("/api/v1/monitoring/client-errors", {
+      method: "POST",
+      credentials: "include",
+      headers,
+      body: JSON.stringify({
+        component: String(payload.metadata?.title || payload.error_code || "ui").slice(0, 120),
+        route: payload.route || window.location.pathname,
+        error_code: payload.error_code || "CLIENT_ERROR",
+        status_code: Number(payload.metadata?.status || 500),
+        request_id: payload.request_id,
+        message: String(payload.message || "Client error").slice(0, 600),
+        details: {
+          ...(payload.metadata || {}),
+          severity: payload.severity || "error",
+          stack_preview: String(payload.stack_preview || "").slice(0, 600),
+        },
+      }),
+    });
+  } catch {
+    // non-blocking telemetry
+  }
+}
+
 export interface ApiFetchOptions extends RequestInit {
   timeoutMs?: number;
 }
@@ -521,11 +566,18 @@ export async function apiFetch<T = any>(
   if (!res.ok) {
     const fallback = defaultErrorMessageForStatus(res.status);
     let msg = fallback.message;
+    let errCode = fallback.code;
     let detail: any = undefined;
-    const requestId = res.headers.get("x-request-id") || undefined;
+    let requestId = res.headers.get("x-request-id") || undefined;
     try {
       const errJson = await res.json();
       detail = errJson.detail;
+      if (typeof errJson.error_code === "string" && errJson.error_code.trim()) {
+        errCode = errJson.error_code;
+      }
+      if (!requestId && (typeof errJson.request_id === "string" || typeof errJson.error_id === "string")) {
+        requestId = errJson.request_id || errJson.error_id;
+      }
       if (detail && typeof detail === "object") {
         msg = detail.message || JSON.stringify(detail);
       } else if (typeof detail === "string" && detail.trim()) {
@@ -536,7 +588,25 @@ export async function apiFetch<T = any>(
     } catch {
       // ignore parse err
     }
-    throw new ApiError(res.status, msg, detail, fallback.code, requestId);
+    if (
+      res.status === 401 &&
+      inBrowser &&
+      !inDemo &&
+      !skipRefreshPaths.some((p) => path.startsWith(p)) &&
+      path !== "/auth/me"
+    ) {
+      window.dispatchEvent(new CustomEvent("nexusbi:session-expired", { detail: { path, reason: msg } }));
+    }
+    if (res.status >= 500 && path !== "/monitoring/client-errors") {
+      reportClientError({
+        message: `${method} ${path} -> ${res.status}: ${msg}`,
+        severity: "error",
+        error_code: errCode,
+        request_id: requestId,
+        metadata: { status: res.status, api_path: path },
+      });
+    }
+    throw new ApiError(res.status, msg, detail, errCode, requestId);
   }
 
   const contentType = res.headers.get("content-type") || "";

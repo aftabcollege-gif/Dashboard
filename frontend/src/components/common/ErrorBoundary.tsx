@@ -1,7 +1,8 @@
 "use client";
 
 import React from "react";
-import { AlertTriangle, RotateCcw } from "lucide-react";
+import { AlertTriangle, Home, RotateCcw } from "lucide-react";
+import { reportClientError } from "@/lib/api";
 
 interface Props {
   children: React.ReactNode;
@@ -13,26 +14,39 @@ interface Props {
 
 interface State {
   hasError: boolean;
+  errorMsg: string;
+  errorRef: string;
 }
 
 export class ErrorBoundary extends React.Component<Props, State> {
   constructor(props: Props) {
     super(props);
-    this.state = { hasError: false };
+    this.state = { hasError: false, errorMsg: "", errorRef: "" };
   }
 
-  static getDerivedStateFromError(): State {
-    return { hasError: true };
+  static getDerivedStateFromError(error: Error): State {
+    return {
+      hasError: true,
+      errorMsg: error?.message || "",
+      errorRef: `ui_${Math.random().toString(36).slice(2, 10)}`,
+    };
   }
 
   componentDidCatch(error: Error, info: React.ErrorInfo) {
     if (process.env.NODE_ENV !== "production") {
       console.error("NexusBI Boundary caught error:", error, info.componentStack);
     }
+    reportClientError({
+      message: error?.message || "React ErrorBoundary caught exception",
+      severity: this.props.compact ? "warning" : "error",
+      error_code: "REACT_BOUNDARY_ERROR",
+      stack_preview: info?.componentStack || error?.stack || "",
+      metadata: { title: this.props.title, compact: Boolean(this.props.compact) },
+    });
   }
 
   handleReset = () => {
-    this.setState({ hasError: false });
+    this.setState({ hasError: false, errorMsg: "", errorRef: "" });
     this.props.onRetry?.();
   };
 
@@ -77,9 +91,14 @@ export class ErrorBoundary extends React.Component<Props, State> {
           </h2>
           <p className="text-xs leading-relaxed" style={{ color: "var(--bi-muted)" }}>
             {isFa
-              ? "در بارگذاری یا رندر این بخش خطایی رخ داد. می‌توانید مجدداً تلاش کنید یا صفحه را بازآوری نمایید."
-              : "Something went wrong while rendering this view. You can retry safely."}
+              ? "در بارگذاری یا رندر این بخش خطایی رخ داد. جزئیات در مرکز خطاهای سیستم ثبت شد."
+              : "Something went wrong while rendering this view. Details were logged to System Errors."}
           </p>
+          {this.state.errorRef && (
+            <div className="text-[11px] font-mono px-2 py-0.5 rounded bg-slate-500/10 inline-block">
+              Ref: {this.state.errorRef}
+            </div>
+          )}
           <div className="flex items-center justify-center gap-2 pt-2">
             <button
               type="button"
@@ -92,11 +111,12 @@ export class ErrorBoundary extends React.Component<Props, State> {
             </button>
             <button
               type="button"
-              onClick={() => typeof window !== "undefined" && window.location.reload()}
-              className="px-4 py-2 rounded-lg border text-xs font-semibold"
+              onClick={() => typeof window !== "undefined" && window.location.assign("/")}
+              className="px-4 py-2 rounded-lg border text-xs font-semibold flex items-center gap-1.5"
               style={{ borderColor: "var(--bi-border)" }}
             >
-              {isFa ? "بازآوری صفحه" : "Reload Page"}
+              <Home className="w-3.5 h-3.5" />
+              {isFa ? "خانه" : "Home"}
             </button>
           </div>
         </div>

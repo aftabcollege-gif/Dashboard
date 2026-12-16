@@ -19,6 +19,7 @@ from app.core.tenant import (
 )
 from app.database import get_db
 from app.engines.ad_ldap import ActiveDirectoryEngine, get_mock_directory
+from app.engines.scheduler import sync_scheduler_jobs
 from app.models.dashboard import Dashboard, Widget, Workspace
 from app.models.identity import (
     AccessPolicy,
@@ -1098,6 +1099,10 @@ def create_ad_connection(
         after_state={"name": dc.name, "domain": dc.domain_name, "server_url": dc.server_url, "mode": dc.directory_mode},
     )
     db.commit()
+    try:
+        sync_scheduler_jobs()
+    except Exception:
+        pass
     return {"id": dc.id, "name": dc.name}
 
 
@@ -1142,6 +1147,10 @@ def update_ad_connection(
         after_state={"name": dc.name, "domain": dc.domain_name, "server_url": dc.server_url, "is_active": dc.is_active},
     )
     db.commit()
+    try:
+        sync_scheduler_jobs()
+    except Exception:
+        pass
     return {"status": "updated", "id": dc.id}
 
 
@@ -1165,6 +1174,10 @@ def delete_ad_connection(
         ip_address=get_client_ip(request), before_state=before,
     )
     db.commit()
+    try:
+        sync_scheduler_jobs()
+    except Exception:
+        pass
     return {"status": "deleted"}
 
 

@@ -23,6 +23,7 @@ import {
   X,
 } from "lucide-react";
 import AppShell from "@/components/layout/AppShell";
+import PermissionGuard from "@/components/common/PermissionGuard";
 import { apiFetch } from "@/lib/api";
 import { useBi } from "@/lib/context";
 import {
@@ -158,6 +159,7 @@ export default function SecurityAdminPage() {
   const [adSearchQ, setAdSearchQ] = useState("");
   const [adPreview, setAdPreview] = useState<any>(null);
   const [adSyncResult, setAdSyncResult] = useState<any>(null);
+  const [adDiagnostics, setAdDiagnostics] = useState<any>(null);
   const [showAdForm, setShowAdForm] = useState(false);
   const [editingAdId, setEditingAdId] = useState<string | null>(null);
   const [adFormName, setAdFormName] = useState("Corporate Active Directory");
@@ -168,7 +170,7 @@ export default function SecurityAdminPage() {
   const [adFormBindDn, setAdFormBindDn] = useState("");
   const [adFormBindPassword, setAdFormBindPassword] = useState("");
   const [adFormMode, setAdFormMode] = useState<"ldap" | "mock_ad">("ldap");
-  const [adFormSyncPolicy, setAdFormSyncPolicy] = useState<"on_login" | "manual">("on_login");
+  const [adFormSyncPolicy, setAdFormSyncPolicy] = useState<"on_login" | "manual" | "scheduled">("on_login");
   const [adFormSelectedGroups, setAdFormSelectedGroups] = useState("");
   const [adBusy, setAdBusy] = useState(false);
   const [groupRoleDrafts, setGroupRoleDrafts] = useState<Record<string, string[]>>({});
@@ -303,10 +305,10 @@ export default function SecurityAdminPage() {
   }, [isFa]);
 
   useEffect(() => {
-    if (user) {
+    if (user && hasAdminView) {
       loadAll();
     }
-  }, [user, loadAll]);
+  }, [user, hasAdminView, loadAll]);
 
   const roleMap = useMemo(() => {
     const map: Record<string, any> = {};
@@ -801,7 +803,9 @@ export default function SecurityAdminPage() {
     setAdFormBindDn(conn.bind_dn || "");
     setAdFormBindPassword("");
     setAdFormMode(conn.directory_mode === "mock_ad" ? "mock_ad" : "ldap");
-    setAdFormSyncPolicy(conn.sync_policy === "manual" ? "manual" : "on_login");
+    setAdFormSyncPolicy(
+      conn.sync_policy === "manual" ? "manual" : conn.sync_policy === "scheduled" ? "scheduled" : "on_login"
+    );
     setAdFormSelectedGroups(Array.isArray(conn.selected_groups) ? conn.selected_groups.join(", ") : "");
     setShowAdForm(true);
   };
@@ -875,8 +879,10 @@ export default function SecurityAdminPage() {
 
   const handleTestAd = async () => {
     if (!primaryAd) return;
+    setAdDiagnostics(null);
     try {
       const res = await apiFetch<any>(`/rbac/ad/connections/${primaryAd.id}/test`, { method: "POST" });
+      if (res.diagnostics) setAdDiagnostics(res.diagnostics);
       if (res.ok) {
         notifySuccess(
           isFa
@@ -1027,26 +1033,9 @@ export default function SecurityAdminPage() {
     );
   }, [catalog, matrixPermFilter]);
 
-  if (!hasAdminView) {
-    return (
-      <AppShell>
-        <div className="bi-card p-8 text-center space-y-3 max-w-lg mx-auto mt-10">
-          <ShieldAlert className="w-10 h-10 text-red-500 mx-auto" />
-          <h1 className="text-base font-bold">
-            {isFa ? "عدم دسترسی به پنل مدیریت امنیت (۴۰۳)" : "Insufficient Permissions (403)"}
-          </h1>
-          <p className="text-xs" style={{ color: "var(--bi-muted)" }}>
-            {isFa
-              ? "حساب کاربری شما دارای مجوز «مدیریت سیستم: مشاهده (admin:view)» نیست. برای دریافت دسترسی با مدیر ارشد سامانه تماس بگیرید."
-              : "You do not have admin:view permission to access this console."}
-          </p>
-        </div>
-      </AppShell>
-    );
-  }
-
   return (
     <AppShell>
+      <PermissionGuard resourceType="admin" action="view" fallbackPath="/dashboards">
       <div dir={isFa ? "rtl" : "ltr"} className="space-y-6">
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -2139,13 +2128,14 @@ export default function SecurityAdminPage() {
                       <label className="block font-semibold mb-1">{isFa ? "سیاست همگام‌سازی" : "Sync Policy"}</label>
                       <select
                         value={adFormSyncPolicy}
-                        onChange={(e) => setAdFormSyncPolicy(e.target.value as "on_login" | "manual")}
+                        onChange={(e) => setAdFormSyncPolicy(e.target.value as "on_login" | "manual" | "scheduled")}
                         className="w-full px-3 py-2 rounded border bg-transparent"
                         style={{ borderColor: "var(--bi-border)" }}
                       >
                         <option value="on_login">
                           {isFa ? "همگام‌سازی خودکار هنگام ورود کاربر + دستی (پیشنهادی)" : "Sync on login + manual (Recommended)"}
                         </option>
+                        <option value="scheduled">{isFa ? "همگام‌سازی زمان‌بندی‌شده دوره‌ای (APScheduler)" : "Scheduled Background Sync"}</option>
                         <option value="manual">{isFa ? "فقط همگام‌سازی دستی" : "Manual sync only"}</option>
                       </select>
                     </div>
@@ -2268,6 +2258,20 @@ export default function SecurityAdminPage() {
                       {isFa
                         ? `وضعیت همگام‌سازی (${adSyncResult.status}): ${adSyncResult.users_imported} واردشده، ${adSyncResult.users_updated} به‌روزرسانی، ${adSyncResult.users_deactivated} غیرفعال، ${adSyncResult.groups_synced} گروه`
                         : `Synced`}
+                    </div>
+                  )}
+
+                  {adDiagnostics?.steps && (
+                    <div className="p-3 rounded border space-y-1.5 text-[11px]" style={{ borderColor: "var(--bi-border)" }}>
+                      <div className="font-bold">{isFa ? "گزارش گام‌به‌گام تشخیص اتصال Active Directory:" : "AD Connection Diagnostics:"}</div>
+                      {adDiagnostics.steps.map((st: any, idx: number) => (
+                        <div key={idx} className="flex items-center justify-between gap-2 py-0.5 border-b last:border-b-0" style={{ borderColor: "var(--bi-border)" }}>
+                          <span className="font-semibold">
+                            {st.ok ? "✅" : "❌"} {st.step}
+                          </span>
+                          <span className="opacity-80 text-end">{st.detail}</span>
+                        </div>
+                      ))}
                     </div>
                   )}
 
@@ -2877,6 +2881,7 @@ export default function SecurityAdminPage() {
           </div>
         )}
       </div>
+      </PermissionGuard>
     </AppShell>
   );
 }

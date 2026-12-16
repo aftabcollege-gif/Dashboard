@@ -17,8 +17,9 @@ from app.config import settings
 from app.core.cache import cache_manager
 from app.core.security import decrypt_secret
 from app.core.sql_guard import validate_readonly_sql_ast
+from app.core.validation import normalize_digits, parse_flexible_date
 from app.database import db_session_scope
-from app.engines.connectors import DataConnectorEngine, infer_bi_type, infer_semantic_role
+from app.engines.connectors import DataConnectorEngine, infer_bi_type, infer_semantic_role, quote_safe_table_name
 from app.engines.data_engine import DataProfiler
 from app.engines.warehouse import sanitize_identifier, warehouse
 from app.models.data import DataLineage, DataSource, DataSourceCredential, Dataset, DatasetField
@@ -460,7 +461,7 @@ def run_etl_pipeline(
                 )
                 validate_readonly_sql_ast(clean_base, dialect=src_dialect, require_table_allowlist=False)
 
-                # Parameterized incremental filter (never interpolate cursor literal into SQL)
+                # Parameterized incremental filter (preserve source column casing for external DB)
                 inc_col = pipeline.incremental_column
                 exec_query = clean_base
                 exec_params: Optional[list[Any]] = None
@@ -470,17 +471,26 @@ def run_etl_pipeline(
                     and checkpoint.last_cursor_value
                     and warehouse.table_exists(dataset.warehouse_table)
                 ):
-                    clean_inc = sanitize_identifier(inc_col)
-                    cursor_raw = str(checkpoint.last_cursor_value).replace("\x00", "")
+                    src_qc = "`" if src_st in ("mysql", "mariadb") else '"'
+                    quoted_src_inc = quote_safe_table_name(inc_col, src_qc)
+                    cursor_raw = normalize_digits(str(checkpoint.last_cursor_value).replace("\x00", ""))
                     if re.fullmatch(r"-?\d+", cursor_raw):
                         cursor_param: Any = int(cursor_raw)
                     elif re.fullmatch(r"-?\d+\.\d+", cursor_raw):
                         cursor_param = float(cursor_raw)
                     else:
                         cursor_param = cursor_raw
-                    exec_query = f'SELECT * FROM ({clean_base}) AS _src WHERE "{clean_inc}" > ?'
+                        # If target warehouse column is temporal and cursor looks Jalali (13xx/14xx), convert to ISO timestamp for DB comparison
+                        if re.match(r"^(?:13|14)\d{2}[-/]\d{1,2}[-/]\d{1,2}", cursor_raw):
+                            wh_cols = {c["column_name"]: str(c["column_type"]).upper() for c in warehouse.describe_table(dataset.warehouse_table)}
+                            wh_type = wh_cols.get(sanitize_identifier(inc_col), "")
+                            if any(t in wh_type for t in ("TIMESTAMP", "DATE", "TIME")):
+                                parsed_dt = parse_flexible_date(cursor_raw)
+                                if parsed_dt is not None:
+                                    cursor_param = parsed_dt.isoformat()
+                    exec_query = f"SELECT * FROM ({clean_base}) AS _src WHERE {quoted_src_inc} > ?"
                     exec_params = [cursor_param]
-                    logs.append(f"Incremental filter active (parameterized): {clean_inc} > ?")
+                    logs.append(f"Incremental filter active (parameterized): {quoted_src_inc} > ?")
 
                 raw_df = DataConnectorEngine.extract_dataframe(
                     source.source_type,

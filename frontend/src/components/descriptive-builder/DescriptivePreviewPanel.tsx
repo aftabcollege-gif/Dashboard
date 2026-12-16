@@ -32,6 +32,7 @@ export function DescriptivePreviewPanel({
 }: Props) {
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
   const [sqlVisibleId, setSqlVisibleId] = useState<string | null>(null);
+  const [abbreviateMode, setAbbreviateMode] = useState<"inherit" | "abbreviate" | "exact">("abbreviate");
 
   const handleRefreshWidgetPreview = async (w: DescriptiveWidgetDraft, nextChart?: string) => {
     setRefreshingId(w.temp_id);
@@ -89,6 +90,17 @@ export function DescriptivePreviewPanel({
             {isFa ? `خلاصه تحلیلی داشبورد: ${plan.title}` : `Executive Summary: ${plan.title}`}
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
+            <select
+              value={abbreviateMode}
+              onChange={(e) => setAbbreviateMode(e.target.value as "inherit" | "abbreviate" | "exact")}
+              className="text-[10px] px-2 py-0.5 rounded-full border font-semibold"
+              style={{ borderColor: "var(--bi-border)", background: "var(--bi-surface)" }}
+              title={isFa ? "حالت نمایش اعداد (K/M/B یا دقیق)" : "Number display format"}
+            >
+              <option value="abbreviate">{isFa ? "اعداد خلاصه (1K / 1M / 1B)" : "Compact (1K / 1M / 1B)"}</option>
+              <option value="exact">{isFa ? "اعداد دقیق کامل" : "Exact Numbers"}</option>
+              <option value="inherit">{isFa ? "بر اساس تنظیمات کاربر" : "User Default"}</option>
+            </select>
             {plan.source_names.map((src) => (
               <span
                 key={src}
@@ -202,6 +214,7 @@ export function DescriptivePreviewPanel({
                     styleConfig={w.style}
                     vizConfig={w.visualization}
                     visualSpec={w.visual_spec}
+                    personalOverride={{ abbreviate_mode: abbreviateMode }}
                   />
                 )}
               </div>

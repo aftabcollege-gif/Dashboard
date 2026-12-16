@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import json
 import re
 from typing import Any, Optional
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
@@ -8,8 +9,9 @@ from sqlalchemy.orm import Session
 from app.api.deps import enforce_permission, get_client_ip, get_current_user
 from app.core.audit import record_audit
 from app.core.tenant import get_data_source_for_org, get_dataset_for_org
-from app.database import get_db
+from app.database import SessionLocal, get_db
 from app.engines.connectors import validate_readonly_sql
+from app.engines.job_runner import create_job, launch_background_job
 from app.engines.security_classifier import THREAT_CATEGORIES
 from app.engines.security_intelligence import (
     SECURITY_CONNECTOR_CATALOG,
@@ -17,10 +19,12 @@ from app.engines.security_intelligence import (
     classify_security_dataset,
     enforce_collector_retention,
     evaluate_security_alerts,
+    extract_security_items_from_upload,
     get_security_overview,
     ingest_security_batch,
     inspect_security_source,
     list_available_security_sources,
+    preview_security_upload_file,
     query_security_events_page,
     suggest_security_field_mapping,
     sync_security_source_connection,
@@ -39,6 +43,7 @@ from app.models.intelligence import (
     SecurityUnparsedEvent,
     SecurityVulnerability,
 )
+from app.models.performance import BackgroundJob
 
 router = APIRouter(prefix="/security-intel", tags=["Security Log Intelligence"])
 
@@ -172,11 +177,34 @@ def ingest_batch_events(
     return res
 
 
+@router.post("/ingest/file/preview")
+async def preview_log_file_upload(
+    request: Request,
+    file: UploadFile = File(...),
+    sheet_name: Optional[str] = Form(None),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    enforce_permission(db, user, "security_log", "*", "ingest", ip_address=get_client_ip(request))
+    raw_bytes = await file.read()
+    if len(raw_bytes) > 50 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="حداکثر حجم فایل ۵۰ مگابایت است")
+    try:
+        return preview_security_upload_file(raw_bytes, file.filename or "upload.log", sheet_name=sheet_name)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"خطا در خواندن فایل ورودی: {exc}")
+
+
 @router.post("/ingest/file")
 async def ingest_log_file(
     request: Request,
     collector_id: str = Form(...),
     file: UploadFile = File(...),
+    mapping_json: Optional[str] = Form(None),
+    sheet_name: Optional[str] = Form(None),
+    async_mode: bool = Form(False),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -192,10 +220,88 @@ async def ingest_log_file(
     if not col:
         raise HTTPException(status_code=404, detail="Collector not found")
     raw_bytes = await file.read()
-    if len(raw_bytes) > 10 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="حداکثر حجم فایل ۱۰ مگابایت است")
-    lines = [ln for ln in raw_bytes.decode("utf-8", errors="replace").splitlines() if ln.strip()]
-    res = ingest_security_batch(db, user.organization_id, col, lines, source_name=file.filename or "upload.log")
+    if len(raw_bytes) > 50 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="حداکثر حجم فایل ۵۰ مگابایت است")
+
+    mapping: Optional[dict[str, str]] = None
+    if mapping_json:
+        try:
+            loaded_m = json.loads(mapping_json)
+            if isinstance(loaded_m, dict):
+                mapping = {str(k): str(v) for k, v in loaded_m.items() if v}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"ساختار mapping_json معتبر نیست: {exc}")
+
+    try:
+        items = extract_security_items_from_upload(
+            raw_bytes,
+            file.filename or "upload.log",
+            mapping=mapping,
+            sheet_name=sheet_name,
+            max_rows=50000,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+
+    if async_mode or len(items) > 5000:
+        job = create_job(
+            db,
+            organization_id=user.organization_id,
+            job_type="security_file_ingest",
+            title=f"درون‌ریزی فایل امنیتی ({file.filename or 'upload.log'})",
+            total_items=len(items),
+            created_by=user.id,
+            metadata={"collector_id": col.id, "filename": file.filename or "upload.log"},
+        )
+        job_id = job.id
+        org_id = user.organization_id
+        col_id = col.id
+        src_name = file.filename or "upload.log"
+
+        def _bg_ingest(_jid: str, progress_cb) -> dict[str, Any]:
+            bg_db = SessionLocal()
+            try:
+                bg_col = (
+                    bg_db.query(SecurityCollector)
+                    .filter(SecurityCollector.id == col_id, SecurityCollector.organization_id == org_id)
+                    .first()
+                )
+                if not bg_col:
+                    raise ValueError("Collector not found during background ingest")
+                total = len(items)
+                agg = {
+                    "collector_id": col_id,
+                    "received": total,
+                    "ingested": 0,
+                    "deduplicated": 0,
+                    "unparsed_quarantined": 0,
+                    "status": "active",
+                }
+                for i in range(0, total, 2500):
+                    chunk = items[i : i + 2500]
+                    part = ingest_security_batch(bg_db, org_id, bg_col, chunk, source_name=src_name, max_items=2500)
+                    agg["ingested"] += int(part.get("ingested") or 0)
+                    agg["deduplicated"] += int(part.get("deduplicated") or 0)
+                    agg["unparsed_quarantined"] += int(part.get("unparsed_quarantined") or 0)
+                    agg["status"] = part.get("status", agg["status"])
+                    progress_cb(min(i + len(chunk), total), total, "ingesting")
+                try:
+                    evaluate_security_alerts(bg_db, org_id)
+                except Exception:
+                    pass
+                return agg
+            finally:
+                bg_db.close()
+
+        launch_background_job(job_id, _bg_ingest)
+        record_audit(
+            db, user.organization_id, "security_file_ingest_queued", "security_collector",
+            resource_id=col.id, user_id=user.id, username=user.username, ip_address=get_client_ip(request),
+            details={"filename": file.filename, "records": len(items), "job_id": job_id},
+        )
+        return {"queued": True, "job_id": job_id, "received": len(items), "status": "queued"}
+
+    res = ingest_security_batch(db, user.organization_id, col, items, source_name=file.filename or "upload.log")
     record_audit(
         db, user.organization_id, "security_file_ingested", "security_collector",
         resource_id=col.id, user_id=user.id, username=user.username, ip_address=get_client_ip(request),

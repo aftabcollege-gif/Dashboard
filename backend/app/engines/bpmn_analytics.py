@@ -69,6 +69,12 @@ def _pending_case_expr(status_col: Optional[str]) -> str:
     )
 
 
+def _sql_num_expr(col: str) -> str:
+    digits = f"TRANSLATE(CAST(\"{col}\" AS VARCHAR), '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789')"
+    cleaned = f"REPLACE(REPLACE(REPLACE(TRIM({digits}), '٫', '.'), '٬', ''), ',', '')"
+    return f"TRY_CAST(NULLIF({cleaned}, '') AS DOUBLE)"
+
+
 def _overdue_case_expr(wait_expr: str, sla_expr: str, status_col: Optional[str]) -> str:
     if status_col:
         s = f"LOWER(COALESCE(CAST(\"{status_col}\" AS VARCHAR), ''))"
@@ -240,8 +246,8 @@ def execute_bpmn_widget_sql(
     status_col: Optional[str] = cfg.get("status_field")
     entered_col: Optional[str] = cfg.get("entered_at_field")
 
-    wait_expr = f'COALESCE(TRY_CAST("{wait_col}" AS DOUBLE), 0.0)' if wait_col else "0.0"
-    sla_expr = f'COALESCE(TRY_CAST("{sla_col}" AS DOUBLE), 24.0)' if sla_col else "24.0"
+    wait_expr = f"COALESCE({_sql_num_expr(wait_col)}, 0.0)" if wait_col else "0.0"
+    sla_expr = f"COALESCE({_sql_num_expr(sla_col)}, 24.0)" if sla_col else "24.0"
     pending_expr = _pending_case_expr(status_col)
     overdue_expr = _overdue_case_expr(wait_expr, sla_expr, status_col)
 
@@ -655,8 +661,8 @@ def execute_bpmn_step_drill(
     )
     step_params = list(proc_params) + [norm_step_target]
 
-    wait_expr = f'COALESCE(TRY_CAST("{wait_col}" AS DOUBLE), 0.0)' if wait_col else "0.0"
-    sla_expr = f'COALESCE(TRY_CAST("{sla_col}" AS DOUBLE), 24.0)' if sla_col else "24.0"
+    wait_expr = f"COALESCE({_sql_num_expr(wait_col)}, 0.0)" if wait_col else "0.0"
+    sla_expr = f"COALESCE({_sql_num_expr(sla_col)}, 24.0)" if sla_col else "24.0"
     pending_expr = _pending_case_expr(status_col)
     overdue_expr = _overdue_case_expr(wait_expr, sla_expr, status_col)
 

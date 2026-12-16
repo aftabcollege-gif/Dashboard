@@ -616,6 +616,37 @@ export default function PropertiesPanel({ widget, datasets, pages, onClose, onUp
                   <option value="abbreviate">{isFa ? "نمایش خلاصه (K / M / B)" : "Abbreviated (K / M / B)"}</option>
                 </select>
               </div>
+              <div className="grid grid-cols-2 gap-2 pt-1">
+                <div>
+                  <label className="block font-semibold mb-1">{isFa ? "مرتب‌سازی پیش‌فرض" : "Default Sort"}</label>
+                  <select
+                    value={viz.sort_order || "default"}
+                    onChange={(e) => setViz({ ...viz, sort_order: e.target.value })}
+                    className="w-full px-2 py-1.5 rounded border bg-transparent"
+                    style={{ borderColor: "var(--bi-border)" }}
+                  >
+                    <option value="default">{isFa ? "پیش‌فرض کوئری" : "Query Order"}</option>
+                    <option value="desc">{isFa ? "نزولی (بیشترین)" : "Descending"}</option>
+                    <option value="asc">{isFa ? "صعودی (کمترین)" : "Ascending"}</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">{isFa ? "محدودیت Top-N" : "Top-N Limit"}</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={500}
+                    value={viz.top_n ?? ""}
+                    placeholder={isFa ? "همه" : "All"}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      setViz({ ...viz, top_n: val > 0 ? val : null });
+                    }}
+                    className="w-full px-2 py-1.5 rounded border bg-transparent"
+                    style={{ borderColor: "var(--bi-border)" }}
+                  />
+                </div>
+              </div>
             </div>
           </>
         )}

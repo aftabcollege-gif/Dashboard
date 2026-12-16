@@ -1399,8 +1399,43 @@ def parse_file_to_preview(
             pass
 
 
+_SAFE_SQL_PART_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_\-$]{0,120}$")
+
+
+def quote_safe_table_name(table_name: str, quote_char: str = '"') -> str:
+    """Validates and quotes a SQL table or schema.table reference without lowercasing CamelCase identifiers."""
+    parts = [p.strip() for p in str(table_name or "").split(".") if p.strip()]
+    if not parts or len(parts) > 3:
+        raise ValueError(f"Unsafe table identifier: {table_name}")
+    for p in parts:
+        if not _SAFE_SQL_PART_RE.match(p):
+            raise ValueError(f"Unsafe table identifier: {table_name}")
+    return ".".join(f"{quote_char}{p}{quote_char}" for p in parts)
+
+
 class DataConnectorEngine:
     """Real multi-protocol Data Connectivity Engine."""
+
+    @staticmethod
+    def get_driver_capabilities(source_type: str) -> dict[str, Any]:
+        st = (source_type or "").lower()
+        if st in ("sqlite", "postgresql", "mysql", "mariadb", "mongodb", "rest_api", "graphql"):
+            return {"full_extraction": True, "schema_browse": True, "mode": "native"}
+        if st in ("mssql", "oracle"):
+            mod_name = "pyodbc" if st == "mssql" else "oracledb"
+            try:
+                __import__(mod_name)
+                return {"full_extraction": True, "schema_browse": True, "mode": "native"}
+            except Exception:
+                return {
+                    "full_extraction": False,
+                    "schema_browse": False,
+                    "mode": "tcp_only",
+                    "note": f"درایور بومی {mod_name} در این محیط نصب نشده است؛ در حال حاضر تنها تست اتصال TCP پشتیبانی می‌شود.",
+                }
+        if st in SUPPORTED_FILE_TYPES:
+            return {"full_extraction": True, "schema_browse": True, "mode": "file"}
+        return {"full_extraction": False, "schema_browse": False, "mode": "unknown"}
 
     @staticmethod
     def _validate_sqlite_path(db_path: Optional[str]) -> str:
@@ -1597,6 +1632,82 @@ class DataConnectorEngine:
             finally:
                 conn.close()
 
+        if st == "mongodb":
+            from pymongo import MongoClient
+            uri = credentials.get("connection_uri") or config.get("uri") or (
+                f"mongodb://{config.get('host', 'localhost')}:{config.get('port', 27017)}"
+            )
+            client = MongoClient(uri, serverSelectionTimeoutMS=5000)
+            try:
+                mdb = client[config.get("database", "test")]
+                colls = sorted(mdb.list_collection_names())[:40]
+                res = []
+                for cname in colls:
+                    docs = list(mdb[cname].find({}, {"_id": 0}).limit(20))
+                    col_types: dict[str, str] = {}
+                    for d in docs:
+                        if isinstance(d, dict):
+                            for k, v in d.items():
+                                if k not in col_types:
+                                    t_raw = type(v).__name__
+                                    if isinstance(v, bool):
+                                        col_types[k] = "boolean"
+                                    elif isinstance(v, int):
+                                        col_types[k] = "integer"
+                                    elif isinstance(v, float):
+                                        col_types[k] = "float"
+                                    else:
+                                        col_types[k] = infer_bi_type(t_raw)
+                    res.append({
+                        "table_name": cname,
+                        "object_type": "collection",
+                        "columns": [
+                            {"name": k, "type": vt, "raw_type": vt, "primary_key": False}
+                            for k, vt in col_types.items()
+                        ],
+                    })
+                return res
+            finally:
+                client.close()
+
+        if st in ("rest_api", "graphql"):
+            url = config.get("url") or config.get("base_url")
+            if not url:
+                return []
+            headers = dict(config.get("headers", {}))
+            if credentials.get("bearer_token"):
+                headers["Authorization"] = f"Bearer {credentials['bearer_token']}"
+            resp = _ssrf_safe_http_request(
+                "POST" if st == "graphql" else "GET",
+                url,
+                headers=headers,
+                json_body={"query": config.get("query", "{ __typename }")} if st == "graphql" else None,
+                timeout=8.0,
+                config=config,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            data_path = config.get("data_path")
+            if data_path and isinstance(data, dict):
+                for part in data_path.split("."):
+                    data = data.get(part, [])
+            if isinstance(data, dict):
+                for v in data.values():
+                    if isinstance(v, list):
+                        data = v
+                        break
+            df_api = pd.json_normalize(data if isinstance(data, list) else [data]).head(25)
+            cols = [
+                {
+                    "name": str(c),
+                    "type": infer_bi_type(str(df_api[c].dtype)),
+                    "raw_type": str(df_api[c].dtype),
+                    "primary_key": False,
+                }
+                for c in df_api.columns
+            ]
+            return [{"table_name": config.get("resource_name") or "api_endpoint", "object_type": st, "columns": cols}]
+
         return []
 
     @staticmethod
@@ -1649,8 +1760,14 @@ class DataConnectorEngine:
         timeout_sec: Optional[int] = None,
     ) -> pd.DataFrame:
         st = source_type.lower()
-        safe_table = sanitize_identifier(table_name) if table_name else None
-        sql = query or (f'SELECT * FROM "{safe_table}"' if safe_table else None)
+        qc = "`" if st in ("mysql", "mariadb") else '"'
+        sql = query
+        if not sql and table_name:
+            if st in ("sqlite", "postgresql", "mysql", "mariadb"):
+                sql = f"SELECT * FROM {quote_safe_table_name(table_name, qc)}"
+            else:
+                safe_table = sanitize_identifier(table_name)
+                sql = f'SELECT * FROM "{safe_table}"'
         eff_max_rows = max(1, min(int(max_rows or settings.MAX_EXTRACT_ROWS), settings.MAX_EXTRACT_ROWS))
         eff_timeout = max(1, min(int(timeout_sec or settings.EXTERNAL_QUERY_TIMEOUT_SECONDS), 120))
 

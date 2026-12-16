@@ -115,9 +115,9 @@ def test_v14_about_and_migration_version(client, admin_headers):
     res = client.get("/api/v1/about", headers=admin_headers)
     assert res.status_code == 200
     body = res.json()
-    assert body["version"] == "1.4.0"
-    assert body["previous_version"] == "1.3.0"
-    assert body["schema_target"] == "0009_platform_v14_completion"
+    assert body["version"] == "1.5.0"
+    assert body["previous_version"] == "1.4.0"
+    assert body["schema_target"] == "0010_session_idle_and_error_logs"
 
 
 def test_security_intel_connectors_14_fields_malware_type_and_restore(client, admin_headers):

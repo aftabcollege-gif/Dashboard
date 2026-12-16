@@ -286,6 +286,13 @@ def materialize_composite_dataset(
     cache_manager.invalidate_dataset(ds.id)
     db.commit()
 
+    if comp.refresh_schedule in ("hourly", "daily", "weekly"):
+        try:
+            from app.engines.scheduler import sync_scheduler_jobs
+            sync_scheduler_jobs()
+        except Exception:
+            pass
+
     if progress_callback:
         progress_callback(100, 100, "تکمیل شد")
 

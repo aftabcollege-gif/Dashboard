@@ -1,13 +1,30 @@
 """Centralized Semantic Versioning & Release Continuity Metadata for NexusBI Enterprise."""
 
 APP_NAME = "Enterprise Intelligence BI Platform"
-APP_VERSION = "1.4.0"
-PREVIOUS_VERSION = "1.3.0"
-API_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
+PREVIOUS_VERSION = "1.4.0"
+API_VERSION = "1.5.0"
 RELEASE_DATE = "2026-11-16"
-SCHEMA_HEAD_TARGET = "0009_platform_v14_completion"
+SCHEMA_HEAD_TARGET = "0010_session_idle_and_error_logs"
 
 RELEASE_NOTES = [
+    {
+        "version": "1.5.0",
+        "date": "2026-11-16",
+        "title_fa": "سخت‌سازی سراسری ۹ محور، مرکز متمرکز خطاها، نشست ۵ دقیقه‌ای، ایزوله‌سازی کامل بیننده، و نمایش غیرمخرب نمودارها",
+        "title_en": "9-Axis Platform Hardening: Central Error Center, 5-Min Idle Session Expiry, Strict RBAC Route/UI Isolation, Full Data Source/ETL/AD/SOC Pipelines & Non-Destructive Chart Views",
+        "breaking_changes": [],
+        "migrations": ["0010_session_idle_and_error_logs (additive; preserves all existing v1.0–v1.4 data)"],
+        "upgrade_notes_fa": "ارتقای کاملاً افزایشی از نسخه ۱.۴.۰؛ جدول مرکزی لاگ خطاهای سامانه و زمان آخرین فعالیت نشست کاربر بدون تغییر در داده‌های قبلی اضافه می‌شوند.",
+        "rollback_notes_fa": "بازگشت امن با اجرای `alembic downgrade 0009_platform_v14_completion` بدون دست‌زدن به داده‌های قبلی.",
+        "highlights_fa": [
+            "رفع باگ‌های کاوش فرآیند و BPMN: پشتیبانی اعداد فارسی و تاریخ شمسی، نگاشت گام‌های معتبر روی خطاهای نامتقارن، و فیلترهای بازه زمانی، گام و گلوگاه",
+            "کانکتورهای کامل منابع داده (MongoDB، REST/GraphQL با محافظ SSRF، نقل‌قول امن SQL) و تبدیل مستقیم جداول به دیتاست آماده مصرف در کل ۷ ماژول سامانه",
+            "بازطراحی پردازش لاگ‌های امنیتی برای اکسل، CSV، JSON، Log، تاریخ شمسی، همگام‌سازی Replace، پیش‌نمایش و نگاشت ۱۴ فیلد و اجرای پس‌زمینه تا ۵۰ مگابایت",
+            "مرکز متمرکز خطایابی سامانه با شناسه ردیابی یکتا (request_id و error_code) و گزارش خطاهای ۵۰۰ و ErrorBoundary",
+            "ایزوله‌سازی دقیق نقش‌ها در منو، گارد صفحات و نوار ابزار داشبورد، دیباگ گام‌به‌گام Active Directory، پیوسته‌سازی ETL با ساخت خودکار دیتاست، فرمت تمیز 1K/1M/1B، ویرایش غیرمخرب داشبورد و مدیریت نشست ۵ دقیقه‌ای عدم فعالیت",
+        ],
+    },
     {
         "version": "1.4.0",
         "date": "2026-11-16",

@@ -21,8 +21,13 @@ export default function BpmnMining18Panel() {
   const [extSourceId, setExtSourceId] = useState("");
   const [extTableOrQuery, setExtTableOrQuery] = useState("");
   const [offlineDatasetId, setOfflineDatasetId] = useState("");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
+  const [stepFilter, setStepFilter] = useState("");
+  const [onlyBottlenecks, setOnlyBottlenecks] = useState(false);
   const [procDetail, setProcDetail] = useState<any | null>(null);
   const [mining, setMining] = useState<any | null>(null);
+  const [miningError, setMiningError] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
 
   const loadList = async () => {
@@ -48,6 +53,8 @@ export default function BpmnMining18Panel() {
   const loadAnalysis = async (pid: string, forceRun: boolean = false) => {
     if (!pid) return;
     setRunning(true);
+    setMiningError(null);
+    if (forceRun) setMining(null);
     try {
       const det = await apiFetch<any>(`/processes/${pid}`);
       setProcDetail(det);
@@ -93,14 +100,25 @@ export default function BpmnMining18Panel() {
             }),
           });
         }
+        const payload: Record<string, any> = {};
+        if (sourceMode) payload.source_mode = sourceMode;
+        if (dateFrom.trim()) payload.date_from = dateFrom.trim();
+        if (dateTo.trim()) payload.date_to = dateTo.trim();
+        if (stepFilter.trim()) {
+          payload.step_names = stepFilter.split(",").map((x) => x.trim()).filter(Boolean);
+        }
+        if (onlyBottlenecks) payload.only_bottlenecks = true;
         res = await apiFetch<any>(`/processes/${pid}/analyze`, {
           method: "POST",
-          body: JSON.stringify(sourceMode ? { source_mode: sourceMode } : {}),
+          body: JSON.stringify(payload),
         });
       }
       setMining(res);
     } catch (err: any) {
-      showToast(err.message || "خطا در تحلیل ۱۸ شاخص BPMN");
+      const msg = err.message || "خطا در تحلیل ۱۸ شاخص BPMN";
+      setMining(null);
+      setMiningError(msg);
+      showToast(msg);
     } finally {
       setRunning(false);
     }
@@ -232,7 +250,47 @@ export default function BpmnMining18Panel() {
           <Play className="w-3.5 h-3.5" />
           {running ? "..." : isFa ? "اجرای محاسبه ۱۸ KPI و انطباق BPMN" : "Run 18-KPI Mining & Conformance"}
         </button>
+
+        {/* Axis 1: Date Range, Step & Bottleneck Filters */}
+        <div className="w-full pt-2 border-t flex flex-wrap items-center gap-2 text-[11px]" style={{ borderColor: "var(--bi-border)" }}>
+          <input
+            value={dateFrom}
+            onChange={(e) => setDateFrom(e.target.value)}
+            placeholder={isFa ? "از تاریخ (۱۴۰۵/۰۱/۰۱ یا 2026-01-01)" : "From date (YYYY-MM-DD)"}
+            className="px-2.5 py-1 rounded border bg-transparent min-w-[185px]"
+            style={{ borderColor: "var(--bi-border)" }}
+          />
+          <input
+            value={dateTo}
+            onChange={(e) => setDateTo(e.target.value)}
+            placeholder={isFa ? "تا تاریخ (۱۴۰۵/۱۲/۲۹ یا 2026-12-31)" : "To date (YYYY-MM-DD)"}
+            className="px-2.5 py-1 rounded border bg-transparent min-w-[185px]"
+            style={{ borderColor: "var(--bi-border)" }}
+          />
+          <input
+            value={stepFilter}
+            onChange={(e) => setStepFilter(e.target.value)}
+            placeholder={isFa ? "فیلتر نام گام‌ها (با ویرگول جدا کنید)" : "Step names (comma-separated)"}
+            className="px-2.5 py-1 rounded border bg-transparent min-w-[180px]"
+            style={{ borderColor: "var(--bi-border)" }}
+          />
+          <label className="inline-flex items-center gap-1.5 cursor-pointer px-2 py-1 rounded border" style={{ borderColor: "var(--bi-border)" }}>
+            <input
+              type="checkbox"
+              checked={onlyBottlenecks}
+              onChange={(e) => setOnlyBottlenecks(e.target.checked)}
+            />
+            <span>{isFa ? "فقط گام‌های گلوگاه (High/Critical)" : "Only Bottlenecks"}</span>
+          </label>
+        </div>
       </div>
+
+      {miningError && (
+        <div className="p-3 rounded-lg border border-red-500/40 bg-red-500/10 text-xs text-red-500 flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0" />
+          <span>{miningError}</span>
+        </div>
+      )}
 
       {mining && (
         <>

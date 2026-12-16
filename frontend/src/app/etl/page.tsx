@@ -3,8 +3,10 @@
 import React, { useEffect, useState } from "react";
 import { CheckCircle2, Clock, Play, Plus, RefreshCw, XCircle } from "lucide-react";
 import AppShell from "@/components/layout/AppShell";
+import PermissionGuard from "@/components/common/PermissionGuard";
 import { apiFetch } from "@/lib/api";
 import { useBi } from "@/lib/context";
+import { hasAnyPermission } from "@/lib/permissions";
 import { buildAriaProps, parseApiFieldErrors, reportValidationTelemetry } from "@/lib/formValidation";
 
 export default function EtlPage() {
@@ -18,6 +20,8 @@ export default function EtlPage() {
   const [pName, setPName] = useState("");
   const [sourceId, setSourceId] = useState("");
   const [targetDsId, setTargetDsId] = useState("");
+  const [autoCreateTarget, setAutoCreateTarget] = useState(false);
+  const [targetDsName, setTargetDsName] = useState("");
   const [sourceQuery, setSourceQuery] = useState("SELECT * FROM erp_orders");
   const [extractMode, setExtractMode] = useState("incremental");
   const [pkCol, setPkCol] = useState("order_id");
@@ -33,14 +37,20 @@ export default function EtlPage() {
     apiFetch("/datasets").then((d) => { setDatasets(d); if (d[0] && !targetDsId) setTargetDsId(d[0].id); }).catch(() => {});
   };
 
+  const canManageEtl = hasAnyPermission(user, [
+    ["data_source", "edit"],
+    ["dataset", "add"],
+    ["dataset", "edit"],
+  ]);
+
   useEffect(() => {
-    if (user) load();
-  }, [user]);
+    if (user && canManageEtl) load();
+  }, [user, canManageEtl]);
 
   const handleCreatePipeline = async (e: React.FormEvent) => {
     e.preventDefault();
     setEtlErr(null);
-    if (pName.trim().length < 2 || !sourceId || !targetDsId) {
+    if (pName.trim().length < 2 || !sourceId || (!autoCreateTarget && !targetDsId)) {
       const msg = isFa ? "نام پایپ‌لاین، مبدا و دیتاست مقصد الزامی است." : "Pipeline name, source & target dataset are required.";
       setEtlErr(msg);
       reportValidationTelemetry({ formName: "etl_pipeline", route: "/etl", fieldKey: "name", errorCode: "required", locale });
@@ -57,7 +67,9 @@ export default function EtlPage() {
         body: JSON.stringify({
           name: pName.trim(),
           data_source_id: sourceId,
-          target_dataset_id: targetDsId,
+          target_dataset_id: autoCreateTarget ? null : targetDsId,
+          auto_create_target_dataset: autoCreateTarget,
+          target_dataset_name: autoCreateTarget ? (targetDsName.trim() || `${pName.trim()} Dataset`) : null,
           source_query: sourceQuery.trim(),
           extract_mode: extractMode,
           primary_key_column: pkCol.trim() || null,
@@ -101,6 +113,14 @@ export default function EtlPage() {
 
   return (
     <AppShell>
+      <PermissionGuard
+        anyOf={[
+          ["data_source", "edit"],
+          ["dataset", "add"],
+          ["dataset", "edit"],
+        ]}
+        fallbackPath="/dashboards"
+      >
       <div className="space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -138,9 +158,27 @@ export default function EtlPage() {
             <select value={sourceId} onChange={(e) => setSourceId(e.target.value)} className="w-full px-3 py-2 rounded border bg-transparent" style={{ borderColor: "var(--bi-border)" }}>
               {sources.map((s) => <option key={s.id} value={s.id}>Source: {s.name}</option>)}
             </select>
-            <select value={targetDsId} onChange={(e) => setTargetDsId(e.target.value)} className="w-full px-3 py-2 rounded border bg-transparent" style={{ borderColor: "var(--bi-border)" }}>
-              {datasets.map((d) => <option key={d.id} value={d.id}>Target Warehouse: {d.name}</option>)}
-            </select>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoCreateTarget}
+                onChange={(e) => setAutoCreateTarget(e.target.checked)}
+              />
+              <span>{isFa ? "ایجاد خودکار دیتاست مقصد جدید در انبار" : "Auto-create new target dataset in warehouse"}</span>
+            </label>
+            {autoCreateTarget ? (
+              <input
+                value={targetDsName}
+                onChange={(e) => setTargetDsName(e.target.value)}
+                placeholder={isFa ? "نام دیتاست جدید مقصد (اختیاری)" : "New Target Dataset Name"}
+                className="w-full px-3 py-2 rounded border bg-transparent"
+                style={{ borderColor: "var(--bi-border)" }}
+              />
+            ) : (
+              <select value={targetDsId} onChange={(e) => setTargetDsId(e.target.value)} className="w-full px-3 py-2 rounded border bg-transparent" style={{ borderColor: "var(--bi-border)" }}>
+                {datasets.map((d) => <option key={d.id} value={d.id}>Target Warehouse: {d.name}</option>)}
+              </select>
+            )}
             <textarea rows={2} value={sourceQuery} onChange={(e) => setSourceQuery(e.target.value)} className="w-full px-3 py-2 rounded border font-mono bg-transparent" style={{ borderColor: "var(--bi-border)" }} />
             <div className="grid grid-cols-2 gap-2">
               <select value={extractMode} onChange={(e) => setExtractMode(e.target.value)} className="px-2 py-2 rounded border bg-transparent" style={{ borderColor: "var(--bi-border)" }}>
@@ -258,6 +296,7 @@ export default function EtlPage() {
           </div>
         </div>
       </div>
+      </PermissionGuard>
     </AppShell>
   );
 }

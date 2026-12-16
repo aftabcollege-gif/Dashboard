@@ -25,9 +25,11 @@ import {
   Upload,
 } from "lucide-react";
 import AppShell from "@/components/layout/AppShell";
+import PermissionGuard from "@/components/common/PermissionGuard";
 import AnnotationLayerPanel from "@/components/analytics/AnnotationLayerPanel";
 import { apiFetch } from "@/lib/api";
 import { useBi } from "@/lib/context";
+import { hasPermission } from "@/lib/permissions";
 
 type SocTab = "operations" | "sources" | "soc_triage" | "nlp_rules" | "cve_exposure" | "correlation";
 
@@ -40,8 +42,9 @@ const STATUS_LABELS_FA: Record<string, string> = {
 };
 
 export default function SecurityIntelPage() {
-  const { locale, showToast } = useBi();
+  const { user, locale, showToast } = useBi();
   const isFa = locale === "fa";
+  const canViewSec = hasPermission(user, "security_log", "view");
 
   const [tab, setTab] = useState<SocTab>("operations");
   const [connectors, setConnectors] = useState<any[]>([]);
@@ -66,6 +69,13 @@ export default function SecurityIntelPage() {
     '{"timestamp":"2026-11-16T08:00:00Z","vendor":"NexusSOC","product":"openssh","software_version":"9.3p1","event_type":"auth_login","severity":"high","action":"Failed","username":"ali.rezaei","hostname":"WS-FIN-04","src_ip":"10.20.4.55","rule_name":"BRUTE_FORCE_WATCH","message":"تلاش مکرر ورود ناموفق - نیازمند بررسی"}\n' +
       '2026-11-16T08:05:00Z WS-FIN-04 vendor=EDR product=EndpointGuard event_type=malware_scan action=Quarantine severity=critical user=ali.rezaei threat_name=Trojan.Win32.Sample msg="بدافزار شناسایی و قرنطینه شد"'
   );
+  // Security Log File Upload & 14-Field Preview
+  const [secFile, setSecFile] = useState<File | null>(null);
+  const [secFilePreview, setSecFilePreview] = useState<any | null>(null);
+  const [secFileMap, setSecFileMap] = useState<Record<string, string>>({});
+  const [secFileBusy, setSecFileBusy] = useState(false);
+  const [secFileAsync, setSecFileAsync] = useState(true);
+  const [secJobStatus, setSecJobStatus] = useState<string | null>(null);
 
   // NLP Custom Rule & Dataset Classification
   const [ruleKind, setRuleKind] = useState<"status_map" | "category_map">("status_map");
@@ -165,8 +175,10 @@ export default function SecurityIntelPage() {
   }, [corrDatasetId, nlpDsId, selectedColId, showDeletedSources, connDatasetId, connDataSourceId, showToast]);
 
   useEffect(() => {
-    loadAll();
-  }, [loadAll]);
+    if (user && canViewSec) {
+      loadAll();
+    }
+  }, [user, canViewSec, loadAll]);
 
   const handleCreateCollector = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -198,6 +210,82 @@ export default function SecurityIntelPage() {
       await loadAll();
     } catch (err: any) {
       showToast(err.message);
+    }
+  };
+
+  const handlePreviewSecFile = async (file: File) => {
+    setSecFile(file);
+    setSecFilePreview(null);
+    setSecFileBusy(true);
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const res: any = await apiFetch("/security-intel/ingest/file/preview", { method: "POST", body: fd });
+      setSecFilePreview(res);
+      setSecFileMap(res.suggested_mapping || {});
+      showToast(
+        isFa
+          ? `فایل ${file.name} (${res.format}) با ${res.total_rows} رکورد آماده نگاشت است.`
+          : `Previewed ${file.name} (${res.total_rows} records)`
+      );
+    } catch (err: any) {
+      showToast(err?.message || "خطا در پیش‌نمایش فایل لاگ امنیتی");
+    } finally {
+      setSecFileBusy(false);
+    }
+  };
+
+  const handleIngestSecFile = async () => {
+    if (!secFile || !selectedColId) {
+      showToast(isFa ? "فایل و جمع‌آورنده فعال الزامی است." : "Select collector and file first.");
+      return;
+    }
+    setSecFileBusy(true);
+    setSecJobStatus(null);
+    try {
+      const fd = new FormData();
+      fd.append("file", secFile);
+      fd.append("collector_id", selectedColId);
+      fd.append("mapping_json", JSON.stringify(secFileMap));
+      fd.append("async_mode", String(secFileAsync));
+      const res: any = await apiFetch("/security-intel/ingest/file", { method: "POST", body: fd });
+      if (res.job_id) {
+        setSecJobStatus(isFa ? "در صف پردازش..." : "Queued...");
+        for (let i = 0; i < 180; i++) {
+          await new Promise((r) => setTimeout(r, 700));
+          const j: any = await apiFetch(`/jobs/${res.job_id}`);
+          setSecJobStatus(`${j.stage_label || j.status} (${j.progress_pct || 0}%)`);
+          if (j.status === "completed") {
+            showToast(
+              isFa
+                ? `فایل ثبت شد: ${j.result?.ingested || 0} رویداد جدید (${j.result?.deduplicated || 0} تکراری)`
+                : `Ingested ${j.result?.ingested || 0} events`
+            );
+            setSecFile(null);
+            setSecFilePreview(null);
+            setSecJobStatus(null);
+            await loadAll();
+            break;
+          }
+          if (j.status === "failed") {
+            showToast(j.error_message || "Background security file ingestion failed");
+            break;
+          }
+        }
+      } else {
+        showToast(
+          isFa
+            ? `فایل ثبت شد: ${res.ingested || 0} رویداد جدید · ${res.deduplicated || 0} تکراری`
+            : `Ingested ${res.ingested || 0} events`
+        );
+        setSecFile(null);
+        setSecFilePreview(null);
+        await loadAll();
+      }
+    } catch (err: any) {
+      showToast(err?.message || "خطا در پردازش فایل امنیتی");
+    } finally {
+      setSecFileBusy(false);
     }
   };
 
@@ -465,6 +553,7 @@ export default function SecurityIntelPage() {
 
   return (
     <AppShell>
+      <PermissionGuard resourceType="security_log" action="view" fallbackPath="/dashboards">
       <div className="space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -670,6 +759,67 @@ export default function SecurityIntelPage() {
                 >
                   پردازش، طبقه‌بندی NLP و ذخیره رویدادها
                 </button>
+
+                {/* File Upload with Preview & 14-Field Mapping (Excel / CSV / JSON / Log) */}
+                <div className="pt-3 border-t space-y-2" style={{ borderColor: "var(--bi-border)" }}>
+                  <div className="font-bold flex items-center justify-between">
+                    <span>{isFa ? "آپلود مستقیم فایل لاگ / اکسل (Excel / CSV / JSON / Log)" : "Upload Log/Excel File (Preview + 14-Field Mapping)"}</span>
+                    <label className="inline-flex items-center gap-1 text-[10px] font-normal cursor-pointer">
+                      <input type="checkbox" checked={secFileAsync} onChange={(e) => setSecFileAsync(e.target.checked)} />
+                      <span>{isFa ? "پردازش پس‌زمینه (فایل حجیم)" : "Background job"}</span>
+                    </label>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="file"
+                      accept=".xlsx,.xls,.csv,.tsv,.json,.jsonl,.log,.txt"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) handlePreviewSecFile(f);
+                      }}
+                      className="text-[11px] flex-1"
+                    />
+                    {secFileBusy && <Loader2 className="w-4 h-4 animate-spin text-blue-500" />}
+                  </div>
+                  {secJobStatus && (
+                    <div className="text-[11px] px-2 py-1 rounded bg-blue-500/10 text-blue-500 font-semibold">{secJobStatus}</div>
+                  )}
+                  {secFilePreview && (
+                    <div className="p-2.5 rounded border space-y-2 text-[11px]" style={{ borderColor: "var(--bi-border)" }}>
+                      <div className="flex items-center justify-between font-semibold">
+                        <span>
+                          {secFilePreview.filename} · {secFilePreview.format} · {secFilePreview.total_rows} {isFa ? "رکورد" : "records"}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={secFileBusy}
+                          onClick={handleIngestSecFile}
+                          className="px-2.5 py-1 rounded bg-sky-600 text-white font-semibold"
+                        >
+                          {isFa ? "تأیید و ثبت در رویدادها" : "Ingest Mapped File"}
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5 max-h-36 overflow-y-auto">
+                        {fieldSchema14.map((f: any) => (
+                          <div key={f.key} className="flex items-center gap-1">
+                            <span className="w-24 truncate text-[10px] font-semibold">{isFa ? f.label_fa : f.label_en}</span>
+                            <select
+                              value={secFileMap[f.key] || ""}
+                              onChange={(e) => setSecFileMap((prev) => ({ ...prev, [f.key]: e.target.value }))}
+                              className="flex-1 px-1.5 py-0.5 rounded border bg-transparent text-[10px]"
+                              style={{ borderColor: "var(--bi-border)" }}
+                            >
+                              <option value="">—</option>
+                              {(secFilePreview.columns || []).map((c: string) => (
+                                <option key={c} value={c}>{c}</option>
+                              ))}
+                            </select>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
 
@@ -1498,6 +1648,7 @@ export default function SecurityIntelPage() {
           targetRefId={corrDatasetId || "soc_org_workbench"}
         />
       </div>
+      </PermissionGuard>
     </AppShell>
   );
 }

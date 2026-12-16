@@ -3,7 +3,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import * as echarts from "echarts";
 import { ArrowDownRight, ArrowUpRight, Search } from "lucide-react";
-import { formatBIExactTooltip, formatBIValue, resolveNumberAbbreviation } from "@/lib/chart-registry";
+import { formatBIExactTooltip, formatBIValue, normalizePersonalOverlay, PersonalWidgetOverlay, resolveNumberAbbreviation } from "@/lib/chart-registry";
 import { useBi } from "@/lib/context";
 import BpmnProcessViewer from "@/components/charts/BpmnProcessViewer";
 import type { BpmnAnalyticsPayload } from "@/types/bi";
@@ -16,6 +16,7 @@ interface Props {
   vizConfig?: Record<string, any>;
   visualSpec?: Record<string, any>;
   dashboardSettings?: Record<string, any>;
+  personalOverride?: string | PersonalWidgetOverlay | null;
   onPointClick?: (field: string, value: any) => void;
   chartInstanceRef?: React.MutableRefObject<echarts.ECharts | null>;
   widgetId?: string;
@@ -47,7 +48,9 @@ const GEO_CITY_COORDS: Record<string, [number, number]> = {
 };
 
 export default function WidgetRenderer(props: Props) {
-  if (props.chartType === "bpmn") {
+  const overlay = normalizePersonalOverlay(props.personalOverride);
+  const effectiveChartType = overlay.chart_type || props.chartType;
+  if (effectiveChartType === "bpmn") {
     return (
       <BpmnProcessViewer
         columns={props.columns}
@@ -67,7 +70,7 @@ export default function WidgetRenderer(props: Props) {
       />
     );
   }
-  return <StandardWidgetRenderer {...props} />;
+  return <StandardWidgetRenderer {...props} chartType={effectiveChartType} />;
 }
 
 function StandardWidgetRenderer({
@@ -78,6 +81,7 @@ function StandardWidgetRenderer({
   vizConfig = {},
   visualSpec = {},
   dashboardSettings,
+  personalOverride,
   onPointClick,
   chartInstanceRef,
   bpmnAnalytics,
@@ -88,7 +92,26 @@ function StandardWidgetRenderer({
   const [sortAsc, setSortAsc] = useState(true);
   const [isMobile, setIsMobile] = useState(false);
 
+  const overlay = useMemo(() => normalizePersonalOverlay(personalOverride), [personalOverride]);
+  const effectiveStyleConfig = useMemo<Record<string, any>>(
+    () =>
+      overlay.abbreviate_mode
+        ? { ...styleConfig, abbreviate_mode: overlay.abbreviate_mode }
+        : styleConfig,
+    [styleConfig, overlay.abbreviate_mode]
+  );
+  const effectiveVizConfig = useMemo<Record<string, any>>(
+    () => ({
+      ...vizConfig,
+      ...(typeof overlay.data_labels === "boolean" ? { data_labels: overlay.data_labels } : {}),
+      ...(typeof overlay.show_legend === "boolean" ? { show_legend: overlay.show_legend } : {}),
+    }),
+    [vizConfig, overlay.data_labels, overlay.show_legend]
+  );
+
   const { columns, rows } = useMemo(() => {
+    let baseCols = rawColumns;
+    let baseRows = rawRows;
     if (
       bpmnAnalytics?.step_summary &&
       bpmnAnalytics.step_summary.length > 0 &&
@@ -100,9 +123,9 @@ function StandardWidgetRenderer({
         value: st.avg_wait_hours > 0 ? st.avg_wait_hours : st.total_count,
         secondary_value: st.pending_count || st.total_count,
       }));
-      return { columns: [stepCol, "value", "secondary_value"], rows: aggRows };
-    }
-    if (
+      baseCols = [stepCol, "value", "secondary_value"];
+      baseRows = aggRows;
+    } else if (
       visualSpec?.bpmn_config &&
       chartType !== "table" &&
       !rawColumns.includes("value") &&
@@ -123,10 +146,29 @@ function StandardWidgetRenderer({
           ? Math.round((vals.reduce((a, b) => a + b, 0) / vals.length) * 10) / 10
           : vals.length,
       }));
-      return { columns: [stepCol, "value"], rows: aggRows };
+      baseCols = [stepCol, "value"];
+      baseRows = aggRows;
     }
-    return { columns: rawColumns, rows: rawRows };
-  }, [rawColumns, rawRows, visualSpec, chartType, bpmnAnalytics]);
+
+    const effSort = overlay.sort_order && overlay.sort_order !== "default" ? overlay.sort_order : effectiveVizConfig.sort_order;
+    const effTopN = (overlay.top_n && overlay.top_n > 0) ? overlay.top_n : Number(effectiveVizConfig.top_n || 0);
+    if (baseRows.length > 0 && (effSort === "desc" || effSort === "asc" || effTopN > 0)) {
+      const metricCol = baseCols.includes("value")
+        ? "value"
+        : (visualSpec?.y_field && baseCols.includes(visualSpec.y_field) ? visualSpec.y_field : baseCols[baseCols.length - 1]);
+      let nextRows = [...baseRows];
+      if (effSort === "desc" || effSort === "asc") {
+        const dir = effSort === "desc" ? -1 : 1;
+        nextRows.sort((a, b) => (Number(a?.[metricCol] ?? 0) - Number(b?.[metricCol] ?? 0)) * dir);
+      }
+      if (effTopN > 0) {
+        nextRows = nextRows.slice(0, effTopN);
+      }
+      return { columns: baseCols, rows: nextRows };
+    }
+
+    return { columns: baseCols, rows: baseRows };
+  }, [rawColumns, rawRows, visualSpec, chartType, bpmnAnalytics, overlay.sort_order, overlay.top_n, effectiveVizConfig.sort_order, effectiveVizConfig.top_n]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -137,20 +179,20 @@ function StandardWidgetRenderer({
     return () => mq.removeEventListener("change", update);
   }, []);
 
-  const numFmt = styleConfig.number_format || "number";
-  const decimals = Number(styleConfig.decimals ?? 0);
-  const unit = styleConfig.unit || "";
-  const abbreviate = resolveNumberAbbreviation(styleConfig, dashboardSettings, preferences.abbreviate_numbers);
+  const numFmt = effectiveStyleConfig.number_format || "number";
+  const decimals = Number(effectiveStyleConfig.decimals ?? 0);
+  const unit = effectiveStyleConfig.unit || "";
+  const abbreviate = resolveNumberAbbreviation(effectiveStyleConfig, dashboardSettings, preferences.abbreviate_numbers);
   const palette: string[] =
-    (Array.isArray(styleConfig.colors) && styleConfig.colors.length > 0
-      ? styleConfig.colors
+    (Array.isArray(effectiveStyleConfig.colors) && effectiveStyleConfig.colors.length > 0
+      ? effectiveStyleConfig.colors
       : activeThemeTokens.chart_palette) || ["#2563eb", "#0ea5e9", "#10b981", "#f59e0b"];
-  const textColor = styleConfig.text_color || activeThemeTokens.text;
+  const textColor = effectiveStyleConfig.text_color || activeThemeTokens.text;
   const mutedColor = activeThemeTokens.muted_text;
-  const lineWidth = Number(styleConfig.line_width ?? 2.5);
-  const showLegend = vizConfig.show_legend !== false;
-  const showTooltip = vizConfig.show_tooltip !== false;
-  const dataLabels = Boolean(vizConfig.data_labels);
+  const lineWidth = Number(effectiveStyleConfig.line_width ?? 2.5);
+  const showLegend = effectiveVizConfig.show_legend !== false;
+  const showTooltip = effectiveVizConfig.show_tooltip !== false;
+  const dataLabels = Boolean(effectiveVizConfig.data_labels);
 
   // Determine fields from columns / visualSpec
   const xField = useMemo(() => {
@@ -411,8 +453,8 @@ function StandardWidgetRenderer({
                     const v = r[c];
                     const isNum = typeof v === "number";
                     return (
-                      <td key={c} className="px-2.5 py-1.5 whitespace-nowrap">
-                        {isNum ? formatBIValue(v, c.includes("pct") ? "percentage" : numFmt, decimals, unit, false) : String(v ?? "")}
+                      <td key={c} className="px-2.5 py-1.5 whitespace-nowrap" title={isNum ? formatBIExactTooltip(v, c.includes("pct") ? "percentage" : numFmt, decimals, unit) : undefined}>
+                        {isNum ? formatBIValue(v, c.includes("pct") ? "percentage" : numFmt, decimals, unit, c.includes("pct") ? false : abbreviate) : String(v ?? "")}
                       </td>
                     );
                   })}
@@ -700,7 +742,15 @@ function buildEChartsOption(ctx: {
     containLabel: true,
   };
   const splitLine = { lineStyle: { color: "rgba(148, 163, 184, 0.16)" } };
-  const labelOpt: any = dataLabels ? { show: true, position: "top", color: textColor, fontSize: 10 } : { show: false };
+  const labelOpt: any = dataLabels
+    ? {
+        show: true,
+        position: "top",
+        color: textColor,
+        fontSize: 10,
+        formatter: (p: any) => formatBIValue(Array.isArray(p?.value) ? p.value[1] ?? p.value[0] : p?.value, numFmt, decimals, unit, abbreviate),
+      }
+    : { show: false };
 
   // Multi-series helper
   const buildSeriesMap = () => {
@@ -896,7 +946,13 @@ function buildEChartsOption(ctx: {
         type: "pie",
         radius: isMobile ? (chartType === "donut" ? ["36%", "60%"] : "60%") : (chartType === "donut" ? ["44%", "72%"] : "70%"),
         center: ["50%", isMobile ? "42%" : "46%"],
-        label: { show: !isMobile || rows.length <= 4, color: textColor, fontSize: isMobile ? 10 : 11, fontFamily },
+        label: {
+          show: !isMobile || rows.length <= 4,
+          color: textColor,
+          fontSize: isMobile ? 10 : 11,
+          fontFamily,
+          formatter: (p: any) => `${p.name}: ${formatBIValue(p.value, numFmt, decimals, unit, abbreviate)} (${p.percent}%)`,
+        },
         data: rows.map((r) => ({ name: String(r[xField] ?? ""), value: Number(r[yField] ?? 0) })),
       }],
     };
@@ -909,7 +965,10 @@ function buildEChartsOption(ctx: {
       series: [{
         type: "treemap",
         roam: false,
-        label: { show: true, formatter: "{b}" },
+        label: {
+          show: true,
+          formatter: (p: any) => `${p.name}\n${formatBIValue(p.value, numFmt, decimals, unit, abbreviate)}`,
+        },
         data: rows.map((r) => ({ name: String(r[xField] ?? ""), value: Number(r[yField] ?? 0) })),
       }],
     };
@@ -937,7 +996,11 @@ function buildEChartsOption(ctx: {
         type: "funnel",
         left: "10%", top: 32, bottom: 16, width: "80%",
         sort: "descending",
-        label: { show: true, position: "inside" },
+        label: {
+          show: true,
+          position: "inside",
+          formatter: (p: any) => `${p.name}: ${formatBIValue(p.value, numFmt, decimals, unit, abbreviate)}`,
+        },
         data: rows.map((r) => ({ name: String(r[xField] ?? ""), value: Number(r[yField] ?? 0) })),
       }],
     };
@@ -967,7 +1030,7 @@ function buildEChartsOption(ctx: {
       tooltip: baseTooltip,
       grid: { left: 48, right: 16, top: 24, bottom: 28, containLabel: true },
       xAxis: { type: "category", data: rows.map((r) => String(r[xField] ?? "")), axisLabel },
-      yAxis: { type: "value", axisLabel, splitLine },
+      yAxis: { type: "value", axisLabel: yAxisLabel, splitLine },
       series: [
         { name: "Base", type: "bar", stack: "Total", itemStyle: { borderColor: "transparent", color: "transparent" }, data: baseData },
         { name: "Increase", type: "bar", stack: "Total", data: posData },

@@ -64,6 +64,10 @@ interface BiContextType {
   refreshUser: () => Promise<void>;
   refreshThemes: () => Promise<void>;
   logout: () => Promise<void>;
+  sessionRemainingSec: number | null;
+  sessionWarningActive: boolean;
+  sessionExpiredReason: string | null;
+  extendSession: () => Promise<void>;
   toast: string | null;
   showToast: (msg: string) => void;
 }
@@ -80,6 +84,9 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
   const [activeThemeMode, setActiveThemeMode] = useState<"light" | "dark">("light");
   const [preferences, setPreferences] = useState<UserWorkspacePreferences>(DEFAULT_PREFERENCES);
   const [toast, setToast] = useState<string | null>(null);
+  const [sessionRemainingSec, setSessionRemainingSec] = useState<number | null>(null);
+  const [sessionWarningThresholdSec, setSessionWarningThresholdSec] = useState<number>(300);
+  const [sessionExpiredReason, setSessionExpiredReason] = useState<string | null>(null);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -187,6 +194,8 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
     try {
       const me = await apiFetch("/auth/me");
       setUser(me);
+      setSessionExpiredReason(null);
+      setSessionRemainingSec(null);
       await refreshThemes();
       if (!isDemoPreviewMode()) {
         try {
@@ -209,6 +218,27 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
+  const extendSession = async () => {
+    try {
+      const res = await apiFetch<{
+        remaining_seconds: number;
+        warning_threshold_seconds?: number;
+        access_token?: string;
+      }>("/auth/extend", {
+        method: "POST",
+      });
+      if (res.access_token) {
+        setStoredToken(res.access_token);
+      }
+      setSessionRemainingSec(res.remaining_seconds);
+      if (res.warning_threshold_seconds) setSessionWarningThresholdSec(res.warning_threshold_seconds);
+      showToast(locale === "fa" ? "نشست کاربری تمدید شد" : "Session extended");
+    } catch {
+      setUser(null);
+      setStoredToken(null);
+    }
+  };
+
   const logout = async () => {
     try {
       await apiFetch("/auth/logout", { method: "POST" });
@@ -217,8 +247,97 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
     }
     setStoredToken(null);
     setUser(null);
+    setSessionRemainingSec(null);
     await refreshAuthStatus();
   };
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onExpired = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      setStoredToken(null);
+      setUser(null);
+      setSessionRemainingSec(null);
+      setSessionExpiredReason(
+        detail?.reason ||
+          (locale === "fa"
+            ? "نشست کاری شما به دلیل عدم فعالیت یا انقضا پایان یافت. لطفاً مجدداً وارد شوید."
+            : "Your session has expired. Please sign in again.")
+      );
+    };
+    window.addEventListener("nexusbi:session-expired", onExpired);
+    return () => window.removeEventListener("nexusbi:session-expired", onExpired);
+  }, [locale]);
+
+  useEffect(() => {
+    if (!user || isDemoPreviewMode()) return;
+    let active = true;
+
+    const pollSession = async () => {
+      try {
+        const st = await apiFetch<{
+          remaining_seconds: number;
+          warning_threshold_seconds: number;
+          expired?: boolean;
+        }>("/auth/session-status", {
+          headers: { "X-Session-Check": "passive" },
+        });
+        if (!active) return;
+        if (st.expired || st.remaining_seconds <= 0) {
+          setStoredToken(null);
+          setUser(null);
+          setSessionRemainingSec(null);
+          setSessionExpiredReason(
+            locale === "fa"
+              ? "نشست کاری شما به دلیل عدم فعالیت منقضی شد. لطفاً مجدداً وارد شوید."
+              : "Your session expired due to inactivity. Please sign in again."
+          );
+          return;
+        }
+        setSessionRemainingSec(st.remaining_seconds);
+        if (st.warning_threshold_seconds) {
+          setSessionWarningThresholdSec(st.warning_threshold_seconds);
+        }
+      } catch {
+        // 401 handler triggers nexusbi:session-expired automatically
+      }
+    };
+
+    pollSession();
+    const pollId = setInterval(pollSession, 30_000);
+    const tickId = setInterval(() => {
+      setSessionRemainingSec((prev) => {
+        if (prev === null) return null;
+        if (prev <= 1) return 0;
+        return prev - 1;
+      });
+    }, 1000);
+
+    return () => {
+      active = false;
+      clearInterval(pollId);
+      clearInterval(tickId);
+    };
+  }, [user, locale]);
+
+  useEffect(() => {
+    if (user && sessionRemainingSec === 0 && !isDemoPreviewMode()) {
+      setStoredToken(null);
+      setUser(null);
+      setSessionRemainingSec(null);
+      setSessionExpiredReason(
+        locale === "fa"
+          ? "نشست کاری شما به دلیل عدم فعالیت منقضی شد. لطفاً مجدداً وارد شوید."
+          : "Your session expired due to inactivity. Please sign in again."
+      );
+    }
+  }, [user, sessionRemainingSec, locale]);
+
+  const sessionWarningActive =
+    Boolean(user) &&
+    sessionRemainingSec !== null &&
+    sessionRemainingSec > 0 &&
+    sessionRemainingSec <= sessionWarningThresholdSec;
 
   useEffect(() => {
     const savedLoc = typeof window !== "undefined" ? (localStorage.getItem("bi_locale") as Locale) : null;
@@ -258,6 +377,10 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
         refreshUser,
         refreshThemes,
         logout,
+        sessionRemainingSec,
+        sessionWarningActive,
+        sessionExpiredReason,
+        extendSession,
         toast,
         showToast,
       }}

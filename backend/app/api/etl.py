@@ -1,3 +1,5 @@
+import re
+import uuid
 from typing import Any, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
@@ -13,7 +15,7 @@ from app.core.tenant import (
 from app.database import get_db
 from app.engines.etl_engine import run_etl_pipeline
 from app.engines.scheduler import get_scheduler_status, sync_scheduler_jobs
-from app.engines.warehouse import warehouse
+from app.engines.warehouse import sanitize_identifier, warehouse
 from app.models.data import DataSource, Dataset
 from app.models.etl import (
     EtlCheckpoint,
@@ -33,7 +35,9 @@ class PipelineCreate(BaseModel):
     name: str
     description: str = ""
     data_source_id: str
-    target_dataset_id: str
+    target_dataset_id: Optional[str] = None
+    auto_create_target_dataset: bool = False
+    target_dataset_name: Optional[str] = None
     extract_mode: str = "incremental"  # full | incremental | cdc_hash
     incremental_column: Optional[str] = None
     primary_key_column: Optional[str] = None
@@ -191,7 +195,29 @@ def create_pipeline(
 ):
     enforce_permission(db, user, "dataset", "*", "edit")
     src = get_data_source_for_org(db, body.data_source_id, user.organization_id)
-    ds = get_dataset_for_org(db, body.target_dataset_id, user.organization_id)
+    if body.target_dataset_id:
+        ds = get_dataset_for_org(db, body.target_dataset_id, user.organization_id)
+    elif body.auto_create_target_dataset or (body.target_dataset_name and body.target_dataset_name.strip()):
+        enforce_permission(db, user, "dataset", "*", "add")
+        org_short = re.sub(r"[^a-z0-9]", "", user.organization_id.lower())[:6] or "org"
+        ds_title = (body.target_dataset_name or "").strip() or f"ETL Target: {body.name}"
+        slug = re.sub(r"_+", "_", sanitize_identifier(ds_title)).strip("_")[:36] or "etl"
+        wh_table = f"wh_etl_{org_short}_{slug}_{uuid.uuid4().hex[:8]}"
+        ds = Dataset(
+            organization_id=user.organization_id,
+            data_source_id=src.id,
+            name=ds_title[:180],
+            description=body.description or f"Auto-created ETL dataset from {src.name}",
+            warehouse_table=wh_table,
+            schema_type="etl_target",
+            refresh_policy="scheduled",
+            row_count=0,
+            freshness_status="pending",
+        )
+        db.add(ds)
+        db.flush()
+    else:
+        raise HTTPException(status_code=400, detail="انتخاب دیتاست مقصد یا فعال‌سازی ایجاد خودکار دیتاست الزامی است.")
     if body.source_query and body.source_query.strip():
         st_low = src.source_type.lower()
         src_dialect = (
