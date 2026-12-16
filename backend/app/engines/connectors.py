@@ -1402,14 +1402,29 @@ def parse_file_to_preview(
 _SAFE_SQL_PART_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_\-$]{0,120}$")
 
 
+def sql_dialect_for_source(source_type: str) -> str:
+    st = (source_type or "").strip().lower()
+    if st == "sqlite":
+        return "sqlite"
+    if st == "postgresql":
+        return "postgres"
+    if st in ("mysql", "mariadb"):
+        return "mysql"
+    if st == "mssql":
+        return "tsql"
+    return "duckdb"
+
+
 def quote_safe_table_name(table_name: str, quote_char: str = '"') -> str:
     """Validates and quotes a SQL table or schema.table reference without lowercasing CamelCase identifiers."""
-    parts = [p.strip() for p in str(table_name or "").split(".") if p.strip()]
+    parts = [p.strip(" []\"`") for p in str(table_name or "").split(".") if p.strip(" []\"`")]
     if not parts or len(parts) > 3:
         raise ValueError(f"Unsafe table identifier: {table_name}")
     for p in parts:
         if not _SAFE_SQL_PART_RE.match(p):
             raise ValueError(f"Unsafe table identifier: {table_name}")
+    if quote_char == "[":
+        return ".".join(f"[{p}]" for p in parts)
     return ".".join(f"{quote_char}{p}{quote_char}" for p in parts)
 
 
@@ -1417,21 +1432,168 @@ class DataConnectorEngine:
     """Real multi-protocol Data Connectivity Engine."""
 
     @staticmethod
+    def _parse_mssql_target(config: dict[str, Any]) -> tuple[str, Optional[str], Optional[int]]:
+        raw_host = str(config.get("host") or "localhost").strip()
+        raw_port = config.get("port")
+        instance: Optional[str] = None
+        host_only = raw_host
+        parsed_port: Optional[int] = None
+
+        if "\\" in raw_host:
+            host_only, instance = [s.strip() for s in raw_host.split("\\", 1)]
+        elif "," in raw_host:
+            h_part, p_part = [s.strip() for s in raw_host.split(",", 1)]
+            host_only = h_part
+            if p_part.isdigit():
+                parsed_port = int(p_part)
+        elif ":" in raw_host and raw_host.count(":") == 1:
+            h_part, p_part = [s.strip() for s in raw_host.split(":", 1)]
+            host_only = h_part
+            if p_part.isdigit():
+                parsed_port = int(p_part)
+
+        if parsed_port is None and raw_port is not None and str(raw_port).strip() != "":
+            try:
+                p_num = int(raw_port)
+                if 1 <= p_num <= 65535 and not instance:
+                    parsed_port = p_num
+            except Exception:
+                pass
+        if parsed_port is None and not instance:
+            parsed_port = 1433
+        return host_only, instance, parsed_port
+
+    @staticmethod
+    def _open_mssql_connection(
+        config: dict[str, Any],
+        credentials: dict[str, Any],
+        *,
+        timeout_sec: int = 30,
+    ) -> tuple[Any, str]:
+        host_only, instance, port = DataConnectorEngine._parse_mssql_target(config)
+        database = str(config.get("database") or "").strip() or None
+        user = str(credentials.get("username") or "").strip()
+        password = str(credentials.get("password") or "")
+        eff_timeout = max(2, min(int(timeout_sec), 300))
+
+        errors: list[str] = []
+
+        # 1) Primary driver: pymssql (Cython/FreeTDS — fast bulk extraction, no OS ODBC driver required)
+        try:
+            import pymssql  # type: ignore
+
+            server_arg = f"{host_only}\\{instance}" if instance else host_only
+            connect_kwargs: dict[str, Any] = {
+                "server": server_arg,
+                "user": user,
+                "password": password,
+                "timeout": eff_timeout,
+                "login_timeout": min(eff_timeout, 15),
+                "charset": "UTF-8",
+                "read_only": True,
+                "encryption": "request",
+                "autocommit": True,
+                "arraysize": 5000,
+                "conn_properties": "SET QUOTED_IDENTIFIER ON",
+            }
+            if database:
+                connect_kwargs["database"] = database
+            if port and not instance:
+                connect_kwargs["port"] = str(port)
+            try:
+                return pymssql.connect(**connect_kwargs), "pymssql"
+            except Exception as exc:
+                err_txt = str(exc)
+                errors.append(f"pymssql: {err_txt}")
+                # Retry without encryption request if legacy SQL Server rejects TLS negotiation
+                if "encrypt" in err_txt.lower() or "ssl" in err_txt.lower() or "tls" in err_txt.lower():
+                    try:
+                        connect_kwargs["encryption"] = "off"
+                        return pymssql.connect(**connect_kwargs), "pymssql"
+                    except Exception as exc2:
+                        errors.append(f"pymssql(no-enc): {exc2}")
+        except ImportError:
+            pass
+
+        # 2) Secondary pure-Python driver: python-tds (supports NTLM DOMAIN\user & self-signed TLS cleanly)
+        try:
+            import pytds  # type: ignore
+
+            pytds_kwargs: dict[str, Any] = {
+                "dsn": host_only,
+                "user": user,
+                "password": password,
+                "timeout": float(eff_timeout),
+                "login_timeout": float(min(eff_timeout, 15)),
+                "autocommit": True,
+                "readonly": True,
+                "validate_host": False,
+                "cafile": None,
+            }
+            if database:
+                pytds_kwargs["database"] = database
+            if instance:
+                pytds_kwargs["server"] = instance
+            elif port:
+                pytds_kwargs["port"] = int(port)
+            if "\\" in user:
+                pytds_kwargs["auth"] = pytds.login.NtlmAuth(user, password)
+            return pytds.connect(**pytds_kwargs), "pytds"
+        except ImportError:
+            pass
+        except Exception as exc:
+            errors.append(f"pytds: {exc}")
+
+        # 3) Optional pyodbc fallback if installed on host
+        try:
+            import pyodbc  # type: ignore
+
+            avail = [d for d in pyodbc.drivers() if "sql server" in d.lower()]
+            drv = avail[0] if avail else "ODBC Driver 17 for SQL Server"
+            srv = f"{host_only}\\{instance}" if instance else (f"{host_only},{port}" if port else host_only)
+            conn_str = (
+                f"DRIVER={{{drv}}};SERVER={srv};"
+                + (f"DATABASE={database};" if database else "")
+                + f"UID={user};PWD={password};ApplicationIntent=ReadOnly;TrustServerCertificate=yes;"
+            )
+            return pyodbc.connect(conn_str, timeout=min(eff_timeout, 15), autocommit=True), "pyodbc"
+        except ImportError:
+            pass
+        except Exception as exc:
+            errors.append(f"pyodbc: {exc}")
+
+        if not errors:
+            raise ImportError("هیچ درایور SQL Server (pymssql / python-tds / pyodbc) نصب نشده است.")
+        raise ConnectionError("اتصال به SQL Server ناموفق بود: " + " | ".join(errors))
+
+    @staticmethod
     def get_driver_capabilities(source_type: str) -> dict[str, Any]:
         st = (source_type or "").lower()
         if st in ("sqlite", "postgresql", "mysql", "mariadb", "mongodb", "rest_api", "graphql"):
             return {"full_extraction": True, "schema_browse": True, "mode": "native"}
-        if st in ("mssql", "oracle"):
-            mod_name = "pyodbc" if st == "mssql" else "oracledb"
+        if st == "mssql":
+            for mod_name in ("pymssql", "pytds", "pyodbc"):
+                try:
+                    __import__(mod_name)
+                    return {"full_extraction": True, "schema_browse": True, "mode": "native"}
+                except Exception:
+                    continue
+            return {
+                "full_extraction": False,
+                "schema_browse": False,
+                "mode": "tcp_only",
+                "note": "درایور SQL Server (pymssql / python-tds) در این محیط نصب نشده است؛ در حال حاضر تنها تست اتصال TCP پشتیبانی می‌شود.",
+            }
+        if st == "oracle":
             try:
-                __import__(mod_name)
+                __import__("oracledb")
                 return {"full_extraction": True, "schema_browse": True, "mode": "native"}
             except Exception:
                 return {
                     "full_extraction": False,
                     "schema_browse": False,
                     "mode": "tcp_only",
-                    "note": f"درایور بومی {mod_name} در این محیط نصب نشده است؛ در حال حاضر تنها تست اتصال TCP پشتیبانی می‌شود.",
+                    "note": "درایور بومی oracledb در این محیط نصب نشده است؛ در حال حاضر تنها تست اتصال TCP پشتیبانی می‌شود.",
                 }
         if st in SUPPORTED_FILE_TYPES:
             return {"full_extraction": True, "schema_browse": True, "mode": "file"}
@@ -1501,9 +1663,22 @@ class DataConnectorEngine:
                 client.close()
                 return {"ok": True, "message": "MongoDB connection verified"}
 
-            if st in ("mssql", "oracle"):
+            if st == "mssql":
+                conn, driver_name = DataConnectorEngine._open_mssql_connection(
+                    config, credentials, timeout_sec=6
+                )
+                try:
+                    cur = conn.cursor()
+                    cur.execute("SELECT 1")
+                    cur.fetchone()
+                    cur.close()
+                finally:
+                    conn.close()
+                return {"ok": True, "message": f"MSSQL connection verified ({driver_name})"}
+
+            if st == "oracle":
                 host = config.get("host", "")
-                port = int(config.get("port", 1433 if st == "mssql" else 1521))
+                port = int(config.get("port", 1521))
                 with socket.create_connection((host, port), timeout=4):
                     return {"ok": True, "message": f"{st.upper()} TCP endpoint reachable"}
 
@@ -1632,6 +1807,46 @@ class DataConnectorEngine:
             finally:
                 conn.close()
 
+        if st == "mssql":
+            conn, _ = DataConnectorEngine._open_mssql_connection(config, credentials, timeout_sec=15)
+            try:
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT c.TABLE_SCHEMA, c.TABLE_NAME, t.TABLE_TYPE, c.COLUMN_NAME, c.DATA_TYPE "
+                    "FROM INFORMATION_SCHEMA.COLUMNS c "
+                    "INNER JOIN INFORMATION_SCHEMA.TABLES t "
+                    "  ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME "
+                    "WHERE t.TABLE_TYPE IN ('BASE TABLE', 'VIEW') "
+                    "ORDER BY c.TABLE_SCHEMA, c.TABLE_NAME, c.ORDINAL_POSITION"
+                )
+                grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+                for schema_n, tbl_n, tbl_type, col_n, dtype_n in cur.fetchall():
+                    key = (str(schema_n or "dbo"), str(tbl_n), str(tbl_type or "BASE TABLE"))
+                    grouped.setdefault(key, []).append(
+                        {
+                            "name": str(col_n),
+                            "type": infer_bi_type(str(dtype_n or "nvarchar")),
+                            "raw_type": str(dtype_n or ""),
+                            "primary_key": False,
+                        }
+                    )
+                cur.close()
+                res = []
+                for (schema_n, tbl_n, tbl_type), cols in grouped.items():
+                    full_name = tbl_n if schema_n.lower() == "dbo" else f"{schema_n}.{tbl_n}"
+                    obj_type = "view" if "view" in tbl_type.lower() else "table"
+                    res.append(
+                        {
+                            "table_name": full_name,
+                            "schema": schema_n,
+                            "object_type": obj_type,
+                            "columns": cols,
+                        }
+                    )
+                return res
+            finally:
+                conn.close()
+
         if st == "mongodb":
             from pymongo import MongoClient
             uri = credentials.get("connection_uri") or config.get("uri") or (
@@ -1738,14 +1953,46 @@ class DataConnectorEngine:
 
     @staticmethod
     def _fetch_bounded_df(cur, max_rows: int) -> pd.DataFrame:
-        cols = [d[0] for d in cur.description] if cur.description else []
+        import uuid as _uuid
+
+        desc = cur.description
+        if not desc:
+            return pd.DataFrame()
+        raw_cols = [str(d[0] or f"col_{i + 1}") for i, d in enumerate(desc)]
+        cols: list[str] = []
+        seen_cols: dict[str, int] = {}
+        for c in raw_cols:
+            low = c.lower()
+            if low not in seen_cols:
+                seen_cols[low] = 1
+                cols.append(c)
+            else:
+                seen_cols[low] += 1
+                cols.append(f"{c}_{seen_cols[low]}")
+
         rows: list[Any] = []
         while len(rows) < max_rows:
-            chunk = cur.fetchmany(min(2000, max_rows - len(rows)))
+            chunk = cur.fetchmany(min(5000, max_rows - len(rows)))
             if not chunk:
                 break
             rows.extend(chunk)
-        return pd.DataFrame(rows, columns=cols)
+        df = pd.DataFrame(rows, columns=cols)
+        for col in df.columns:
+            if pd.api.types.is_object_dtype(df[col]):
+                sample = df[col].dropna().head(20)
+                if len(sample) > 0 and any(isinstance(v, (_uuid.UUID, bytes, bytearray, memoryview)) for v in sample):
+                    df[col] = df[col].map(
+                        lambda v: (
+                            None
+                            if v is None
+                            else (
+                                str(v)
+                                if isinstance(v, _uuid.UUID)
+                                else (bytes(v).hex() if isinstance(v, (bytes, bytearray, memoryview)) else v)
+                            )
+                        )
+                    )
+        return df
 
     @staticmethod
     def extract_dataframe(
@@ -1760,28 +2007,20 @@ class DataConnectorEngine:
         timeout_sec: Optional[int] = None,
     ) -> pd.DataFrame:
         st = source_type.lower()
-        qc = "`" if st in ("mysql", "mariadb") else '"'
+        qc = "`" if st in ("mysql", "mariadb") else ("[" if st == "mssql" else '"')
         sql = query
         if not sql and table_name:
-            if st in ("sqlite", "postgresql", "mysql", "mariadb"):
+            if st in ("sqlite", "postgresql", "mysql", "mariadb", "mssql"):
                 sql = f"SELECT * FROM {quote_safe_table_name(table_name, qc)}"
             else:
                 safe_table = sanitize_identifier(table_name)
                 sql = f'SELECT * FROM "{safe_table}"'
-        eff_max_rows = max(1, min(int(max_rows or settings.MAX_EXTRACT_ROWS), settings.MAX_EXTRACT_ROWS))
-        eff_timeout = max(1, min(int(timeout_sec or settings.EXTERNAL_QUERY_TIMEOUT_SECONDS), 120))
+        eff_max_rows = max(1, min(int(max_rows or settings.MAX_EXTRACT_ROWS), max(settings.MAX_EXTRACT_ROWS, 1_000_000)))
+        eff_timeout = max(1, min(int(timeout_sec or settings.EXTERNAL_QUERY_TIMEOUT_SECONDS), 600))
 
         # Unconditionally enforce AST read-only validation regardless of DataSource.read_only flag
         if sql:
-            dialect = (
-                "sqlite"
-                if st == "sqlite"
-                else "postgres"
-                if st == "postgresql"
-                else "mysql"
-                if st in ("mysql", "mariadb")
-                else "duckdb"
-            )
+            dialect = sql_dialect_for_source(st)
             validate_readonly_sql(sql, dialect=dialect)
 
         if st == "sqlite":
@@ -1858,6 +2097,21 @@ class DataConnectorEngine:
                     pass
                 my_sql = DataConnectorEngine._qmark_to_pyformat(sql) if query_params else sql
                 cur.execute(my_sql, tuple(query_params) if query_params else None)
+                return DataConnectorEngine._fetch_bounded_df(cur, eff_max_rows)
+            finally:
+                conn.close()
+
+        if st == "mssql":
+            conn, driver_name = DataConnectorEngine._open_mssql_connection(
+                config, credentials, timeout_sec=eff_timeout
+            )
+            try:
+                cur = conn.cursor()
+                if query_params:
+                    exec_sql = sql if driver_name == "pyodbc" else DataConnectorEngine._qmark_to_pyformat(sql)
+                    cur.execute(exec_sql, tuple(query_params))
+                else:
+                    cur.execute(sql)
                 return DataConnectorEngine._fetch_bounded_df(cur, eff_max_rows)
             finally:
                 conn.close()

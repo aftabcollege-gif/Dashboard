@@ -32,7 +32,7 @@ from app.engines.bpmn_manager import (
     publish_process_version,
     sync_process_version_graph,
 )
-from app.engines.connectors import validate_readonly_sql
+from app.engines.connectors import sql_dialect_for_source, validate_readonly_sql
 from app.engines.image_to_bpmn import (
     apply_extraction_review_to_process,
     run_image_to_bpmn_extraction,
@@ -1197,13 +1197,7 @@ def create_or_update_dataset_link(
             raise HTTPException(status_code=422, detail="نام جدول یا کوئری خواندنی (SELECT) الزامی است.")
         import re as _re
         if _re.match(r"^\s*(SELECT|WITH)\b", body.table_or_query.strip(), _re.I):
-            st = (src.source_type or "").lower()
-            dialect = (
-                "sqlite" if st == "sqlite"
-                else "postgres" if st == "postgresql"
-                else "mysql" if st in ("mysql", "mariadb")
-                else "duckdb"
-            )
+            dialect = sql_dialect_for_source(src.source_type)
             try:
                 validate_readonly_sql(body.table_or_query.strip(), dialect=dialect)
             except Exception as exc:

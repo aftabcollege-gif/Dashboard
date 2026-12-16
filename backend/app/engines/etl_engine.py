@@ -19,7 +19,13 @@ from app.core.security import decrypt_secret
 from app.core.sql_guard import validate_readonly_sql_ast
 from app.core.validation import normalize_digits, parse_flexible_date
 from app.database import db_session_scope
-from app.engines.connectors import DataConnectorEngine, infer_bi_type, infer_semantic_role, quote_safe_table_name
+from app.engines.connectors import (
+    DataConnectorEngine,
+    infer_bi_type,
+    infer_semantic_role,
+    quote_safe_table_name,
+    sql_dialect_for_source,
+)
 from app.engines.data_engine import DataProfiler
 from app.engines.warehouse import sanitize_identifier, warehouse
 from app.models.data import DataLineage, DataSource, DataSourceCredential, Dataset, DatasetField
@@ -450,19 +456,13 @@ def run_etl_pipeline(
                 base_query = pipeline.source_query or f'SELECT * FROM "{default_tbl}"'
                 clean_base = base_query.strip().rstrip(";")
                 src_st = source.source_type.lower()
-                src_dialect = (
-                    "sqlite"
-                    if src_st == "sqlite"
-                    else "postgres"
-                    if src_st == "postgresql"
-                    else "mysql"
-                    if src_st in ("mysql", "mariadb")
-                    else "duckdb"
-                )
+                src_dialect = sql_dialect_for_source(src_st)
                 validate_readonly_sql_ast(clean_base, dialect=src_dialect, require_table_allowlist=False)
 
                 # Parameterized incremental filter (preserve source column casing for external DB)
-                inc_col = pipeline.incremental_column
+                inc_col = pipeline.incremental_column or (
+                    pipeline.primary_key_column if pipeline.extract_mode == "incremental" else None
+                )
                 exec_query = clean_base
                 exec_params: Optional[list[Any]] = None
                 if (
@@ -471,7 +471,7 @@ def run_etl_pipeline(
                     and checkpoint.last_cursor_value
                     and warehouse.table_exists(dataset.warehouse_table)
                 ):
-                    src_qc = "`" if src_st in ("mysql", "mariadb") else '"'
+                    src_qc = "`" if src_st in ("mysql", "mariadb") else ("[" if src_st == "mssql" else '"')
                     quoted_src_inc = quote_safe_table_name(inc_col, src_qc)
                     cursor_raw = normalize_digits(str(checkpoint.last_cursor_value).replace("\x00", ""))
                     if re.fullmatch(r"-?\d+", cursor_raw):
@@ -499,6 +499,7 @@ def run_etl_pipeline(
                     query=exec_query,
                     read_only=True,
                     query_params=exec_params,
+                    max_rows=max(settings.MAX_EXTRACT_ROWS, 1_000_000),
                     timeout_sec=settings.ETL_RUN_TIMEOUT_SECONDS,
                 )
                 source.health_status = "healthy"
@@ -566,7 +567,7 @@ def run_etl_pipeline(
                     else:
                         load_stats = warehouse.load_dataframe(dataset.warehouse_table, transformed_df, mode="replace")
                         rows_inserted = load_stats["inserted"]
-                        if pk_col and pk_col in transformed_df.columns:
+                        if pipeline.extract_mode == "cdc_hash" and pk_col and pk_col in transformed_df.columns:
                             checkpoint.row_hashes_json = {
                                 str(rec[pk_col]): _row_hash(rec)
                                 for rec in transformed_df.to_dict(orient="records")

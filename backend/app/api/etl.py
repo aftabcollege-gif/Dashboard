@@ -13,6 +13,7 @@ from app.core.tenant import (
     get_pipeline_for_org,
 )
 from app.database import get_db
+from app.engines.connectors import sql_dialect_for_source
 from app.engines.etl_engine import run_etl_pipeline
 from app.engines.scheduler import get_scheduler_status, sync_scheduler_jobs
 from app.engines.warehouse import sanitize_identifier, warehouse
@@ -20,7 +21,9 @@ from app.models.data import DataSource, Dataset
 from app.models.etl import (
     EtlCheckpoint,
     EtlError,
+    EtlJob,
     EtlJobRun,
+    EtlMetric,
     EtlPipeline,
     EtlPipelineStep,
     EtlSchedule,
@@ -219,21 +222,15 @@ def create_pipeline(
     else:
         raise HTTPException(status_code=400, detail="انتخاب دیتاست مقصد یا فعال‌سازی ایجاد خودکار دیتاست الزامی است.")
     if body.source_query and body.source_query.strip():
-        st_low = src.source_type.lower()
-        src_dialect = (
-            "sqlite"
-            if st_low == "sqlite"
-            else "postgres"
-            if st_low == "postgresql"
-            else "mysql"
-            if st_low in ("mysql", "mariadb")
-            else "duckdb"
-        )
+        src_dialect = sql_dialect_for_source(src.source_type)
         try:
             validate_readonly_sql_ast(body.source_query, dialect=src_dialect, require_table_allowlist=False)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid source_query: {exc}")
 
+    eff_inc_col = body.incremental_column or (
+        body.primary_key_column if body.extract_mode == "incremental" else None
+    )
     pl = EtlPipeline(
         organization_id=user.organization_id,
         name=body.name,
@@ -241,7 +238,7 @@ def create_pipeline(
         data_source_id=src.id,
         target_dataset_id=ds.id,
         extract_mode=body.extract_mode,
-        incremental_column=body.incremental_column,
+        incremental_column=eff_inc_col,
         primary_key_column=body.primary_key_column,
         source_query=body.source_query,
         retry_policy_json=body.retry_policy_json,
@@ -307,3 +304,27 @@ def update_pipeline_schedule(
     db.commit()
     sync_scheduler_jobs()
     return {"status": "schedule_updated"}
+
+
+@router.delete("/pipelines/{pipeline_id}")
+def delete_pipeline(
+    pipeline_id: str,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    pl = get_pipeline_for_org(db, pipeline_id, user.organization_id)
+    enforce_permission(db, user, "dataset", pl.target_dataset_id or "*", "edit", ip_address=get_client_ip(request))
+    if pl.is_running:
+        raise HTTPException(status_code=409, detail="پایپ‌لاین در حال اجرا است؛ پس از پایان اجرا حذف کنید.")
+    db.query(EtlError).filter(EtlError.pipeline_id == pl.id).delete(synchronize_session=False)
+    db.query(EtlMetric).filter(EtlMetric.pipeline_id == pl.id).delete(synchronize_session=False)
+    db.query(EtlJobRun).filter(EtlJobRun.pipeline_id == pl.id).delete(synchronize_session=False)
+    db.query(EtlJob).filter(EtlJob.pipeline_id == pl.id).delete(synchronize_session=False)
+    db.query(EtlSchedule).filter(EtlSchedule.pipeline_id == pl.id).delete(synchronize_session=False)
+    db.query(EtlCheckpoint).filter(EtlCheckpoint.pipeline_id == pl.id).delete(synchronize_session=False)
+    db.query(EtlPipelineStep).filter(EtlPipelineStep.pipeline_id == pl.id).delete(synchronize_session=False)
+    db.delete(pl)
+    db.commit()
+    sync_scheduler_jobs()
+    return {"status": "deleted", "id": pipeline_id}

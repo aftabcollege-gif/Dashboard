@@ -26,7 +26,7 @@ from app.core.validation import (
     validate_form_submission_payload,
     validate_formula_ast_only,
 )
-from app.engines.connectors import DataConnectorEngine, validate_readonly_sql
+from app.engines.connectors import DataConnectorEngine, sql_dialect_for_source, validate_readonly_sql
 from app.engines.warehouse import sanitize_identifier, warehouse
 from app.models.common import gen_uuid
 from app.models.data import DataSource, DataSourceCredential, Dataset, DatasetField
@@ -901,13 +901,7 @@ def lookup_external_datasource_options(
     clean_sql = (sql_query or "").strip()
     clean_tbl = (table_name or "").strip()
     if clean_sql:
-        st = (src.source_type or "").lower()
-        dialect = (
-            "sqlite" if st == "sqlite"
-            else "postgres" if st == "postgresql"
-            else "mysql" if st in ("mysql", "mariadb")
-            else "duckdb"
-        )
+        dialect = sql_dialect_for_source(src.source_type)
         validate_readonly_sql(clean_sql, dialect=dialect)
         df = DataConnectorEngine.extract_dataframe(
             src.source_type, src.config_json or {}, creds, query=clean_sql, max_rows=500

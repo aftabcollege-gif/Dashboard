@@ -1,7 +1,8 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { CheckCircle2, Clock, Play, Plus, RefreshCw, XCircle } from "lucide-react";
+import Link from "next/link";
+import { CheckCircle2, Clock, Play, Plus, RefreshCw, Sparkles, Trash2, XCircle } from "lucide-react";
 import AppShell from "@/components/layout/AppShell";
 import PermissionGuard from "@/components/common/PermissionGuard";
 import { apiFetch } from "@/lib/api";
@@ -30,11 +31,16 @@ export default function EtlPage() {
   const [cronExpr, setCronExpr] = useState("0 * * * *");
   const [etlErr, setEtlErr] = useState<string | null>(null);
   const [creatingEtl, setCreatingEtl] = useState(false);
+  const [runningId, setRunningId] = useState<string | null>(null);
 
   const load = () => {
     apiFetch("/etl/monitor").then(setMonitor).catch((err: any) => showToast(err?.message || "خطا در بارگذاری وضعیت ETL"));
     apiFetch("/data-sources").then((s) => { setSources(s); if (s[0] && !sourceId) setSourceId(s[0].id); }).catch(() => {});
-    apiFetch("/datasets").then((d) => { setDatasets(d); if (d[0] && !targetDsId) setTargetDsId(d[0].id); }).catch(() => {});
+    apiFetch("/datasets").then((d) => {
+      setDatasets(d);
+      if (d[0] && !targetDsId) setTargetDsId(d[0].id);
+      if (d.length === 0) setAutoCreateTarget(true);
+    }).catch(() => {});
   };
 
   const canManageEtl = hasAnyPermission(user, [
@@ -72,6 +78,7 @@ export default function EtlPage() {
           target_dataset_name: autoCreateTarget ? (targetDsName.trim() || `${pName.trim()} Dataset`) : null,
           source_query: sourceQuery.trim(),
           extract_mode: extractMode,
+          incremental_column: extractMode === "incremental" ? (pkCol.trim() || null) : null,
           primary_key_column: pkCol.trim() || null,
         }),
       });
@@ -98,9 +105,30 @@ export default function EtlPage() {
   };
 
   const handleRunNow = async (id: string) => {
+    setRunningId(id);
     try {
       const res = await apiFetch<any>(`/etl/pipelines/${id}/run`, { method: "POST" });
-      showToast(`ETL Run ${res.status}: extracted ${res.rows_extracted}, inserted ${res.rows_inserted}, unchanged ${res.rows_unchanged} (${res.duration_ms}ms)`);
+      if (res.status === "succeeded") {
+        showToast(
+          isFa
+            ? `انتقال با موفقیت انجام شد: ${Number(res.rows_extracted || 0).toLocaleString()} ردیف استخراج و ${Number(res.rows_inserted || 0).toLocaleString()} ردیف ثبت شد (${Math.round(res.duration_ms || 0)} ms)`
+            : `ETL Succeeded: extracted ${res.rows_extracted}, inserted ${res.rows_inserted}, unchanged ${res.rows_unchanged} (${res.duration_ms}ms)`
+        );
+      } else {
+        showToast(res.error || `ETL ${res.status}`);
+      }
+      load();
+    } catch (err: any) {
+      showToast(err.message);
+    } finally {
+      setRunningId(null);
+    }
+  };
+
+  const handleDeletePipeline = async (id: string) => {
+    try {
+      await apiFetch(`/etl/pipelines/${id}`, { method: "DELETE" });
+      showToast(isFa ? "پایپ‌لاین حذف شد" : "Pipeline deleted");
       load();
     } catch (err: any) {
       showToast(err.message);
@@ -229,13 +257,35 @@ export default function EtlPage() {
                       )}
                     </div>
                   </div>
-                  <button
-                    onClick={() => handleRunNow(p.id)}
-                    className="px-3.5 py-2 rounded-lg text-white font-semibold flex items-center gap-1.5"
-                    style={{ background: "var(--bi-primary)" }}
-                  >
-                    <Play className="w-3.5 h-3.5" /> Run Now
-                  </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {p.last_run?.status === "succeeded" && (
+                      <Link
+                        href="/dashboards"
+                        className="px-3 py-2 rounded-lg text-white font-semibold bg-emerald-600 hover:bg-emerald-700 flex items-center gap-1"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        {isFa ? "ساخت داشبورد" : "Build Dashboard"}
+                      </Link>
+                    )}
+                    <button
+                      onClick={() => handleRunNow(p.id)}
+                      disabled={runningId === p.id}
+                      className="px-3.5 py-2 rounded-lg text-white font-semibold flex items-center gap-1.5 disabled:opacity-60"
+                      style={{ background: "var(--bi-primary)" }}
+                    >
+                      <Play className="w-3.5 h-3.5" />
+                      {runningId === p.id ? (isFa ? "در حال انتقال..." : "Running...") : "Run Now"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeletePipeline(p.id)}
+                      className="p-2 rounded border text-red-500 hover:bg-red-500/10"
+                      style={{ borderColor: "var(--bi-border)" }}
+                      title={isFa ? "حذف پایپ‌لاین" : "Delete Pipeline"}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>

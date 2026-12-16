@@ -131,7 +131,32 @@ def _node_func_name(node: exp.Expression) -> str:
     return type(node).__name__.lower()
 
 
-def _validate_node_rules(node: exp.Expression, active_ctes: frozenset[str], referenced_tables: set[str]) -> None:
+_FORBIDDEN_SYSTEM_SCHEMAS = {
+    "information_schema",
+    "pg_catalog",
+    "pg_toast",
+    "pg_temp",
+    "sys",
+    "msdb",
+    "master",
+    "tempdb",
+    "model",
+    "mysql",
+    "performance_schema",
+    "sqlite_master",
+    "sqlite_schema",
+    "duckdb_catalog",
+    "main",
+}
+
+
+def _validate_node_rules(
+    node: exp.Expression,
+    active_ctes: frozenset[str],
+    referenced_tables: set[str],
+    *,
+    allow_external_schemas: bool = False,
+) -> None:
     if isinstance(node, FORBIDDEN_NODE_TYPES):
         raise ValueError(f"Forbidden SQL statement or clause: {type(node).__name__}")
 
@@ -154,9 +179,14 @@ def _validate_node_rules(node: exp.Expression, active_ctes: frozenset[str], refe
         schema_name = (node.db or "").strip().lower()
         catalog_name = (node.catalog or "").strip().lower()
         if catalog_name or schema_name:
-            raise ValueError(
-                f"Qualified table references ('{catalog_name or schema_name}.*') are forbidden; reference registered dataset tables directly"
-            )
+            if (
+                not allow_external_schemas
+                or catalog_name in _FORBIDDEN_SYSTEM_SCHEMAS
+                or schema_name in _FORBIDDEN_SYSTEM_SCHEMAS
+            ):
+                raise ValueError(
+                    f"Qualified table references ('{catalog_name or schema_name}.*') are forbidden; reference registered dataset tables directly"
+                )
 
         tname = (node.name or "").strip()
         if not tname:
@@ -181,8 +211,15 @@ def _walk_scoped(
     active_ctes: frozenset[str],
     referenced_tables: set[str],
     protected_tables: frozenset[str] = frozenset(),
+    *,
+    allow_external_schemas: bool = False,
 ) -> None:
-    _validate_node_rules(node, active_ctes, referenced_tables)
+    _validate_node_rules(
+        node,
+        active_ctes,
+        referenced_tables,
+        allow_external_schemas=allow_external_schemas,
+    )
 
     # Handle CTE scopes lexically so CTE aliases only shadow subsequent CTEs
     # and the body of their own query, never their own non-recursive definition
@@ -200,12 +237,30 @@ def _walk_scoped(
                 if is_recursive and alias and isinstance(cte_body, exp.Union):
                     # Base term (left) cannot shadow physical table; recursive term (right) may reference alias
                     if cte_body.left is not None:
-                        _walk_scoped(cte_body.left, frozenset(child_scope), referenced_tables, protected_tables)
+                        _walk_scoped(
+                            cte_body.left,
+                            frozenset(child_scope),
+                            referenced_tables,
+                            protected_tables,
+                            allow_external_schemas=allow_external_schemas,
+                        )
                     rec_scope = frozenset(child_scope | {alias})
                     if cte_body.right is not None:
-                        _walk_scoped(cte_body.right, rec_scope, referenced_tables, protected_tables)
+                        _walk_scoped(
+                            cte_body.right,
+                            rec_scope,
+                            referenced_tables,
+                            protected_tables,
+                            allow_external_schemas=allow_external_schemas,
+                        )
                 else:
-                    _walk_scoped(cte_body, frozenset(child_scope), referenced_tables, protected_tables)
+                    _walk_scoped(
+                        cte_body,
+                        frozenset(child_scope),
+                        referenced_tables,
+                        protected_tables,
+                        allow_external_schemas=allow_external_schemas,
+                    )
             if alias:
                 child_scope.add(alias)
 
@@ -214,29 +269,49 @@ def _walk_scoped(
         if key == "with_" or val is None:
             continue
         if isinstance(val, exp.Expression):
-            _walk_scoped(val, frozen_child, referenced_tables, protected_tables)
+            _walk_scoped(
+                val,
+                frozen_child,
+                referenced_tables,
+                protected_tables,
+                allow_external_schemas=allow_external_schemas,
+            )
         elif isinstance(val, list):
             for item in val:
                 if isinstance(item, exp.Expression):
-                    _walk_scoped(item, frozen_child, referenced_tables, protected_tables)
+                    _walk_scoped(
+                        item,
+                        frozen_child,
+                        referenced_tables,
+                        protected_tables,
+                        allow_external_schemas=allow_external_schemas,
+                    )
 
 
 def _validate_ast_tree(
     tree: exp.Expression,
     protected_tables: frozenset[str] = frozenset(),
+    *,
+    allow_external_schemas: bool = False,
 ) -> set[str]:
     allowed_roots = (exp.Select, exp.Union, exp.Intersect, exp.Except, exp.Subquery)
     if not isinstance(tree, allowed_roots):
         raise ValueError(f"Only read-only SELECT queries are allowed (got {type(tree).__name__})")
 
     referenced_tables: set[str] = set()
-    _walk_scoped(tree, frozenset(), referenced_tables, protected_tables)
+    _walk_scoped(
+        tree,
+        frozenset(),
+        referenced_tables,
+        protected_tables,
+        allow_external_schemas=allow_external_schemas,
+    )
     return referenced_tables
 
 
 def _normalize_placeholders_for_ast(sql: str, dialect: str) -> str:
     """Replace DB-API %s placeholders outside single-quoted string literals with '?' for sqlglot parsing."""
-    if dialect not in ("mysql", "postgres"):
+    if dialect not in ("mysql", "postgres", "tsql"):
         return sql
     out: list[str] = []
     i = 0
@@ -299,8 +374,17 @@ def validate_readonly_sql_ast(
         for t in list(allowed_tables or []) + list(protected_tables or [])
         if t and t.strip()
     )
+    allow_ext_schemas = (
+        (not require_table_allowlist)
+        and (allowed_tables is None)
+        and dialect in ("tsql", "postgres", "mysql")
+    )
     tree = statements[0]
-    referenced = _validate_ast_tree(tree, protected_tables=protected_set)
+    referenced = _validate_ast_tree(
+        tree,
+        protected_tables=protected_set,
+        allow_external_schemas=allow_ext_schemas,
+    )
 
     stripped_literals = re.sub(r"'(?:''|[^'])*'", "''", cleaned)
     if FORBIDDEN_RAW_PATTERNS.search(stripped_literals):

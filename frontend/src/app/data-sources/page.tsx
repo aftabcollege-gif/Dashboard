@@ -144,7 +144,7 @@ export default function DataSourcesPage() {
         body: JSON.stringify({
           table_name: tableName,
           dataset_name: `${tableName}`,
-          max_rows: 10000,
+          max_rows: 250000,
         }),
       });
       showToast(

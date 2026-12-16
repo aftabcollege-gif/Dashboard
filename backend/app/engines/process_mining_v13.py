@@ -25,7 +25,7 @@ from app.core.validation import (
     safe_eval_arithmetic_ast,
     validate_formula_ast_only,
 )
-from app.engines.connectors import DataConnectorEngine, validate_readonly_sql
+from app.engines.connectors import DataConnectorEngine, sql_dialect_for_source, validate_readonly_sql
 from app.engines.warehouse import sanitize_identifier, warehouse
 from app.models.data import DataSource, DataSourceCredential, Dataset
 from app.models.identity import User
@@ -178,12 +178,7 @@ def _extract_external_db_df(
         raise ValueError("برای حالت آنلاین، انتخاب نام جدول یا نوشتن کوئری خواندنی (SELECT) الزامی است.")
 
     st = (src.source_type or "").lower()
-    dialect = (
-        "sqlite" if st == "sqlite"
-        else "postgres" if st == "postgresql"
-        else "mysql" if st in ("mysql", "mariadb")
-        else "duckdb"
-    )
+    dialect = sql_dialect_for_source(st)
     is_sql = bool(re.match(r"^\s*(SELECT|WITH)\b", raw_tq, re.I))
     if is_sql:
         validate_readonly_sql(raw_tq, dialect=dialect)

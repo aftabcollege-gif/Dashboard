@@ -119,15 +119,15 @@ class Settings(BaseSettings):
     QUERY_MAX_CONCURRENCY: int = int(os.environ.get("QUERY_MAX_CONCURRENCY", "12"))
     QUERY_DEFAULT_LIMIT: int = int(os.environ.get("QUERY_DEFAULT_LIMIT", "5000"))
     MAX_QUERY_ROWS: int = int(os.environ.get("MAX_QUERY_ROWS", "100000"))
-    MAX_EXTRACT_ROWS: int = int(os.environ.get("MAX_EXTRACT_ROWS", "100000"))
-    EXTERNAL_QUERY_TIMEOUT_SECONDS: int = int(os.environ.get("EXTERNAL_QUERY_TIMEOUT_SECONDS", "15"))
+    MAX_EXTRACT_ROWS: int = int(os.environ.get("MAX_EXTRACT_ROWS", "1000000"))
+    EXTERNAL_QUERY_TIMEOUT_SECONDS: int = int(os.environ.get("EXTERNAL_QUERY_TIMEOUT_SECONDS", "30"))
     DUCKDB_MEMORY_LIMIT: str = os.environ.get("DUCKDB_MEMORY_LIMIT", "2GB")
     DUCKDB_THREADS: int = int(os.environ.get("DUCKDB_THREADS", "4"))
 
     # Background Scheduler & ETL Reliability
     BI_ENABLE_SCHEDULER: bool = _env_bool("BI_ENABLE_SCHEDULER", True)
     ETL_STALE_RUN_TIMEOUT_MINUTES: int = int(os.environ.get("ETL_STALE_RUN_TIMEOUT_MINUTES", "30"))
-    ETL_RUN_TIMEOUT_SECONDS: int = int(os.environ.get("ETL_RUN_TIMEOUT_SECONDS", "120"))
+    ETL_RUN_TIMEOUT_SECONDS: int = int(os.environ.get("ETL_RUN_TIMEOUT_SECONDS", "300"))
 
     # LDAP TLS CA Certificate Path (optional custom CA bundle)
     LDAP_TLS_CA_CERT_FILE: str | None = os.environ.get("LDAP_TLS_CA_CERT_FILE") or None

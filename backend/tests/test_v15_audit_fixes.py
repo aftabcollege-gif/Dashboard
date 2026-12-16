@@ -511,3 +511,161 @@ def test_axis5_axis6_axis8_viewer_isolation_ad_diagnostics_and_compact_formattin
     bad_test = client.post(f"/api/v1/rbac/ad/connections/{bad_ad_res.json()['id']}/test", headers=admin_headers).json()
     assert bad_test["ok"] is False
     assert len(bad_test.get("diagnostics", {}).get("steps", [])) >= 1
+
+
+def test_mssql_native_driver_tsql_schemas_200k_etl_and_delete(client, admin_headers, monkeypatch):
+    from decimal import Decimal
+    import uuid as _uuid
+    import pymssql
+    from app.core.sql_guard import validate_readonly_sql_ast
+    from app.engines.composite_engine import build_composite_select_sql
+    from app.engines.connectors import DataConnectorEngine
+    from app.models.etl import EtlCheckpoint
+
+    caps = DataConnectorEngine.get_driver_capabilities("mssql")
+    assert caps["full_extraction"] is True
+    assert caps["schema_browse"] is True
+    assert caps["mode"] == "native"
+
+    # T-SQL external schemas allowed when require_table_allowlist=False, system schemas remain blocked
+    refs = validate_readonly_sql_ast(
+        "SELECT * FROM [ERP_DWH].[DBO].[fact_referrals1405_10]",
+        dialect="tsql",
+        require_table_allowlist=False,
+    )
+    assert "fact_referrals1405_10" in refs
+    for bad_tsql in (
+        "SELECT * FROM sys.tables",
+        "SELECT * FROM information_schema.tables",
+        "SELECT * FROM master.dbo.spt_values",
+        "DROP TABLE dbo.fact_referrals1405_10",
+    ):
+        with pytest.raises((ValueError, PermissionError)):
+            validate_readonly_sql_ast(bad_tsql, dialect="tsql", require_table_allowlist=False)
+
+    comp_sql = build_composite_select_sql(
+        "mssql",
+        {"base_table": "dbo.fact_referrals1405_10", "joins": [], "limit_rows": 500},
+    )
+    assert "SELECT TOP 500" in comp_sql
+    assert "LIMIT" not in comp_sql.upper()
+
+    # Create MSSQL DataSource
+    src_res = client.post(
+        "/api/v1/data-sources",
+        headers=admin_headers,
+        json={
+            "name": f"ERP_1405_{uuid.uuid4().hex[:4]}",
+            "source_type": "mssql",
+            "read_only": True,
+            "config_json": {"host": "10.0.0.50", "port": 1433, "database": "ERP_DWH"},
+            "credentials": {"username": "bi_reader", "password": "Secret!2026"},
+        },
+    )
+    assert src_res.status_code == 200, src_res.text
+    src_id = src_res.json()["id"]
+
+    # Fake pymssql connection streaming 200,000 rows including UUID, Decimal & Persian text
+    total_fake_rows = 200_000
+    fixed_uid = _uuid.UUID("11111111-2222-3333-4444-555555555555")
+
+    class _FakeCursor:
+        def __init__(self):
+            self.description = None
+            self._rows = []
+            self._idx = 0
+            self._mode = ""
+
+        def execute(self, sql, params=None):
+            s = str(sql).strip().lower()
+            self._idx = 0
+            if s == "select 1":
+                self._mode = "one"
+                self.description = [("ok",)]
+                self._rows = [(1,)]
+            elif "information_schema.columns" in s:
+                self._mode = "schema"
+                self.description = [("TABLE_SCHEMA",), ("TABLE_NAME",), ("TABLE_TYPE",), ("COLUMN_NAME",), ("DATA_TYPE",)]
+                self._rows = [
+                    ("dbo", "fact_referrals1405_10", "BASE TABLE", "id", "int"),
+                    ("dbo", "fact_referrals1405_10", "BASE TABLE", "ref_guid", "uniqueidentifier"),
+                    ("dbo", "fact_referrals1405_10", "BASE TABLE", "dept", "nvarchar"),
+                    ("dbo", "fact_referrals1405_10", "BASE TABLE", "amount", "decimal"),
+                ]
+            else:
+                self._mode = "data"
+                self.description = [("id",), ("ref_guid",), ("dept",), ("amount",)]
+
+        def fetchone(self):
+            return self._rows[0] if self._rows else None
+
+        def fetchall(self):
+            return self._rows
+
+        def fetchmany(self, size=5000):
+            if self._mode != "data":
+                rem = self._rows[self._idx :]
+                self._idx = len(self._rows)
+                return rem
+            if self._idx >= total_fake_rows:
+                return []
+            end = min(self._idx + size, total_fake_rows)
+            chunk = [(i, fixed_uid, "اورژانس", Decimal("125.50")) for i in range(self._idx + 1, end + 1)]
+            self._idx = end
+            return chunk
+
+        def close(self):
+            pass
+
+    class _FakeConn:
+        def cursor(self):
+            return _FakeCursor()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(pymssql, "connect", lambda **kwargs: _FakeConn())
+
+    test_res = client.post(f"/api/v1/data-sources/{src_id}/test", headers=admin_headers)
+    assert test_res.status_code == 200
+    assert test_res.json()["ok"] is True
+    assert "pymssql" in test_res.json()["message"]
+
+    schema_res = client.get(f"/api/v1/data-sources/{src_id}/schema", headers=admin_headers)
+    assert schema_res.status_code == 200, schema_res.text
+    tbl_names = [t["table_name"] for t in schema_res.json()["tables"]]
+    assert "fact_referrals1405_10" in tbl_names
+
+    pipe_res = client.post(
+        "/api/v1/etl/pipelines",
+        headers=admin_headers,
+        json={
+            "name": f"ERP_DWH.DBO.fact_referrals1405_10_{uuid.uuid4().hex[:4]}",
+            "data_source_id": src_id,
+            "auto_create_target_dataset": True,
+            "target_dataset_name": f"Fact Referrals {uuid.uuid4().hex[:4]}",
+            "source_query": "SELECT * FROM dbo.fact_referrals1405_10",
+            "extract_mode": "full",
+            "primary_key_column": "id",
+        },
+    )
+    assert pipe_res.status_code == 200, pipe_res.text
+    pid = pipe_res.json()["id"]
+
+    run_res = client.post(f"/api/v1/etl/pipelines/{pid}/run", headers=admin_headers)
+    assert run_res.status_code == 200, run_res.text
+    rj = run_res.json()
+    assert rj["status"] == "succeeded", rj
+    assert rj["rows_extracted"] == 200_000
+    assert rj["rows_inserted"] == 200_000
+    assert rj["total_dataset_rows"] == 200_000
+
+    with SessionLocal() as db:
+        ckpt = db.query(EtlCheckpoint).filter(EtlCheckpoint.pipeline_id == pid).first()
+        assert ckpt is not None
+        assert ckpt.row_hashes_json == {}
+
+    del_res = client.delete(f"/api/v1/etl/pipelines/{pid}", headers=admin_headers)
+    assert del_res.status_code == 200
+    assert del_res.json()["status"] == "deleted"
+

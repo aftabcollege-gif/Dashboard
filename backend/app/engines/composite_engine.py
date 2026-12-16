@@ -30,19 +30,21 @@ _ALLOWED_JOIN_TYPES = {"INNER", "LEFT", "RIGHT"}
 
 
 def _quote_ext_ident(ident: str, quote_char: str = '"') -> str:
-    parts = [p.strip() for p in str(ident).split(".") if p.strip()]
+    parts = [p.strip(" []\"`") for p in str(ident).split(".") if p.strip(" []\"`")]
     if not parts or len(parts) > 3:
         raise ValueError(f"Invalid external SQL identifier: {ident}")
     for p in parts:
         if not _EXT_IDENT_RE.match(p):
             raise ValueError(f"Unsafe external SQL identifier: {ident}")
+    if quote_char == "[":
+        return ".".join(f"[{p}]" for p in parts)
     return ".".join(f"{quote_char}{p}{quote_char}" for p in parts)
 
 
 def build_composite_select_sql(source_type: str, definition: dict[str, Any]) -> str:
     """Builds a safe, AST-validated read-only SELECT query across joined source tables/views."""
     st = (source_type or "").lower()
-    qc = "`" if st in ("mysql", "mariadb") else '"'
+    qc = "`" if st in ("mysql", "mariadb") else ("[" if st == "mssql" else '"')
 
     base_table = str(definition.get("base_table") or "").strip()
     if not base_table:
@@ -90,10 +92,15 @@ def build_composite_select_sql(source_type: str, definition: dict[str, Any]) -> 
             f"{_quote_ext_ident(jt, qc)}.{_quote_ext_ident(right_col, qc)}"
         )
 
-    sql = f"SELECT {', '.join(select_parts)} FROM {base_quoted}"
-    if join_clauses:
-        sql += " " + " ".join(join_clauses)
-    sql += f" LIMIT {row_limit}"
+    if st == "mssql":
+        sql = f"SELECT TOP {row_limit} {', '.join(select_parts)} FROM {base_quoted}"
+        if join_clauses:
+            sql += " " + " ".join(join_clauses)
+    else:
+        sql = f"SELECT {', '.join(select_parts)} FROM {base_quoted}"
+        if join_clauses:
+            sql += " " + " ".join(join_clauses)
+        sql += f" LIMIT {row_limit}"
 
     allowed_tbls = [base_table.split(".")[-1]] + [
         str(j.get("table")).split(".")[-1] for j in joins if j.get("table")
@@ -103,7 +110,7 @@ def build_composite_select_sql(source_type: str, definition: dict[str, Any]) -> 
         validate_readonly_sql_ast(
             sql,
             allowed_tables=allowed_tbls,
-            dialect="mysql" if st in ("mysql", "mariadb") else "postgres",
+            dialect="mysql" if st in ("mysql", "mariadb") else ("tsql" if st == "mssql" else "postgres"),
             require_table_allowlist=True,
         )
     except ValueError as exc:

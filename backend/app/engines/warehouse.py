@@ -382,7 +382,35 @@ class AnalyticalWarehouse:
         tname = sanitize_identifier(table_name)
         stg_name = f"stg_{tname}_{int(time.time() * 1000)}"
         clean_df = df.copy(deep=False)
-        clean_df.columns = [sanitize_identifier(str(c)) for c in clean_df.columns]
+        sanitized_cols: list[str] = []
+        seen_cols: dict[str, int] = {}
+        for c in clean_df.columns:
+            sc = sanitize_identifier(str(c))
+            if sc not in seen_cols:
+                seen_cols[sc] = 1
+                sanitized_cols.append(sc)
+            else:
+                seen_cols[sc] += 1
+                sanitized_cols.append(f"{sc}_{seen_cols[sc]}"[:120])
+        clean_df.columns = sanitized_cols
+
+        import uuid as _uuid
+
+        for col in clean_df.columns:
+            if pd.api.types.is_object_dtype(clean_df[col]):
+                sample = clean_df[col].dropna().head(20)
+                if len(sample) > 0 and any(isinstance(v, (_uuid.UUID, bytes, bytearray, memoryview)) for v in sample):
+                    clean_df[col] = clean_df[col].map(
+                        lambda v: (
+                            None
+                            if v is None
+                            else (
+                                str(v)
+                                if isinstance(v, _uuid.UUID)
+                                else (bytes(v).hex() if isinstance(v, (bytes, bytearray, memoryview)) else v)
+                            )
+                        )
+                    )
 
         with _WriteGuard(self._rw):
             cur = self._ensure_conn_unlocked().cursor()

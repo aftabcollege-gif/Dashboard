@@ -30,7 +30,7 @@ from app.core.rls_cls import build_data_security_context, build_security_project
 from app.core.security import decrypt_secret
 from app.core.tenant import get_data_source_for_org, get_dataset_for_org
 from app.core.validation import normalize_digits, normalize_persian_text, parse_flexible_date
-from app.engines.connectors import DataConnectorEngine, _guard_xlsx_zip_bomb, validate_readonly_sql
+from app.engines.connectors import DataConnectorEngine, _guard_xlsx_zip_bomb, sql_dialect_for_source, validate_readonly_sql
 from app.engines.security_classifier import (
     CATEGORY_LABEL_MAP,
     classify_security_text,
@@ -1597,13 +1597,7 @@ def inspect_security_source(
         clean_sql = (sql_query or "").strip()
 
         if clean_sql:
-            st = (src.source_type or "").lower()
-            dialect = (
-                "sqlite" if st == "sqlite"
-                else "postgres" if st == "postgresql"
-                else "mysql" if st in ("mysql", "mariadb")
-                else "duckdb"
-            )
+            dialect = sql_dialect_for_source(src.source_type)
             validate_readonly_sql(clean_sql, dialect=dialect)
             df = DataConnectorEngine.extract_dataframe(
                 src.source_type, src.config_json or {}, creds, query=clean_sql, max_rows=lim
@@ -1707,13 +1701,7 @@ def sync_security_source_connection(
             clean_sql = (conn.sql_query or "").strip()
             clean_tbl = (conn.table_or_view or "").strip()
             if clean_sql:
-                st = (src.source_type or "").lower()
-                dialect = (
-                    "sqlite" if st == "sqlite"
-                    else "postgres" if st == "postgresql"
-                    else "mysql" if st in ("mysql", "mariadb")
-                    else "duckdb"
-                )
+                dialect = sql_dialect_for_source(src.source_type)
                 validate_readonly_sql(clean_sql, dialect=dialect)
                 df = DataConnectorEngine.extract_dataframe(
                     src.source_type, src.config_json or {}, creds, query=clean_sql, max_rows=max_rows

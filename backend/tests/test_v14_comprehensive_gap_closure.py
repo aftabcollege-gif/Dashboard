@@ -1,5 +1,6 @@
 """Comprehensive v1.4.0 End-to-End Integration & Security Regression Suite."""
 
+from datetime import datetime, timedelta, timezone
 import io
 import sqlite3
 import uuid
@@ -9,6 +10,9 @@ from app.config import settings
 
 
 def _make_test_sqlite_db(filename: str) -> str:
+    now_utc = datetime.now(timezone.utc)
+    ts1 = (now_utc - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ts2 = (now_utc - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     db_dir = Path(settings.SAMPLE_ERP_DB_PATH).resolve().parent
     db_dir.mkdir(parents=True, exist_ok=True)
     db_path = db_dir / filename
@@ -40,7 +44,7 @@ def _make_test_sqlite_db(filename: str) -> str:
         "INSERT INTO security_logs_ext VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         [
             (
-                "2026-11-16T09:00:00Z",
+                ts1,
                 "EDR-SQL",
                 "LockBit Ransomware Dropper",
                 "باج‌افزار",
@@ -56,7 +60,7 @@ def _make_test_sqlite_db(filename: str) -> str:
                 "EDR quarantined suspicious binary svchost_tmp.exe",
             ),
             (
-                "2026-11-16T09:05:00Z",
+                ts2,
                 "EDR-SQL",
                 "CobaltStrike Beacon",
                 "کنترل و فرمان",
@@ -228,9 +232,10 @@ def test_security_intel_connectors_14_fields_malware_type_and_restore(client, ad
     assert any(m["malware_type"] == "Ransomware" for m in ov.json().get("malware_type_breakdown", []))
 
     # 7. Offline dataset inspect + sync
+    ts_csv = (datetime.now(timezone.utc) - timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
     csv_bytes = (
         "detected_at,threat_name,malware_type,status,severity,hostname,username,message\n"
-        "2026-11-16T10:00:00Z,PowerShell C2,Fileless,قرنطینه شد,high,ws-09,reza,Blocked suspicious PS script\n"
+        f"{ts_csv},PowerShell C2,Fileless,قرنطینه شد,high,ws-09,reza,Blocked suspicious PS script\n"
     ).encode("utf-8")
     up_ds = client.post(
         "/api/v1/data-sources/files/import",

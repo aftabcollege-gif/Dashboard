@@ -10,7 +10,7 @@ from app.api.deps import enforce_permission, get_client_ip, get_current_user
 from app.core.audit import record_audit
 from app.core.tenant import get_data_source_for_org, get_dataset_for_org
 from app.database import SessionLocal, get_db
-from app.engines.connectors import validate_readonly_sql
+from app.engines.connectors import sql_dialect_for_source, validate_readonly_sql
 from app.engines.job_runner import create_job, launch_background_job
 from app.engines.security_classifier import THREAT_CATEGORIES
 from app.engines.security_intelligence import (
@@ -1030,13 +1030,7 @@ def create_security_source_connection(
         src = get_data_source_for_org(db, body.data_source_id, user.organization_id)
         enforce_permission(db, user, "data_source", src.id, "view")
         if (body.sql_query or "").strip():
-            st = (src.source_type or "").lower()
-            dialect = (
-                "sqlite" if st == "sqlite"
-                else "postgres" if st == "postgresql"
-                else "mysql" if st in ("mysql", "mariadb")
-                else "duckdb"
-            )
+            dialect = sql_dialect_for_source(src.source_type)
             try:
                 validate_readonly_sql(body.sql_query.strip(), dialect=dialect)
             except Exception as exc:
@@ -1112,13 +1106,7 @@ def update_security_source_connection(
     if body.sql_query is not None:
         if body.sql_query.strip() and conn.source_mode == "online_db" and conn.data_source_id:
             src = get_data_source_for_org(db, conn.data_source_id, user.organization_id)
-            st = (src.source_type or "").lower()
-            dialect = (
-                "sqlite" if st == "sqlite"
-                else "postgres" if st == "postgresql"
-                else "mysql" if st in ("mysql", "mariadb")
-                else "duckdb"
-            )
+            dialect = sql_dialect_for_source(src.source_type)
             try:
                 validate_readonly_sql(body.sql_query.strip(), dialect=dialect)
             except Exception as exc:
