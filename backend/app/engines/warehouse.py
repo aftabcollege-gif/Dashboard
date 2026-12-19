@@ -481,11 +481,24 @@ class AnalyticalWarehouse:
                     )
                     updated = cur.fetchone()[0]
                     inserted = max(0, len(clean_df) - updated)
-                    cur.execute(
-                        f'DELETE FROM "{tname}" WHERE "{pk}" IN (SELECT "{pk}" FROM "{stg_name}")'
-                    )
                     col_list = ", ".join(f'"{c}"' for c, _ in stg_cols)
-                    cur.execute(f'INSERT INTO "{tname}" ({col_list}) SELECT {col_list} FROM "{stg_name}"')
+                    in_tx = False
+                    try:
+                        cur.execute("BEGIN TRANSACTION")
+                        in_tx = True
+                        cur.execute(
+                            f'DELETE FROM "{tname}" WHERE "{pk}" IN (SELECT "{pk}" FROM "{stg_name}")'
+                        )
+                        cur.execute(f'INSERT INTO "{tname}" ({col_list}) SELECT {col_list} FROM "{stg_name}"')
+                        cur.execute("COMMIT")
+                        in_tx = False
+                    except Exception:
+                        if in_tx:
+                            try:
+                                cur.execute("ROLLBACK")
+                            except Exception:
+                                pass
+                        raise
                     cur.execute(f'DROP TABLE IF EXISTS "{stg_name}"')
                 else:
                     cur.execute(f'DROP TABLE IF EXISTS "{tname}"')

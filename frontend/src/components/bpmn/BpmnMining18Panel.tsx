@@ -294,6 +294,85 @@ export default function BpmnMining18Panel() {
 
       {mining && (
         <>
+          {mining.is_stale && (
+            <div className="p-3 rounded-lg border border-amber-500/40 bg-amber-500/10 text-xs flex flex-wrap items-center justify-between gap-2 text-amber-700 dark:text-amber-300">
+              <div className="flex items-center gap-2 font-semibold">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>
+                  {isFa
+                    ? "این اسنپ‌شات قدیمی است؛ پس از آخرین تحلیل، داده‌های منبع یا ETL به‌روزرسانی شده‌اند. برای نتایج دقیق دکمه «اجرای محاسبه» را بزنید."
+                    : "This snapshot is stale because source dataset rows updated after computation."}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => loadAnalysis(selectedProcId, true)}
+                className="px-2.5 py-1 rounded bg-amber-600 text-white text-[11px] font-bold"
+              >
+                {isFa ? "به‌روزرسانی تحلیل" : "Refresh"}
+              </button>
+            </div>
+          )}
+
+          {mining.designed_vs_actual && (
+            <div className="bi-card p-3 space-y-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold">
+                  {isFa ? "مقایسه مدل طراحی‌شده BPMN با اجرای واقعی (Designed vs Actual)" : "Designed BPMN vs Actual Execution"}
+                </span>
+                <span className="text-[11px]" style={{ color: "var(--bi-muted)" }}>
+                  {isFa
+                    ? `نسخه مدل: ${mining.designed_vs_actual.process_version_number ?? "—"} · گام‌های منطبق: ${(mining.designed_vs_actual.matched_steps || []).length}`
+                    : `Version: ${mining.designed_vs_actual.process_version_number ?? "—"} · Matched: ${(mining.designed_vs_actual.matched_steps || []).length}`}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2 text-[11px]">
+                <div className="p-2 rounded border" style={{ borderColor: "var(--bi-border)" }}>
+                  <div className="font-semibold text-emerald-600 mb-1">
+                    {isFa ? `گام‌های منطبق (${(mining.designed_vs_actual.matched_steps || []).length})` : "Matched Steps"}
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {(mining.designed_vs_actual.matched_steps || []).map((ms: any, idx: number) => (
+                      <span key={idx} className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-600 text-[10px]">
+                        {ms.designed_name || ms.actual_step} {ms.stable_step_id ? `(${ms.stable_step_id})` : ""}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+                <div className="p-2 rounded border" style={{ borderColor: "var(--bi-border)" }}>
+                  <div className="font-semibold text-amber-600 mb-1">
+                    {isFa ? `گام‌های طراحی‌شده بدون اجرا (${(mining.designed_vs_actual.skipped_designed_steps || []).length})` : "Skipped Designed Steps"}
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {(mining.designed_vs_actual.skipped_designed_steps || []).map((sk: any, idx: number) => (
+                      <span key={idx} className="px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-600 text-[10px]">
+                        {sk.name || sk.step_name || sk}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+                <div className="p-2 rounded border" style={{ borderColor: "var(--bi-border)" }}>
+                  <div className="font-semibold text-rose-600 mb-1">
+                    {isFa ? `گام‌های واقعی خارج از مدل (${(mining.designed_vs_actual.undesigned_actual_steps || []).length})` : "Undesigned Actual Steps"}
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {(mining.designed_vs_actual.undesigned_actual_steps || []).map((ua: any, idx: number) => (
+                      <span key={idx} className="px-1.5 py-0.5 rounded bg-rose-500/10 text-rose-600 text-[10px]">
+                        {ua.step_name || ua}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              </div>
+              {Array.isArray(mining.designed_vs_actual.mapping_ambiguities) && mining.designed_vs_actual.mapping_ambiguities.length > 0 && (
+                <div className="p-2 rounded border border-amber-500/40 bg-amber-500/10 text-[11px] text-amber-700 dark:text-amber-300">
+                  {isFa ? "ابهام در نگاشت گام به شناسه پایدار:" : "Step Mapping Ambiguities:"}{" "}
+                  {mining.designed_vs_actual.mapping_ambiguities.map((a: any) => a.actual_step || a.name).join("، ")}
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="grid grid-cols-2 md:grid-cols-6 gap-3 text-xs">
             {[
               { label: isFa ? "کل پرونده‌ها" : "Total Cases", val: formatBIValue(totalCases, "number", 0, "", abbreviate) },

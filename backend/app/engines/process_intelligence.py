@@ -17,6 +17,7 @@ from typing import Any, Optional
 
 from sqlalchemy.orm import Session
 
+from app.core.cache import cache_manager
 from app.core.rls_cls import (
     DataSecurityContext,
     apply_cls_and_masking,
@@ -25,6 +26,20 @@ from app.core.rls_cls import (
 )
 from app.core.validation import parse_flexible_date
 from app.engines.bottleneck_rules import load_active_bottleneck_rule, score_steps_with_rule
+from app.engines.process_contract import (
+    DATA_DICTIONARY_VERSION,
+    KPI_FORMULA_VERSION,
+    _detect_jalali_flags,
+    compute_event_object_trace_analytics,
+    norm_py_text,
+    parse_persian_float,
+    sql_norm_col,
+    sql_norm_str,
+    sql_numeric_expr,
+    sql_status_bucket_expr,
+    sql_timestamp_expr,
+    suggest_canonical_mapping,
+)
 from app.engines.warehouse import warehouse
 from app.models.data import Dataset, DatasetField
 from app.models.identity import User
@@ -40,10 +55,14 @@ MAPPING_FIELD_PATTERNS: dict[str, tuple[tuple[str, float], ...]] = {
         ("فرایند", 0.85), ("process", 0.80), ("workflow", 0.80),
     ),
     "case_id": (
-        ("case_id", 0.98), ("request_code", 0.96), ("trace_id", 0.96), ("process_instance", 0.95),
+        ("object_id", 0.99), ("case_id", 0.98), ("request_code", 0.96), ("trace_id", 0.96), ("process_instance", 0.95),
         ("process_instance_id", 0.95), ("ticket_id", 0.90), ("request_id", 0.88), ("order_id", 0.80),
         ("کد درخواست", 0.96), ("شماره درخواست", 0.95), ("شناسه درخواست", 0.95),
         ("شناسه پرونده", 0.96), ("شماره پرونده", 0.94), ("کد پرونده", 0.94), ("کد رهگیری", 0.92),
+    ),
+    "row_id": (
+        ("row_id", 0.98), ("event_id", 0.97), ("log_id", 0.95), ("id", 0.92), ("seq", 0.85),
+        ("ردیف", 0.92), ("شناسه ردیف", 0.96), ("شناسه رویداد", 0.96),
     ),
     "activity": (
         ("step_name", 0.98), ("activity", 0.98), ("activity_name", 0.97), ("task_name", 0.95), ("stage_name", 0.94),
@@ -53,22 +72,25 @@ MAPPING_FIELD_PATTERNS: dict[str, tuple[tuple[str, float], ...]] = {
     ),
     "timestamp": (
         ("event_time", 0.98), ("timestamp", 0.96), ("occurred_at", 0.94), ("step_date", 0.92),
-        ("entered_at", 0.90), ("created_at", 0.85), ("start_time", 0.84), ("date", 0.72),
-        ("تاریخ ورود", 0.90), ("زمان ورود", 0.90), ("تاریخ ثبت", 0.86), ("تاریخ", 0.82), ("زمان", 0.82),
+        ("entered_at", 0.92), ("created_at", 0.85), ("start_time", 0.84), ("date", 0.72),
+        ("تاریخ ورود", 0.92), ("زمان ورود", 0.92), ("تاریخ ثبت", 0.86), ("تاریخ", 0.82), ("زمان", 0.82),
     ),
     "start_time": (
-        ("start_time", 0.98), ("started_at", 0.98), ("begin_time", 0.92), ("زمان شروع", 0.94), ("شروع", 0.90),
+        ("entered_at", 0.99), ("start_time", 0.98), ("started_at", 0.98), ("begin_time", 0.92),
+        ("زمان ورود", 0.98), ("تاریخ ورود", 0.97), ("زمان شروع", 0.94), ("شروع", 0.90),
     ),
     "end_time": (
-        ("end_time", 0.98), ("completed_at", 0.96), ("finished_at", 0.95), ("closed_at", 0.90), ("زمان پایان", 0.94), ("پایان", 0.90),
+        ("exited_at", 0.99), ("end_time", 0.98), ("completed_at", 0.96), ("finished_at", 0.95), ("closed_at", 0.90),
+        ("زمان خروج", 0.98), ("تاریخ خروج", 0.97), ("زمان پایان", 0.94), ("پایان", 0.90),
     ),
     "wait_hours": (
         ("wait_hours", 0.98), ("wait_time", 0.92), ("waiting_hours", 0.92), ("duration_hours", 0.88),
-        ("queue_hours", 0.90), ("زمان انتظار", 0.95), ("مدت انتظار", 0.95), ("میزان انتظار", 0.92), ("تاخیر", 0.84),
+        ("queue_hours", 0.90), ("زمان انتظار", 0.95), ("مدت انتظار", 0.95), ("میزان انتظار", 0.92),
+        ("مدت زمان انتظار واقعی", 0.98), ("مدت زمان انتظار", 0.96), ("تاخیر", 0.84),
     ),
     "sla_hours": (
-        ("sla_hours", 0.98), ("sla_target", 0.92), ("sla_limit", 0.92), ("target_hours", 0.90),
-        ("sla", 0.82), ("سقف مجاز", 0.92), ("مهلت", 0.86),
+        ("standard_time", 0.99), ("sla_hours", 0.98), ("sla_target", 0.92), ("sla_limit", 0.92), ("target_hours", 0.90),
+        ("زمان استاندارد", 0.98), ("مدت زمان استاندارد", 0.98), ("sla", 0.82), ("سقف مجاز", 0.92), ("مهلت", 0.86),
     ),
     "actor": (
         ("assignee_name", 0.99), ("assignee", 0.98), ("actor_name", 0.98), ("actor", 0.97),
@@ -78,9 +100,16 @@ MAPPING_FIELD_PATTERNS: dict[str, tuple[tuple[str, float], ...]] = {
         ("اقدام کننده", 0.93), ("تحویل گیرنده", 0.92), ("مسئول کارتابل", 0.95), ("مسئول", 0.92),
         ("متصدی", 0.88), ("عامل", 0.86), ("نام کاربر", 0.88), ("کاربر", 0.85), ("نام و نام خانوادگی", 0.90),
     ),
+    "org_post": (
+        ("org_post", 0.99), ("assignee_role", 0.98), ("actor_role", 0.96), ("position", 0.92), ("role", 0.86),
+        ("پست سازمانی", 0.98), ("سمت سازمانی", 0.96), ("سمت", 0.92), ("پست", 0.88), ("نقش", 0.86),
+    ),
     "department": (
-        ("department", 0.98), ("unit", 0.88), ("team", 0.86), ("org_unit", 0.92),
-        ("واحد سازمانی", 0.96), ("واحد", 0.95), ("دپارتمان", 0.95), ("بخش", 0.88),
+        ("office_name", 0.99), ("department", 0.98), ("unit", 0.88), ("team", 0.86), ("org_unit", 0.92),
+        ("نام دفتر", 0.98), ("دفتر", 0.94), ("واحد سازمانی", 0.96), ("واحد", 0.95), ("دپارتمان", 0.95), ("بخش", 0.88),
+    ),
+    "deputy_name": (
+        ("deputy_name", 0.99), ("deputy", 0.96), ("نام معاونت", 0.98), ("معاونت", 0.95),
     ),
     "status": (
         ("status", 0.98), ("state", 0.88), ("outcome", 0.84), ("وضعیت درخواست", 0.96), ("وضعیت", 0.95),
@@ -114,41 +143,23 @@ def _norm_text(val: Any) -> str:
 
 def _norm_row_val(val: Any) -> str:
     """Normalizes row data value to match SQL LOWER(_sql_norm_col) without altering punctuation like hyphens."""
-    s = str(val or "").strip().lower()
-    for a, b in (
-        ("ي", "ی"),
-        ("ى", "ی"),
-        ("ك", "ک"),
-        ("\u200c", " "),
-        ("\u200f", ""),
-    ):
-        s = s.replace(a, b)
-    return s.strip()
+    return norm_py_text(val).lower()
 
 
 def _sql_norm_str(col_expr: str) -> str:
-    return (
-        f"TRIM(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(CAST({col_expr} AS VARCHAR), ''), "
-        f"'ي', 'ی'), 'ى', 'ی'), 'ك', 'ک'), CHR(8204), ' '))"
-    )
+    return sql_norm_str(col_expr)
 
 
 def _sql_norm_col(col_name: str) -> str:
-    return _sql_norm_str(f'"{col_name}"')
+    return sql_norm_col(col_name)
 
 
-def _sql_ts_expr(col_name: str) -> str:
-    norm_s = f"TRANSLATE(CAST(\"{col_name}\" AS VARCHAR), '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789')"
-    return (
-        f'COALESCE(TRY_CAST("{col_name}" AS TIMESTAMP), '
-        f"TRY_CAST(REPLACE({norm_s}, '/', '-') AS TIMESTAMP))"
-    )
+def _sql_ts_expr(col_name: str, col_type: Optional[str] = None, *, check_jalali: bool = True) -> str:
+    return sql_timestamp_expr(col_name, col_type, check_jalali=check_jalali)
 
 
-def _sql_num_expr(col_name: str) -> str:
-    digits = f"TRANSLATE(CAST(\"{col_name}\" AS VARCHAR), '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789')"
-    cleaned = f"REPLACE(REPLACE(REPLACE(TRIM({digits}), '٫', '.'), '٬', ''), ',', '')"
-    return f"TRY_CAST(NULLIF({cleaned}, '') AS DOUBLE)"
+def _sql_num_expr(col_name: str, col_type: Optional[str] = None) -> str:
+    return sql_numeric_expr(col_name, col_type)
 
 
 def _parse_ts(val: Any) -> Optional[datetime]:
@@ -185,15 +196,7 @@ def _parse_ts(val: Any) -> Optional[datetime]:
 
 
 def _to_float(val: Any) -> Optional[float]:
-    if val is None or val == "":
-        return None
-    try:
-        import math
-
-        f = float(val)
-        return None if (math.isnan(f) or math.isinf(f)) else f
-    except Exception:
-        return None
+    return parse_persian_float(val)
 
 
 def _fetch_process_rows(
@@ -284,7 +287,7 @@ def infer_event_log_mapping(
     ds: Dataset,
     user: User,
 ) -> dict[str, Any]:
-    """Infer Event Log columns (Process Name, Case ID, Activity, Timestamp, Actor, etc.) cleanly."""
+    """Infer Event Log columns (Process Name, Object/Case ID, Row ID, Activity, Timestamps, Org Hierarchy, etc.)."""
     sec_ctx = build_data_security_context(db, user, ds.id)
     vis_cols = _visible_field_names(db, ds, sec_ctx)
     vis_names = {c["field_name"] for c in vis_cols}
@@ -293,24 +296,26 @@ def infer_event_log_mapping(
     confidences: dict[str, float] = {k: 0.0 for k in MAPPING_FIELD_PATTERNS}
     used_cols: set[str] = set()
 
-    # Order roles cleanly so process_name & activity & actor never collide
     role_order = (
         "process_name",
         "activity",
         "case_id",
+        "row_id",
         "actor",
+        "org_post",
+        "department",
+        "deputy_name",
         "timestamp",
         "start_time",
         "end_time",
         "wait_hours",
         "sla_hours",
-        "department",
         "status",
         "priority",
         "rework_flag",
     )
     proc_exclude_toks = ("step", "stage", "activity", "task", "node", "گام", "مرحله", "فعالیت", "کد", "شناسه", "id", "code", "مدت", "زمان", "تاریخ", "wait", "sla", "time")
-    actor_exclude_toks = ("فرایند", "فرآیند", "گام", "مرحله", "واحد", "بخش", "دپارتمان", "شرکت")
+    actor_exclude_toks = ("فرایند", "فرآیند", "گام", "مرحله", "واحد", "بخش", "دپارتمان", "شرکت", "پست", "سمت", "دفتر", "معاونت")
 
     for role in role_order:
         patterns = MAPPING_FIELD_PATTERNS[role]
@@ -343,7 +348,7 @@ def infer_event_log_mapping(
         if best_col:
             suggested[role] = best_col
             confidences[role] = best_score
-            if role in ("process_name", "case_id", "activity", "actor", "start_time", "end_time"):
+            if role in ("process_name", "case_id", "row_id", "activity", "actor", "org_post", "department", "deputy_name", "start_time", "end_time"):
                 used_cols.add(best_col)
 
     saved = (
@@ -354,11 +359,22 @@ def infer_event_log_mapping(
         )
         .first()
     )
-    eff_mapping = dict(suggested)
+    eff_mapping: dict[str, Any] = dict(suggested)
     ref_seq: list[str] = []
     user_confirmed = False
+    mapping_options: dict[str, Any] = {
+        "wait_unit": "hours",
+        "standard_unit": "hours",
+        "display_unit": "hours",
+        "finished_status_values": [],
+        "pending_status_values": [],
+    }
     if saved:
-        for role, colname in (saved.mapping_json or {}).items():
+        raw_saved = dict(saved.mapping_json or {})
+        for opt_k in list(mapping_options.keys()):
+            if opt_k in raw_saved and raw_saved[opt_k] is not None:
+                mapping_options[opt_k] = raw_saved[opt_k]
+        for role, colname in raw_saved.items():
             if role in eff_mapping and (colname is None or colname in vis_names):
                 eff_mapping[role] = colname
                 if colname:
@@ -370,6 +386,10 @@ def infer_event_log_mapping(
         eff_mapping["timestamp"] = eff_mapping["start_time"]
         confidences["timestamp"] = max(confidences.get("timestamp", 0.0), confidences.get("start_time", 0.0))
 
+    # Build canonical 14-field contract suggestion & diagnostics
+    canon_existing = _pi_mapping_to_contract_cfg(eff_mapping, vis_names, sec_ctx, mapping_options)
+    canon_sugg = suggest_canonical_mapping(vis_cols, existing_mapping=canon_existing, user_confirmed=user_confirmed)
+
     req_roles = ("case_id", "activity", "timestamp")
     missing_req = [r for r in req_roles if not eff_mapping.get(r)]
     low_conf = [r for r in req_roles if eff_mapping.get(r) and confidences.get(r, 0.0) < 0.75]
@@ -377,14 +397,65 @@ def infer_event_log_mapping(
     return {
         "dataset_id": ds.id,
         "dataset_name": ds.name,
-        "mapping": eff_mapping,
+        "data_dictionary_version": DATA_DICTIONARY_VERSION,
+        "mapping": {**eff_mapping, **mapping_options},
+        "canonical_mapping": canon_sugg["mapping"],
+        "candidates": canon_sugg["candidates"],
+        "conflicts": canon_sugg["conflicts"],
+        "warnings": canon_sugg["warnings"],
         "confidences": confidences,
         "reference_sequence": ref_seq,
         "user_confirmed": user_confirmed,
+        "requires_confirmation": canon_sugg["requires_confirmation"],
         "needs_confirmation": (not user_confirmed) and (bool(missing_req) or bool(low_conf) or any(confidences.get(r, 0.0) < 0.90 for r in req_roles)),
         "missing_required_roles": missing_req,
         "low_confidence_roles": low_conf,
         "available_columns": vis_cols,
+        "mapping_updated_at": saved.updated_at.isoformat() if (saved and saved.updated_at) else None,
+    }
+
+
+def _pi_mapping_to_contract_cfg(
+    mapping: dict[str, Any],
+    vis_set: set[str],
+    sec_ctx: DataSecurityContext,
+    extra_opts: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    denied = set(sec_ctx.hidden_columns or set())
+
+    def _safe(col_name: Any) -> Optional[str]:
+        if not col_name or not isinstance(col_name, str):
+            return None
+        if col_name in denied or col_name not in vis_set:
+            return None
+        return col_name
+
+    opts = extra_opts or {}
+    std_col = _safe(mapping.get("sla_hours") or mapping.get("standard_time_field") or mapping.get("sla_field"))
+    post_col = _safe(mapping.get("org_post") or mapping.get("org_post_field") or mapping.get("assignee_role_field"))
+    off_col = _safe(mapping.get("department") or mapping.get("office_field") or mapping.get("department_field"))
+    return {
+        "process_field": _safe(mapping.get("process_name") or mapping.get("process_field")),
+        "request_id_field": _safe(mapping.get("case_id") or mapping.get("request_id_field")),
+        "row_id_field": _safe(mapping.get("row_id") or mapping.get("row_id_field")),
+        "step_field": _safe(mapping.get("activity") or mapping.get("step_field")),
+        "entered_at_field": _safe(mapping.get("start_time") or mapping.get("timestamp") or mapping.get("entered_at_field")),
+        "exited_at_field": _safe(mapping.get("end_time") or mapping.get("exited_at_field")),
+        "wait_field": _safe(mapping.get("wait_hours") or mapping.get("wait_field")),
+        "standard_time_field": std_col,
+        "sla_field": std_col,
+        "status_field": _safe(mapping.get("status") or mapping.get("status_field")),
+        "assignee_field": _safe(mapping.get("actor") or mapping.get("assignee_field")),
+        "org_post_field": post_col,
+        "assignee_role_field": post_col,
+        "office_field": off_col,
+        "department_field": off_col,
+        "deputy_field": _safe(mapping.get("deputy_name") or mapping.get("deputy_field")),
+        "wait_unit": str(mapping.get("wait_unit") or opts.get("wait_unit") or "hours"),
+        "standard_unit": str(mapping.get("standard_unit") or opts.get("standard_unit") or mapping.get("wait_unit") or "hours"),
+        "display_unit": str(mapping.get("display_unit") or opts.get("display_unit") or "hours"),
+        "finished_status_values": list(mapping.get("finished_status_values") or opts.get("finished_status_values") or []),
+        "pending_status_values": list(mapping.get("pending_status_values") or opts.get("pending_status_values") or []),
     }
 
 
@@ -392,21 +463,52 @@ def save_event_log_mapping(
     db: Session,
     ds: Dataset,
     user: User,
-    mapping: dict[str, Optional[str]],
+    mapping: dict[str, Any],
     reference_sequence: Optional[list[str]] = None,
     confirmed: bool = True,
 ) -> dict[str, Any]:
     sec_ctx = build_data_security_context(db, user, ds.id)
     vis_names = {c["field_name"] for c in _visible_field_names(db, ds, sec_ctx)}
-    cleaned: dict[str, Optional[str]] = {}
+    cleaned: dict[str, Any] = {}
+    # Allow both legacy role names and canonical contract aliases (resolved into legacy keys + option keys)
+    canon_to_legacy = {
+        "process_field": "process_name",
+        "request_id_field": "case_id",
+        "row_id_field": "row_id",
+        "step_field": "activity",
+        "entered_at_field": "start_time",
+        "exited_at_field": "end_time",
+        "wait_field": "wait_hours",
+        "standard_time_field": "sla_hours",
+        "sla_field": "sla_hours",
+        "status_field": "status",
+        "assignee_field": "actor",
+        "org_post_field": "org_post",
+        "assignee_role_field": "org_post",
+        "office_field": "department",
+        "department_field": "department",
+        "deputy_field": "deputy_name",
+    }
+    normalized_in: dict[str, Any] = dict(mapping or {})
+    for ck, lk in canon_to_legacy.items():
+        if ck in normalized_in and not normalized_in.get(lk):
+            normalized_in[lk] = normalized_in[ck]
+
     for role in MAPPING_FIELD_PATTERNS:
-        val = mapping.get(role)
+        val = normalized_in.get(role)
         if val:
-            if val not in vis_names:
+            if val not in vis_names or val in sec_ctx.hidden_columns:
                 raise ValueError(f"ستون '{val}' در داده‌های قابل دسترس یافت نشد یا توسط CLS مخفی است")
             cleaned[role] = val
         else:
             cleaned[role] = None
+
+    for opt_k in ("wait_unit", "standard_unit", "display_unit"):
+        if opt_k in normalized_in and normalized_in[opt_k] in ("seconds", "minutes", "hours", "days"):
+            cleaned[opt_k] = str(normalized_in[opt_k])
+    for list_k in ("finished_status_values", "pending_status_values"):
+        if list_k in normalized_in and isinstance(normalized_in[list_k], list):
+            cleaned[list_k] = [str(x).strip() for x in normalized_in[list_k] if str(x).strip()]
 
     row = (
         db.query(ProcessDatasetMapping)
@@ -427,10 +529,11 @@ def save_event_log_mapping(
     if reference_sequence is not None:
         row.reference_sequence_json = [str(s).strip() for s in reference_sequence if str(s).strip()]
     row.user_confirmed = bool(confirmed)
-    row.confidence_json = {k: (1.0 if v else 0.0) for k, v in cleaned.items()}
+    row.confidence_json = {k: (1.0 if v else 0.0) for k, v in cleaned.items() if k in MAPPING_FIELD_PATTERNS}
     row.confirmed_by = user.id if confirmed else None
     row.confirmed_at = now if confirmed else None
     db.commit()
+    cache_manager.invalidate_dataset(ds.id)
     return infer_event_log_mapping(db, ds, user)
 
 
@@ -453,18 +556,24 @@ def _build_process_filtered_sql_base(
 
     where_clauses: list[str] = []
     params: list[Any] = list(sub_params)
+    col_t_map = {str(m.get("column_name")): str(m.get("column_type") or "") for m in cols_meta if m.get("column_name")}
     ts_col = mapping.get("timestamp") or mapping.get("start_time")
     if ts_col and ts_col in vis_set:
-        ts_sql = _sql_ts_expr(ts_col)
+        ts_sql = _sql_ts_expr(ts_col, col_t_map.get(ts_col))
         if date_start:
-            where_clauses.append(f"{ts_sql} >= TRY_CAST(? AS TIMESTAMP)")
-            params.append(date_start)
+            dt_s = parse_flexible_date(date_start)
+            where_clauses.append(f"{ts_sql} >= TRY_CAST(? AS TIMESTAMPTZ)")
+            params.append(dt_s.isoformat() if dt_s is not None else date_start)
         if date_end:
-            where_clauses.append(f"{ts_sql} <= TRY_CAST(? AS TIMESTAMP)")
-            params.append(date_end)
+            dt_e = parse_flexible_date(date_end)
+            if dt_e is not None and ":" not in str(date_end) and dt_e.hour == 0 and dt_e.minute == 0 and dt_e.second == 0:
+                dt_e = dt_e.replace(hour=23, minute=59, second=59, microsecond=999999)
+            where_clauses.append(f"{ts_sql} <= TRY_CAST(? AS TIMESTAMPTZ)")
+            params.append(dt_e.isoformat() if dt_e is not None else date_end)
 
+    masked_set = set((sec_ctx.masked_columns or {}).keys())
     for fk, fv in (filters or {}).items():
-        if fk in vis_set and fv is not None and fv != "":
+        if fk in vis_set and fk not in masked_set and fv is not None and fv != "":
             where_clauses.append(f'CAST("{fk}" AS VARCHAR) = ?')
             params.append(str(fv))
 
@@ -485,6 +594,23 @@ def _build_process_filtered_sql_base(
     return base_all_cte, params, base_cte, proc_params, vis_cols, sec_ctx
 
 
+def _sanitize_mapping_override(mapping: dict[str, Any], override: Optional[dict[str, Any]], vis_set: set[str], sec_ctx: DataSecurityContext) -> dict[str, Any]:
+    out = dict(mapping)
+    if not override:
+        return out
+    denied = set(sec_ctx.hidden_columns or set())
+    for k, v in override.items():
+        if k not in out and k not in ("wait_unit", "standard_unit", "display_unit", "finished_status_values", "pending_status_values"):
+            continue
+        if k in ("wait_unit", "standard_unit", "display_unit", "finished_status_values", "pending_status_values"):
+            out[k] = v
+        elif v is None or (isinstance(v, str) and v in vis_set and v not in denied):
+            out[k] = v
+        else:
+            out[k] = None
+    return out
+
+
 def discover_dataset_processes(
     db: Session,
     ds: Dataset,
@@ -497,11 +623,9 @@ def discover_dataset_processes(
 ) -> dict[str, Any]:
     """Discovers all processes (`نام فرآیند`) across 100% of rows via DuckDB SQL."""
     inferred = infer_event_log_mapping(db, ds, user)
-    mapping = dict(inferred["mapping"])
-    if mapping_override:
-        for k, v in mapping_override.items():
-            if k in mapping:
-                mapping[k] = v
+    sec_pre = build_data_security_context(db, user, ds.id)
+    vis_pre = {c["field_name"] for c in (inferred.get("available_columns") or [])}
+    mapping = _sanitize_mapping_override(inferred["mapping"], mapping_override, vis_pre, sec_pre)
 
     base_all_cte, all_params, _, _, vis_cols, _ = _build_process_filtered_sql_base(
         db, ds, user, mapping, date_start=date_start, date_end=date_end, filters=filters
@@ -707,11 +831,68 @@ def _step_summary_only_analysis(
         else None
     )
 
+    contract_only = compute_event_object_trace_analytics(
+        f"{base_cte}, _proc_base AS (SELECT * FROM _p)",
+        proc_params,
+        _pi_mapping_to_contract_cfg(mapping, vis_set, sec_ctx),
+        active_process=active_process,
+        eff_ctx=sec_ctx,
+    )
+    step_c_map = {s["step_name"]: s for s in (contract_only.get("step_metrics") or [])}
+    for b in bottlenecks:
+        cm = step_c_map.get(b["activity"])
+        if cm:
+            b["median_wait_hours"] = cm.get("median_wait")
+            b["p90_wait_hours"] = cm.get("p90_wait")
+            b["p95_wait_hours"] = cm.get("p95_wait")
+            b["sum_wait_hours"] = cm.get("sum_wait")
+            b["sla_hours"] = cm.get("standard_avg")
+            b["object_metrics"] = cm.get("object_metrics")
+            b["episodic_spike_ratio"] = cm.get("episodic_spike_ratio")
+            b["top_assignee_share"] = cm.get("top_assignee_share")
+            b["assignee_wait_dispersion"] = cm.get("assignee_wait_dispersion")
+    active_rule = load_active_bottleneck_rule(
+        db, organization_id=ds.organization_id, dataset_id=ds.id, process_name=active_process
+    )
+    if bottlenecks:
+        proxy_steps = [
+            {
+                "step_name": b["activity"],
+                "avg_wait_hours": b.get("avg_wait_hours") or 0.0,
+                "p90_wait_hours": b.get("p90_wait_hours") or b.get("avg_wait_hours") or 0.0,
+                "max_wait_hours": b.get("max_wait_hours") or 0.0,
+                "sum_wait_hours": b.get("sum_wait_hours") or 0.0,
+                "pending_count": b.get("event_count") or 0,
+                "total_count": b.get("event_count") or 0,
+                "overdue_count": 0,
+                "sla_hours": b.get("sla_hours"),
+                "sla_breach_pct": b.get("sla_breach_pct"),
+                "rework_rate": 0.0,
+                "episodic_spike_ratio": b.get("episodic_spike_ratio") or 1.0,
+                "top_assignee_share": b.get("top_assignee_share") or 0.0,
+                "assignee_wait_dispersion": b.get("assignee_wait_dispersion") or 1.0,
+            }
+            for b in bottlenecks
+        ]
+        score_steps_with_rule(proxy_steps, rule=active_rule)
+        for b, ps in zip(bottlenecks, proxy_steps):
+            b["bottleneck_categories"] = ps.get("bottleneck_categories")
+            b["dominant_category"] = ps.get("dominant_category")
+            b["dominant_category_fa"] = ps.get("dominant_category_fa")
+            b["bottleneck_reasons_fa"] = ps.get("bottleneck_reasons_fa")
+            if active_rule:
+                b["composite_bottleneck_score"] = ps["bottleneck_score"]
+                b["is_bottleneck"] = ps["is_bottleneck"]
+                b["matched_rule"] = ps["matched_rule"]
+                b["severity"] = ps["severity"]
+
     return {
         "status": "ok",
         "trace_mode": "step_summary_only",
         "dataset_id": ds.id,
         "dataset_name": ds.name,
+        "data_version": ds.data_version,
+        "contract_version": {"data_dictionary": DATA_DICTIONARY_VERSION, "kpi_formula": KPI_FORMULA_VERSION},
         "active_process": active_process,
         "processes": processes,
         "mapping_info": {**inferred, "effective_mapping": mapping, "reference_sequence": []},
@@ -737,6 +918,8 @@ def _step_summary_only_analysis(
             "sla_breach_cases": sum(_safe_int(r.get("sla_breaches")) for r in rows),
             "sla_breach_rate_pct": None,
         },
+        "overall_metrics": contract_only.get("overall_metrics") or {},
+        "ordering_report": contract_only.get("ordering_report") or {},
         "data_quality": {
             "missing_case_or_activity_events": 0,
             "missing_timestamp_events": total_matching,
@@ -745,11 +928,13 @@ def _step_summary_only_analysis(
             "warnings_fa": [
                 "ستون شناسه پرونده (Case ID) برای این مجموعه داده نگاشت نشده است؛ تحلیل گلوگاه گام‌ها و کارتابل افراد برای ۱۰۰٪ رکوردها بدون بازسازی مسیر انجام شد."
             ],
+            **(contract_only.get("data_quality") or {}),
         },
         "process_graph": {"nodes": bottlenecks, "edges": edges},
         "variants": [],
         "bottlenecks": bottlenecks,
         "assignees_by_step": assignees_by_step,
+        "organizational_analytics": contract_only.get("organizational_analytics") or {},
         "hypotheses": [],
         "cases_preview": [],
     }
@@ -768,21 +953,17 @@ def analyze_process_intelligence(
     process_name: Optional[str] = None,
 ) -> dict[str, Any]:
     """
-    Full Process Mining analysis running directly inside DuckDB SQL across 100% of matching rows (400k+ rows):
+    Full Process Mining analysis running directly inside DuckDB SQL across 100% of matching rows (400k–1M+ rows):
     - Multi-process discovery & filtering (`process_name` / `نام فرآیند`)
-    - Trace reconstruction per case_id (or process::case_id across mixed processes)
-    - Process graph (nodes + transitions) + per-step cartable assignees
-    - Variants & deviations, rework, self-loops & reference-based skips
-    - Wait / Processing / Cycle / Lead Time with explicit basis & quality warnings
-    - SLA breach rates & multi-factor composite bottleneck scoring
-    - Statistical correlation-labeled hypotheses ("عامل مرتبط / فرضیه")
+    - Trace reconstruction per object_id/case_id (or process::case_id across mixed processes)
+    - Unified Event-based & Object-based KPIs, strict FPY, ordering validation, 14-check Data Quality
+    - Preserved self-loops & backward transitions + 6-category bottleneck scoring + 4-level CLS-safe Org analytics
+    - Statistical correlation-labeled hypotheses ("عامل مرتبط / فرضیه") + SmartCache invalidation
     """
     inferred = infer_event_log_mapping(db, ds, user)
-    mapping = dict(inferred["mapping"])
-    if mapping_override:
-        for k, v in mapping_override.items():
-            if k in mapping:
-                mapping[k] = v
+    sec_pre = build_data_security_context(db, user, ds.id)
+    vis_pre = {c["field_name"] for c in (inferred.get("available_columns") or [])}
+    mapping = _sanitize_mapping_override(inferred["mapping"], mapping_override, vis_pre, sec_pre)
 
     ref_seq = list(reference_sequence_override) if reference_sequence_override is not None else list(inferred["reference_sequence"])
 
@@ -794,11 +975,36 @@ def analyze_process_intelligence(
             "error_fa": "برای تحلیل فرآیند، حداقل ستون گام / فعالیت (Activity) لازم است.",
         }
 
+    active_process_req = None if (not process_name or process_name == "__ALL__") else str(process_name).strip()
+    active_rule = load_active_bottleneck_rule(
+        db, organization_id=ds.organization_id, dataset_id=ds.id, process_name=active_process_req
+    )
+    pi_cache_key = cache_manager.build_key(
+        organization_id=user.organization_id,
+        dataset_id=ds.id,
+        data_version=ds.data_version,
+        query_hash=cache_manager.hash_dict({
+            "kind": "pi_analyze_v2",
+            "mapping_updated_at": inferred.get("mapping_updated_at"),
+            "mapping_override": mapping_override,
+            "ref_seq": ref_seq,
+            "process_name": active_process_req,
+            "rule": f"{active_rule.id}:{active_rule.updated_at}" if active_rule else None,
+        }),
+        filter_hash=cache_manager.hash_dict({"date_start": date_start, "date_end": date_end, "filters": filters}),
+        permission_hash=sec_pre.context_hash,
+    )
+    cached_pi = cache_manager.get(pi_cache_key)
+    if cached_pi is not None:
+        return {**cached_pi, "cache_hit": True}
+
     base_all_cte, all_params, base_cte, proc_params, vis_cols, sec_ctx = _build_process_filtered_sql_base(
         db, ds, user, mapping,
         date_start=date_start, date_end=date_end, filters=filters, process_name=process_name,
     )
     vis_set = set(vis_cols)
+    cols_meta_pi = warehouse.describe_table(ds.warehouse_table)
+    col_t_map = {str(m.get("column_name")): str(m.get("column_type") or "") for m in cols_meta_pi if m.get("column_name")}
 
     # Discover processes across _p_all
     proc_col = mapping.get("process_name") if mapping.get("process_name") in vis_set else None
@@ -810,7 +1016,7 @@ def analyze_process_intelligence(
         na_sql = _sql_norm_col(act_col)
         nc_sql = _sql_norm_col(case_col) if case_col else ""
         c_cnt = f"COUNT(DISTINCT NULLIF({nc_sql}, ''))" if case_col else "COUNT(*)"
-        w_avg = f"ROUND(AVG({_sql_num_expr(wait_col)}), 2)" if wait_col else "NULL"
+        w_avg = f"ROUND(AVG({_sql_num_expr(wait_col, col_t_map.get(wait_col))}), 2)" if wait_col else "NULL"
         pr_res = warehouse.execute_query(
             f"WITH {base_all_cte} "
             f"SELECT {np_sql} AS process_name, COUNT(*) AS event_count, {c_cnt} AS case_count, "
@@ -831,7 +1037,7 @@ def analyze_process_intelligence(
             if str(r.get("process_name") or "").strip()
         ]
 
-    active_process = None if (not process_name or process_name == "__ALL__") else str(process_name).strip()
+    active_process = active_process_req
 
     cnt_res = warehouse.execute_query(f"WITH {base_cte} SELECT COUNT(*) AS cnt FROM _p", proc_params)
     total_matching = _safe_int(cnt_res["rows"][0]["cnt"]) if cnt_res["rows"] else 0
@@ -847,10 +1053,12 @@ def analyze_process_intelligence(
 
     # If case_id column does not exist, still deliver 100%-row SQL Step & Cartable intelligence
     if not case_col:
-        return _step_summary_only_analysis(
+        step_only_res = _step_summary_only_analysis(
             db, ds, inferred, mapping, base_cte, proc_params, vis_cols, sec_ctx,
             processes, active_process, total_matching,
         )
+        cache_manager.set(pi_cache_key, step_only_res)
+        return step_only_res
 
     ts_col = mapping.get("timestamp") if mapping.get("timestamp") in vis_set else None
     start_col = mapping.get("start_time") if mapping.get("start_time") in vis_set else None
@@ -862,11 +1070,10 @@ def analyze_process_intelligence(
     prio_col = mapping.get("priority") if mapping.get("priority") in vis_set else None
     rework_col = mapping.get("rework_flag") if mapping.get("rework_flag") in vis_set else None
 
-    ts_expr = _sql_ts_expr(ts_col) if ts_col else "CAST(NULL AS TIMESTAMP)"
-    st_expr = _sql_ts_expr(start_col) if start_col else ts_expr
-    en_expr = _sql_ts_expr(end_col) if end_col else "CAST(NULL AS TIMESTAMP)"
-    eff_ts_expr = f"COALESCE({ts_expr}, {st_expr}, {en_expr})"
-    end_eff_expr = f"COALESCE({en_expr}, {eff_ts_expr})"
+    jf_pi = _detect_jalali_flags(f"{base_cte}, _proc_base AS (SELECT * FROM _p)", proc_params, [ts_col, start_col, end_col], col_t_map)
+    ts_expr = _sql_ts_expr(ts_col, col_t_map.get(ts_col), check_jalali=jf_pi.get(ts_col, False)) if ts_col else "CAST(NULL AS TIMESTAMPTZ)"
+    st_expr = _sql_ts_expr(start_col, col_t_map.get(start_col), check_jalali=jf_pi.get(start_col, False)) if start_col else "ts_parsed"
+    en_expr = _sql_ts_expr(end_col, col_t_map.get(end_col), check_jalali=jf_pi.get(end_col, False)) if end_col else "CAST(NULL AS TIMESTAMPTZ)"
 
     # Partition case_id cleanly by process_name when multiple processes are analyzed simultaneously
     raw_cid_expr = _sql_norm_col(case_col)
@@ -881,8 +1088,8 @@ def analyze_process_intelligence(
         cid_expr = raw_cid_expr
 
     act_expr = _sql_norm_col(act_col)
-    wait_explicit_expr = _sql_num_expr(wait_col) if wait_col else "CAST(NULL AS DOUBLE)"
-    sla_val_expr = _sql_num_expr(sla_col) if sla_col else "CAST(NULL AS DOUBLE)"
+    wait_explicit_expr = _sql_num_expr(wait_col, col_t_map.get(wait_col)) if wait_col else "CAST(NULL AS DOUBLE)"
+    sla_val_expr = _sql_num_expr(sla_col, col_t_map.get(sla_col)) if sla_col else "CAST(NULL AS DOUBLE)"
     actor_raw_col = f'CAST("{actor_col}" AS VARCHAR)' if actor_col else "''"
     dept_expr = _sql_norm_col(dept_col) if dept_col else "''"
     status_expr = f'LOWER(TRIM(COALESCE(CAST("{status_col}" AS VARCHAR), \'\')))' if status_col else "''"
@@ -893,18 +1100,27 @@ def analyze_process_intelligence(
         else "FALSE"
     )
 
-    order_key = f"COALESCE(eff_ts, TIMESTAMP '9999-12-31 00:00:00'), __pi_seq_idx"
+    order_key = "COALESCE(eff_ts, TIMESTAMPTZ '9999-12-31 00:00:00Z'), __pi_seq_idx"
 
-    # Build unified SQL CTE pipeline operating on 100% of rows in DuckDB
+    # Build unified SQL CTE pipeline operating on 100% of rows in DuckDB (parse timestamps ONCE!)
     events_ctes = (
         f"{base_cte}, "
-        f"_ev_raw AS ("
+        f"_ev_ts AS ("
         f"  SELECT __pi_seq_idx, {raw_cid_expr} AS raw_case_id, {cid_expr} AS cid, {act_expr} AS act, "
-        f"  {eff_ts_expr} AS eff_ts, {st_expr} AS start_dt, {en_expr} AS end_dt, {end_eff_expr} AS end_eff_ts, "
+        f"  {ts_expr} AS ts_parsed, "
+        + (f"  {st_expr} AS st_parsed, " if start_col else "")
+        + f"  {en_expr} AS en_parsed, "
         f"  {wait_explicit_expr} AS wait_explicit, {sla_val_expr} AS sla_val, "
         f"  {actor_raw_col} AS raw_actor, {dept_expr} AS department, {status_expr} AS status_low, "
         f"  {prio_expr} AS priority, {rework_bool_expr} AS rework_flag "
         f"  FROM _p"
+        f"), "
+        f"_ev_raw AS ("
+        f"  SELECT __pi_seq_idx, raw_case_id, cid, act, "
+        + ("  COALESCE(ts_parsed, st_parsed, en_parsed) AS eff_ts, st_parsed AS start_dt, " if start_col else "  COALESCE(ts_parsed, en_parsed) AS eff_ts, ts_parsed AS start_dt, ")
+        + f"  en_parsed AS end_dt, COALESCE(en_parsed, ts_parsed" + (", st_parsed" if start_col else "") + f") AS end_eff_ts, "
+        f"  wait_explicit, sla_val, raw_actor, department, status_low, priority, rework_flag "
+        f"  FROM _ev_ts"
         f"), "
         f"_ev_valid AS ("
         f"  SELECT *, "
@@ -1327,11 +1543,108 @@ def analyze_process_intelligence(
     sla_eval_cases = _safe_int(cs.get("sla_evaluated_cases"))
     sla_br_cases = _safe_int(cs.get("sla_breach_cases"))
 
-    return {
+    contract_cfg = _pi_mapping_to_contract_cfg(mapping, vis_set, sec_ctx)
+    contract_ana = compute_event_object_trace_analytics(
+        f"{base_cte}, _proc_base AS (SELECT * FROM _p)",
+        proc_params,
+        contract_cfg,
+        active_process=active_process,
+        eff_ctx=sec_ctx,
+        wait_unit=contract_cfg["wait_unit"],
+        standard_unit=contract_cfg["standard_unit"],
+        display_unit=contract_cfg["display_unit"],
+        designed_steps=ref_seq or None,
+        cols_meta=cols_meta_pi,
+    )
+    step_c_map = {s["step_name"]: s for s in (contract_ana.get("step_metrics") or [])}
+    for b in bottlenecks:
+        cm = step_c_map.get(b["activity"])
+        if cm:
+            b["event_count"] = cm.get("event_count", b["event_count"])
+            b["finished_events_count"] = cm.get("finished_events_count", 0)
+            b["in_progress_events_count"] = cm.get("in_progress_events_count", 0)
+            b["unknown_status_events_count"] = cm.get("unknown_status_events_count", 0)
+            if cm.get("avg_wait") is not None:
+                b["avg_wait_hours"] = cm.get("avg_wait")
+            b["median_wait_hours"] = cm.get("median_wait")
+            b["p90_wait_hours"] = cm.get("p90_wait")
+            b["p95_wait_hours"] = cm.get("p95_wait")
+            b["max_wait_hours"] = cm.get("max_wait", b.get("max_wait_hours"))
+            b["sum_wait_hours"] = cm.get("sum_wait")
+            b["sla_hours"] = cm.get("standard_avg")
+            b["standard_eval_count"] = cm.get("standard_eval_count", 0)
+            b["overdue_count"] = cm.get("out_of_standard_count", 0)
+            b["sla_breach_pct"] = cm.get("out_of_standard_pct")
+            b["deviation_from_standard"] = cm.get("deviation_from_standard")
+            b["deviation_pct"] = cm.get("deviation_pct")
+            b["flow_share_pct"] = cm.get("flow_share_pct")
+            b["revisit_objects_count"] = cm.get("revisit_objects_count", 0)
+            b["rework_events_count"] = cm.get("rework_events_count", b.get("rework_events", 0))
+            b["object_metrics"] = cm.get("object_metrics")
+            b["episodic_spike_ratio"] = cm.get("episodic_spike_ratio")
+            b["top_assignee_share"] = cm.get("top_assignee_share")
+            b["assignee_wait_dispersion"] = cm.get("assignee_wait_dispersion")
+    c_trans_map = {(t["from_step"], t["to_step"]): t for t in (contract_ana.get("transitions") or [])}
+    for pe in process_edges:
+        ct = c_trans_map.get((pe["source"], pe["target"]))
+        if ct:
+            pe["from"] = ct["from_step"]
+            pe["to"] = ct["to_step"]
+            pe["count"] = ct.get("count", pe["transition_count"])
+            pe["is_backward"] = bool(ct.get("is_backward"))
+            pe["is_self_loop"] = bool(ct.get("is_self_loop"))
+            pe["share_pct"] = ct.get("share_pct")
+            pe["transition_type"] = ct.get("transition_type", "normal")
+            pe["distinct_objects"] = ct.get("distinct_objects", pe.get("case_count"))
+        else:
+            pe["from"] = pe["source"]
+            pe["to"] = pe["target"]
+            pe["count"] = pe["transition_count"]
+            pe["is_backward"] = False
+            pe["is_self_loop"] = pe["source"] == pe["target"]
+            pe["share_pct"] = None
+            pe["transition_type"] = "self_loop" if pe["source"] == pe["target"] else "normal"
+    if bottlenecks:
+        proxy_steps_all = [
+            {
+                "step_name": b["activity"],
+                "avg_wait_hours": b.get("avg_wait_hours") or 0.0,
+                "p90_wait_hours": b.get("p90_wait_hours") or b.get("avg_wait_hours") or 0.0,
+                "max_wait_hours": b.get("max_wait_hours") or 0.0,
+                "sum_wait_hours": b.get("sum_wait_hours") or 0.0,
+                "pending_count": b.get("in_progress_events_count") or b.get("case_count") or 0,
+                "total_count": b.get("event_count") or 0,
+                "overdue_count": b.get("overdue_count") or 0,
+                "sla_hours": b.get("sla_hours"),
+                "sla_breach_pct": b.get("sla_breach_pct"),
+                "rework_rate": b.get("rework_rate_pct") or 0.0,
+                "episodic_spike_ratio": b.get("episodic_spike_ratio") or 1.0,
+                "top_assignee_share": b.get("top_assignee_share") or 0.0,
+                "assignee_wait_dispersion": b.get("assignee_wait_dispersion") or 1.0,
+            }
+            for b in bottlenecks
+        ]
+        score_steps_with_rule(proxy_steps_all, rule=active_rule)
+        for b, ps in zip(bottlenecks, proxy_steps_all):
+            b["bottleneck_categories"] = ps.get("bottleneck_categories")
+            b["dominant_category"] = ps.get("dominant_category")
+            b["dominant_category_fa"] = ps.get("dominant_category_fa")
+            b["bottleneck_reasons_fa"] = ps.get("bottleneck_reasons_fa")
+            if active_rule:
+                b["composite_bottleneck_score"] = ps["bottleneck_score"]
+                b["is_bottleneck"] = ps["is_bottleneck"]
+                b["matched_rule"] = ps["matched_rule"]
+                b["severity"] = ps["severity"]
+        bottlenecks.sort(key=lambda x: -x["composite_bottleneck_score"])
+
+    result_payload = {
         "status": "ok",
         "trace_mode": "full_sql_traces",
         "dataset_id": ds.id,
         "dataset_name": ds.name,
+        "data_version": ds.data_version,
+        "cache_hit": False,
+        "contract_version": {"data_dictionary": DATA_DICTIONARY_VERSION, "kpi_formula": KPI_FORMULA_VERSION},
         "active_process": active_process,
         "processes": processes,
         "mapping_info": {**inferred, "effective_mapping": mapping, "reference_sequence": ref_seq},
@@ -1361,23 +1674,41 @@ def analyze_process_intelligence(
             "sla_breach_cases": sla_br_cases,
             "sla_breach_rate_pct": round(sla_br_cases * 100.0 / max(sla_eval_cases, 1), 1) if sla_eval_cases > 0 else None,
         },
+        "overall_metrics": contract_ana.get("overall_metrics") or {},
+        "ordering_report": contract_ana.get("ordering_report") or {},
         "data_quality": {
             "missing_case_or_activity_events": _safe_int(dq.get("missing_case_or_activity")),
             "missing_timestamp_events": missing_ts_events,
             "out_of_order_cases": out_of_order_cases,
             "single_event_cases": single_event_cases,
             "warnings_fa": dq_warnings,
+            **(contract_ana.get("data_quality") or {}),
         },
         "process_graph": {
             "nodes": bottlenecks,
             "edges": process_edges,
+            "contract_transitions": contract_ana.get("transitions") or [],
         },
         "variants": formatted_variants,
         "bottlenecks": bottlenecks,
         "assignees_by_step": assignees_by_step,
+        "rework_intelligence": contract_ana.get("rework_intelligence") or {},
+        "conditional_paths": contract_ana.get("conditional_paths") or {"variants": [], "branch_comparisons": []},
+        "organizational_analytics": contract_ana.get("organizational_analytics") or {},
         "hypotheses": hypotheses[:12],
         "cases_preview": cases_preview,
     }
+    cache_manager.set(
+        pi_cache_key,
+        result_payload,
+        meta_info={
+            "organization_id": user.organization_id,
+            "dataset_id": ds.id,
+            "data_version": ds.data_version,
+            "permission_hash": sec_ctx.context_hash,
+        },
+    )
+    return result_payload
 
 
 def list_or_get_case_details(
@@ -1400,6 +1731,7 @@ def list_or_get_case_details(
         db, ds, user, mapping, process_name=process_name
     )
     vis_set = set(vis_cols)
+    masked_set = set((sec_ctx.masked_columns or {}).keys())
     case_col = mapping.get("case_id") if mapping.get("case_id") in vis_set else None
     act_col = mapping.get("activity") if mapping.get("activity") in vis_set else None
     if not case_col or not act_col:
@@ -1412,6 +1744,9 @@ def list_or_get_case_details(
             "events": [],
         }
 
+    cols_meta_pi = warehouse.describe_table(ds.warehouse_table)
+    col_t_map = {str(m.get("column_name")): str(m.get("column_type") or "") for m in cols_meta_pi if m.get("column_name")}
+
     ts_col = mapping.get("timestamp") if mapping.get("timestamp") in vis_set else (mapping.get("start_time") if mapping.get("start_time") in vis_set else None)
     actor_col = mapping.get("actor") if mapping.get("actor") in vis_set else None
     dept_col = mapping.get("department") if mapping.get("department") in vis_set else None
@@ -1421,9 +1756,11 @@ def list_or_get_case_details(
     rework_col = mapping.get("rework_flag") if mapping.get("rework_flag") in vis_set else None
 
     if case_id:
-        # Handle composite process::case_id or plain case_id cleanly
+        # Handle composite process::case_id or plain case_id cleanly (block exact-match search oracle if case_id is masked!)
         raw_cid = case_id.split("::", 1)[-1] if "::" in case_id else case_id
-        ts_sql = _sql_ts_expr(ts_col) if ts_col else "CAST(NULL AS TIMESTAMP)"
+        if case_col in masked_set:
+            return {"case_id": "***", "case_summary": None, "events": []}
+        ts_sql = _sql_ts_expr(ts_col, col_t_map.get(ts_col)) if ts_col else "CAST(NULL AS TIMESTAMPTZ)"
         sel_parts = [f'__pi_seq_idx', f'CAST("{act_col}" AS VARCHAR) AS activity', f'CAST({ts_sql} AS VARCHAR) AS ts_iso']
         if ts_col:
             sel_parts.append(f'CAST("{ts_col}" AS VARCHAR) AS ts_raw')
@@ -1432,9 +1769,9 @@ def list_or_get_case_details(
         if dept_col:
             sel_parts.append(f'CAST("{dept_col}" AS VARCHAR) AS "{dept_col}"')
         if wait_col:
-            sel_parts.append(f"{_sql_num_expr(wait_col)} AS wait_hours")
+            sel_parts.append(f"{_sql_num_expr(wait_col, col_t_map.get(wait_col))} AS wait_hours")
         if sla_col:
-            sel_parts.append(f"{_sql_num_expr(sla_col)} AS sla_hours")
+            sel_parts.append(f"{_sql_num_expr(sla_col, col_t_map.get(sla_col))} AS sla_hours")
         if status_col:
             sel_parts.append(f'CAST("{status_col}" AS VARCHAR) AS status')
         if rework_col:
@@ -1470,25 +1807,25 @@ def list_or_get_case_details(
         }
 
     # SQL case aggregation across 100% of rows
-    wait_expr = _sql_num_expr(wait_col) if wait_col else "CAST(NULL AS DOUBLE)"
-    sla_expr = _sql_num_expr(sla_col) if sla_col else "CAST(NULL AS DOUBLE)"
+    wait_expr = _sql_num_expr(wait_col, col_t_map.get(wait_col)) if wait_col else "CAST(NULL AS DOUBLE)"
+    sla_expr = _sql_num_expr(sla_col, col_t_map.get(sla_col)) if sla_col else "CAST(NULL AS DOUBLE)"
     rw_sql = (
         f"CASE WHEN LOWER(TRIM(COALESCE(CAST(\"{rework_col}\" AS VARCHAR), ''))) IN ('1','true','yes','y','rework','returned','بله') THEN 1 ELSE 0 END"
         if rework_col
         else "0"
     )
     sla_br_sql = (
-        f"CASE WHEN {wait_expr} IS NOT NULL AND {sla_expr} IS NOT NULL AND {wait_expr} > {sla_expr} THEN 1 ELSE 0 END"
+        f"CASE WHEN {wait_expr} IS NOT NULL AND {sla_expr} IS NOT NULL AND {sla_expr} > 0 AND {wait_expr} > {sla_expr} THEN 1 ELSE 0 END"
         if (wait_col and sla_col)
         else "0"
     )
-    ts_sql = _sql_ts_expr(ts_col) if ts_col else "CAST(NULL AS TIMESTAMP)"
+    ts_sql = _sql_ts_expr(ts_col, col_t_map.get(ts_col)) if ts_col else "CAST(NULL AS TIMESTAMPTZ)"
 
     having_parts: list[str] = []
     q_params = list(proc_params)
     norm_act_col = _sql_norm_col(act_col)
     norm_case_col = _sql_norm_col(case_col)
-    if activity_filter:
+    if activity_filter and act_col not in masked_set:
         having_parts.append(f"SUM(CASE WHEN LOWER({norm_act_col}) = ? THEN 1 ELSE 0 END) > 0")
         q_params.append(_norm_row_val(activity_filter))
     if only_rework:
@@ -1511,7 +1848,7 @@ def list_or_get_case_details(
         f"), "
         f"_c_agg AS ("
         f"  SELECT case_id, COUNT(*) AS event_count, "
-        f"  STRING_AGG(act_norm, '|||' ORDER BY COALESCE(eff_ts, TIMESTAMP '9999-12-31 00:00:00'), __pi_seq_idx) AS acts_joined, "
+        f"  STRING_AGG(act_norm, '|||' ORDER BY COALESCE(eff_ts, TIMESTAMPTZ '9999-12-31 00:00:00Z'), __pi_seq_idx) AS acts_joined, "
         f"  CASE WHEN (COUNT(*) > COUNT(DISTINCT act_norm) OR MAX(rw_flag) > 0) THEN TRUE ELSE FALSE END AS has_rework, "
         f"  CASE WHEN MAX(sla_br) > 0 THEN TRUE ELSE FALSE END AS sla_breached, "
         f"  ROUND(SUM(wv), 2) AS wait_hours "
@@ -1522,20 +1859,21 @@ def list_or_get_case_details(
     total = _safe_int(tot_res["rows"][0]["cnt"]) if tot_res["rows"] else 0
 
     rows_res = warehouse.execute_query(
-        f"WITH {case_cte} SELECT case_id, event_count, acts_joined, has_rework, sla_breached, wait_hours "
+        f"WITH {case_cte} SELECT case_id AS \"{case_col}\", event_count, acts_joined, has_rework, sla_breached, wait_hours "
         f"FROM _c_agg ORDER BY wait_hours DESC NULLS LAST, event_count DESC LIMIT {safe_limit} OFFSET {safe_offset}",
         q_params,
     )
+    _, masked_case_rows = apply_cls_and_masking(rows_res["columns"], rows_res["rows"], sec_ctx)
     cases = [
         {
-            "case_id": r["case_id"],
+            "case_id": r.get(case_col) or "",
             "event_count": _safe_int(r["event_count"]),
             "activities": [a for a in str(r.get("acts_joined") or "").split("|||") if a],
             "has_rework": bool(r.get("has_rework")),
             "sla_breached": bool(r.get("sla_breached")),
             "wait_hours": _safe_float(r.get("wait_hours")),
         }
-        for r in rows_res["rows"]
+        for r in masked_case_rows
     ]
     return {
         "total": total,

@@ -27,18 +27,20 @@ import { apiFetch } from "@/lib/api";
 import { useBi } from "@/lib/context";
 
 const MAPPING_ROLES = [
-  { key: "case_id", labelFa: "شناسه پرونده (Case ID)*", required: true },
-  { key: "activity", labelFa: "فعالیت / گام (Activity)*", required: true },
-  { key: "timestamp", labelFa: "زمان رویداد (Timestamp)*", required: true },
-  { key: "start_time", labelFa: "زمان شروع گام", required: false },
-  { key: "end_time", labelFa: "زمان پایان گام", required: false },
-  { key: "wait_hours", labelFa: "مدت انتظار (ساعت)", required: false },
-  { key: "sla_hours", labelFa: "سقف مجاز SLA (ساعت)", required: false },
-  { key: "actor", labelFa: "مسئول / مجری (Actor)", required: false },
-  { key: "department", labelFa: "واحد / دپارتمان", required: false },
-  { key: "status", labelFa: "وضعیت", required: false },
-  { key: "priority", labelFa: "اولویت", required: false },
-  { key: "rework_flag", labelFa: "پرچم دوباره‌کاری", required: false },
+  { key: "process_name", labelFa: "نام فرآیند (Process Name)", required: false },
+  { key: "case_id", labelFa: "شناسه شیء / پرونده (Object/Case ID)*", required: true },
+  { key: "row_id", labelFa: "شناسه ترتیب رویداد (id)", required: false },
+  { key: "activity", labelFa: "گام / فعالیت (Step/Activity)*", required: true },
+  { key: "timestamp", labelFa: "زمان ورود / رویداد (Entered At)*", required: true },
+  { key: "end_time", labelFa: "تاریخ خروج گام (Exited At)", required: false },
+  { key: "wait_hours", labelFa: "مدت انتظار واقعی (Actual Wait)", required: false },
+  { key: "sla_hours", labelFa: "زمان استاندارد / SLA", required: false },
+  { key: "actor", labelFa: "فرد اقدام‌کننده (Person)", required: false },
+  { key: "org_post", labelFa: "سمت / پست سازمانی (Org Post)", required: false },
+  { key: "department", labelFa: "اداره / واحد سازمانی (Office)", required: false },
+  { key: "deputy_name", labelFa: "معاونت (Deputy)", required: false },
+  { key: "status", labelFa: "وضعیت (خاتمه یافته / درگردش)", required: false },
+  { key: "rework_flag", labelFa: "پرچم / علت برگشت", required: false },
 ];
 
 export default function ProcessIntelligencePage() {
@@ -61,7 +63,8 @@ export default function ProcessIntelligencePage() {
   const [loading, setLoading] = useState(false);
   const [savingMap, setSavingMap] = useState(false);
 
-  // Drill-down cases
+  // Drill-down cases & 4-level Org tab
+  const [orgTab, setOrgTab] = useState<"assignees" | "org_posts" | "offices" | "deputies">("assignees");
   const [caseModalOpen, setCaseModalOpen] = useState(false);
   const [caseFilterAct, setCaseFilterAct] = useState("");
   const [casesList, setCasesList] = useState<any[]>([]);
@@ -240,6 +243,11 @@ export default function ProcessIntelligencePage() {
   };
 
   const summary = analysis?.summary;
+  const overall = analysis?.overall_metrics;
+  const ordReport = analysis?.ordering_report;
+  const orgAna = analysis?.organizational_analytics;
+  const condPaths = analysis?.conditional_paths;
+  const reworkIntel = analysis?.rework_intelligence;
   const dq = analysis?.data_quality;
   const bottlenecks: any[] = analysis?.bottlenecks || [];
   const variants: any[] = analysis?.variants || [];
@@ -543,6 +551,60 @@ export default function ProcessIntelligencePage() {
               </div>
             )}
 
+            {/* Event-Based vs Object-Based, Completion Certainty, FPY & Ordering Provenance */}
+            {overall && (
+              <div className="bi-card p-4 space-y-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-bold text-sm">
+                    {isFa ? "تحلیل تفکیک‌شده رویدادمحور و شیءمحور (Event vs Object KPIs)" : "Event-Based vs Object-Based KPIs"}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-[10px]">
+                    {overall.unit && (
+                      <span className="px-2 py-0.5 rounded bg-slate-500/10 font-semibold">
+                        {isFa ? `واحد زمان: ${overall.unit}` : `Unit: ${overall.unit}`}
+                      </span>
+                    )}
+                    {ordReport?.effective_order_by && (
+                      <span className="px-2 py-0.5 rounded bg-blue-500/10 text-blue-600 font-semibold">
+                        {isFa ? `ترتیب رویداد: ${ordReport.effective_order_by}` : `Order: ${ordReport.effective_order_by}`}
+                      </span>
+                    )}
+                    {overall.completion_rule?.finished_objects_is_estimated && (
+                      <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-600 font-bold">
+                        ⚠ {isFa ? "شمارش خاتمه تخمینی است (گام پایانی قطعی تایید نشده)" : "Completion is estimated"}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  <div className="p-3 rounded-lg border space-y-1" style={{ borderColor: "var(--bi-border)" }}>
+                    <div className="font-bold text-[11px] text-sky-500">{isFa ? "شاخص‌های مبتنی بر رویداد (Event-based)" : "Event-Based"}</div>
+                    <div>میانگین: <b>{overall.event_based?.avg_wait ?? "—"}</b> · میانه: <b>{overall.event_based?.median_wait ?? "—"}</b></div>
+                    <div>P90: <b>{overall.event_based?.p90_wait ?? "—"}</b> · P95: <b>{overall.event_based?.p95_wait ?? "—"}</b> · حداکثر: <b>{overall.event_based?.max_wait ?? "—"}</b></div>
+                    <div>خاتمه‌یافته: <b>{overall.event_based?.finished_events ?? 0}</b> · درگردش: <b>{overall.event_based?.in_progress_events ?? 0}</b> · نامشخص: <b>{overall.event_based?.unknown_status_events ?? 0}</b></div>
+                    <div>خارج از استاندارد: <b>{overall.event_based?.out_of_standard_pct != null ? `${overall.event_based.out_of_standard_pct}%` : "— (بدون استاندارد معتبر)"}</b></div>
+                  </div>
+                  <div className="p-3 rounded-lg border space-y-1" style={{ borderColor: "var(--bi-border)" }}>
+                    <div className="font-bold text-[11px] text-emerald-500">{isFa ? "شاخص‌های مبتنی بر پرونده/شیء (Object-based)" : "Object-Based"}</div>
+                    <div>کل اشیاء: <b>{overall.object_based?.total_objects ?? 0}</b> · میانگین کل انتظار شیء: <b>{overall.object_based?.avg_total_wait ?? "—"}</b></div>
+                    <div>میانه شیء: <b>{overall.object_based?.median_total_wait ?? "—"}</b> · P90 شیء: <b>{overall.object_based?.p90_total_wait ?? "—"}</b></div>
+                    <div>خاتمه‌یافته: <b>{overall.object_based?.finished_objects ?? 0}</b> · درگردش: <b>{overall.object_based?.in_progress_objects ?? 0}</b> · نامشخص: <b>{overall.object_based?.unknown_status_objects ?? 0}</b></div>
+                    <div>چرخه تقویمی (مجزا از انتظار ثبت‌شده): <b>{overall.object_based?.avg_calendar_cycle_hours ?? "—"} h</b></div>
+                  </div>
+                  <div className="p-3 rounded-lg border space-y-1" style={{ borderColor: "var(--bi-border)" }}>
+                    <div className="font-bold text-[11px] text-rose-500">{isFa ? "کیفیت اولین عبور و دوباره‌کاری (FPY & Rework)" : "FPY & Rework"}</div>
+                    <div>FPY: <b>{overall.fpy?.fpy_pct != null ? `${overall.fpy.fpy_pct}% (${overall.fpy.numerator}/${overall.fpy.denominator})` : "— (غیرقابل اتکا)"}</b></div>
+                    <div>تعداد پرونده با دوباره‌کاری: <b>{overall.object_based?.rework_objects ?? 0}</b> ({overall.object_based?.rework_rate_pct ?? 0}%)</div>
+                    {overall.fpy?.note_fa && <div className="text-[10px] opacity-80">{overall.fpy.note_fa}</div>}
+                    {reworkIntel?.unrecorded_cause_disclaimer_fa && (
+                      <div className="text-[10px] text-amber-600 dark:text-amber-400">{reworkIntel.unrecorded_cause_disclaimer_fa}</div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
             {/* Composite Multi-Factor Bottleneck Ranking */}
             <div className="bi-card p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -564,7 +626,8 @@ export default function ProcessIntelligencePage() {
                   <thead>
                     <tr className="border-b text-[11px]" style={{ borderColor: "var(--bi-border)", color: "var(--bi-muted)" }}>
                       <th className="py-2 text-start">گام / فعالیت</th>
-                      <th className="py-2 text-start">امتیاز ترکیبی گلوگاه</th>
+                      <th className="py-2 text-start">امتیاز گلوگاه</th>
+                      <th className="py-2 text-start">۶ دسته (زمانی/حجمی/شرطی/برگشت/سازمانی/مقطعی)</th>
                       <th className="py-2 text-start">میانگین انتظار</th>
                       <th className="py-2 text-start">پرونده‌ها</th>
                       <th className="py-2 text-start">دوباره‌کاری</th>
@@ -579,7 +642,7 @@ export default function ProcessIntelligencePage() {
                         <td className="py-2">
                           <div className="flex items-center gap-2">
                             <span className="font-bold text-rose-500 w-10">{b.composite_bottleneck_score}</span>
-                            <div className="w-24 h-2 rounded bg-slate-500/20 overflow-hidden">
+                            <div className="w-20 h-2 rounded bg-slate-500/20 overflow-hidden">
                               <div
                                 className="h-full bg-rose-500"
                                 style={{ width: `${Math.min(100, b.composite_bottleneck_score)}%` }}
@@ -587,10 +650,33 @@ export default function ProcessIntelligencePage() {
                             </div>
                           </div>
                         </td>
+                        <td className="py-2">
+                          {b.bottleneck_categories ? (
+                            <div className="flex flex-wrap gap-1 text-[10px]">
+                              {[
+                                { k: "time", l: "زمانی" },
+                                { k: "volume", l: "حجمی" },
+                                { k: "conditional", l: "شرطی" },
+                                { k: "rework", l: "برگشت" },
+                                { k: "org", l: "سازمانی" },
+                                { k: "periodic", l: "مقطعی" },
+                              ].map((c) => {
+                                const val = b.bottleneck_categories?.[c.k];
+                                return (
+                                  <span key={c.k} className="px-1.5 py-0.5 rounded bg-slate-500/10">
+                                    {c.l}:{val != null ? Math.round(val) : "—"}
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            "—"
+                          )}
+                        </td>
                         <td className="py-2">{b.avg_wait_hours != null ? `${b.avg_wait_hours} h` : "—"}</td>
                         <td className="py-2">{b.case_count}</td>
                         <td className="py-2">{b.rework_rate_pct}% ({b.rework_events})</td>
-                        <td className="py-2">{b.sla_breach_pct != null ? `${b.sla_breach_pct}%` : "—"}</td>
+                        <td className="py-2">{b.sla_breach_pct != null ? `${b.sla_breach_pct}%` : "— (بدون SLA)"}</td>
                         <td className="py-2">
                           <button
                             type="button"
@@ -673,6 +759,100 @@ export default function ProcessIntelligencePage() {
                 </div>
               </div>
             </div>
+
+            {/* 4-Level Organizational Analytics & Conditional Path Branches */}
+            {(orgAna || condPaths?.branch_comparisons?.length > 0) && (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+                {orgAna && (
+                  <div className="bi-card p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h2 className="text-sm font-bold">
+                        {isFa ? "تحلیل سازمانی ۴ سطحی (کارتابل و هم‌ترازی هم‌پست)" : "4-Level Organizational Analytics"}
+                      </h2>
+                      <div className="flex flex-wrap gap-1">
+                        {[
+                          { k: "assignees", l: "فرد و هم‌پست" },
+                          { k: "org_posts", l: "پست سازمانی" },
+                          { k: "offices", l: "اداره" },
+                          { k: "deputies", l: "معاونت" },
+                        ].map((t) => (
+                          <button
+                            key={t.k}
+                            type="button"
+                            onClick={() => setOrgTab(t.k as any)}
+                            className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${
+                              orgTab === t.k ? "text-white" : ""
+                            }`}
+                            style={
+                              orgTab === t.k
+                                ? { background: "var(--bi-primary)", borderColor: "var(--bi-primary)" }
+                                : { borderColor: "var(--bi-border)" }
+                            }
+                          >
+                            {t.l}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    {orgAna.semantic_disclaimer && (
+                      <div className="text-[10px] opacity-80">{orgAna.semantic_disclaimer}</div>
+                    )}
+                    <div className="overflow-x-auto max-h-64 overflow-y-auto">
+                      <table className="w-full text-[11px]">
+                        <thead>
+                          <tr className="border-b text-[10px]" style={{ borderColor: "var(--bi-border)", color: "var(--bi-muted)" }}>
+                            <th className="py-1.5 text-start">عنوان</th>
+                            <th className="py-1.5 text-start">تعداد رویداد / درگردش</th>
+                            <th className="py-1.5 text-start">میانگین / میانه انتظار</th>
+                            <th className="py-1.5 text-start">نرخ نقض استاندارد</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {(orgAna[orgTab] || []).slice(0, 25).map((item: any, idx: number) => (
+                            <tr key={idx} className="border-b last:border-0" style={{ borderColor: "var(--bi-border)" }}>
+                              <td className="py-1.5 font-semibold">
+                                {item.assignee_name || item.org_post || item.office_name || item.deputy_name || "—"}
+                                {item.peer_post_diff_pct != null && (
+                                  <span className={`ms-1.5 text-[9px] ${item.peer_post_diff_pct > 15 ? "text-rose-500" : "text-emerald-500"}`}>
+                                    (هم‌پست: {item.peer_post_diff_pct > 0 ? `+${item.peer_post_diff_pct}%` : `${item.peer_post_diff_pct}%`})
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-1.5">{item.total_count ?? item.event_count ?? 0} / {item.in_progress_count ?? item.pending_count ?? 0}</td>
+                              <td className="py-1.5">{item.avg_wait_hours ?? item.avg_wait ?? "—"} / {item.median_wait ?? "—"}</td>
+                              <td className="py-1.5">{item.sla_breach_pct != null ? `${item.sla_breach_pct}%` : "—"}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
+                {condPaths?.branch_comparisons?.length > 0 && (
+                  <div className="bi-card p-4 space-y-3">
+                    <h2 className="text-sm font-bold">
+                      {isFa ? "مقایسه انشعاب‌ها و مسیرهای شرطی (Conditional Branches)" : "Conditional Path Branches"}
+                    </h2>
+                    <div className="space-y-2 max-h-64 overflow-y-auto">
+                      {condPaths.branch_comparisons.slice(0, 20).map((br: any, idx: number) => (
+                        <div key={idx} className="p-2 rounded border text-[11px] flex items-center justify-between gap-2" style={{ borderColor: "var(--bi-border)" }}>
+                          <div>
+                            <b>{br.gateway_step}</b> → <b>{br.branch_step}</b>
+                            <div className="text-[10px]" style={{ color: "var(--bi-muted)" }}>
+                              میانگین انتظار: {br.avg_total_wait ?? "—"}h · دوباره‌کاری: {br.rework_rate_pct ?? 0}%
+                            </div>
+                          </div>
+                          <div className="text-end font-bold">
+                            {br.object_count ?? 0} ({br.branch_share_pct ?? 0}%)
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Corrective Actions & Reproducible Before/After */}
             <div className="bi-card p-4 space-y-4">

@@ -19,6 +19,7 @@ import {
   Search,
   SlidersHorizontal,
   Sparkles,
+  Undo2,
   UserCheck,
   Users,
   ZoomIn,
@@ -33,10 +34,13 @@ import {
 import {
   BpmnAssigneeSummary,
   BpmnCartableItem,
+  BpmnEdge,
+  BpmnHeatmapMetric,
   BpmnNode,
   BpmnStepMetrics,
   BpmnWidgetConfig,
   computeBpmnAnalytics,
+  normalizeBpmnText,
 } from "@/lib/bpmnParser";
 import { useBi } from "@/lib/context";
 import type { BpmnAnalyticsPayload } from "@/types/bi";
@@ -144,6 +148,15 @@ function formatWaitDuration(hours: number, isFa: boolean): string {
 }
 
 function getEdgePath(src: BpmnNode, dst: BpmnNode): { path: string; midX: number; midY: number } {
+  if (src.id === dst.id) {
+    const cx = src.x + src.width / 2;
+    const topY = src.y;
+    return {
+      path: `M ${cx - 18} ${topY} C ${cx - 42} ${topY - 58}, ${cx + 42} ${topY - 58}, ${cx + 18} ${topY}`,
+      midX: cx,
+      midY: topY - 48,
+    };
+  }
   const sx = src.x + src.width;
   const sy = src.y + src.height / 2;
   const tx = dst.x;
@@ -208,10 +221,15 @@ export default function BpmnProcessViewer({
   const [showFormulaPanel, setShowFormulaPanel] = useState<boolean>(false);
   const [dragMode, setDragMode] = useState<boolean>(false);
   const [customPositions, setCustomPositions] = useState<Record<string, { x: number; y: number }>>({});
+  const [positionHistory, setPositionHistory] = useState<Record<string, { x: number; y: number }>[]>([]);
   const [layoutDirty, setLayoutDirty] = useState<boolean>(false);
   const [savingLayout, setSavingLayout] = useState<boolean>(false);
   const [exportingDrill, setExportingDrill] = useState<boolean>(false);
   const [openingStudio, setOpeningStudio] = useState<boolean>(false);
+  const [highlightedObjectId, setHighlightedObjectId] = useState<string>("");
+  const [highlightedPathSteps, setHighlightedPathSteps] = useState<string[]>([]);
+  const [loadingObjectPath, setLoadingObjectPath] = useState<boolean>(false);
+  const [selectedTransition, setSelectedTransition] = useState<BpmnEdge | null>(null);
 
   // Bottleneck formula editor state
   const [ruleName, setRuleName] = useState<string>("فرمول سفارشی گلوگاه");
@@ -252,7 +270,7 @@ export default function BpmnProcessViewer({
   const [heatmapEnabled, setHeatmapEnabled] = useState<boolean>(
     bpmnConfig.heatmap_enabled ?? vizConfig.heatmap_enabled ?? true
   );
-  const [heatmapMetric, setHeatmapMetric] = useState<"avg_wait" | "max_wait" | "pending_count">(
+  const [heatmapMetric, setHeatmapMetric] = useState<BpmnHeatmapMetric>(
     bpmnConfig.heatmap_metric || "avg_wait"
   );
   const [zoom, setZoom] = useState<number>(1);
@@ -347,8 +365,57 @@ export default function BpmnProcessViewer({
     }
   };
 
+  const pushLayoutSnapshot = () => {
+    setPositionHistory((prev) => [...prev.slice(-14), { ...customPositions }]);
+  };
+
+  const handleUndoLayout = () => {
+    setPositionHistory((prev) => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      setCustomPositions(last);
+      setLayoutDirty(true);
+      return prev.slice(0, -1);
+    });
+  };
+
+  const handleHighlightObjectPath = async (rawObjId: string) => {
+    const clean = rawObjId.trim();
+    setHighlightedObjectId(clean);
+    if (!clean) {
+      setHighlightedPathSteps([]);
+      return;
+    }
+    if (datasetId && !publicShareToken) {
+      setLoadingObjectPath(true);
+      try {
+        const res = await apiFetch<any>(
+          `/process-intelligence/datasets/${datasetId}/cases/${encodeURIComponent(clean)}`
+        );
+        const evSteps = (res?.events || []).map((e: any) => String(e.activity || "")).filter(Boolean);
+        if (evSteps.length > 0) {
+          setHighlightedPathSteps(evSteps);
+          return;
+        }
+      } catch {
+        // fallback to sampled rows if PI permission unavailable
+      } finally {
+        setLoadingObjectPath(false);
+      }
+    }
+    const localSteps = (rows || [])
+      .filter((r) => normalizeBpmnText(r[mapping.request_id_field]) === normalizeBpmnText(clean))
+      .map((r) => String(r[mapping.step_field] || ""))
+      .filter(Boolean);
+    setHighlightedPathSteps(localSteps);
+    if (localSteps.length === 0) {
+      showToast(isFa ? `مسیری برای شناسه «${clean}» یافت نشد` : `No path found for ${clean}`);
+    }
+  };
+
   const handleSaveLayout = async (reset: boolean = false) => {
     if (!datasetId) return;
+    if (reset) pushLayoutSnapshot();
     setSavingLayout(true);
     try {
       await apiFetch("/process-intelligence/bpmn-layout", {
@@ -598,15 +665,23 @@ export default function BpmnProcessViewer({
   const renderFieldMapperPanel = () => {
     if (!showMapper) return null;
     const fields: { key: keyof BpmnWidgetConfig; labelFa: string; labelEn: string }[] = [
-      { key: "process_field", labelFa: "ستون نام فرآیند", labelEn: "Process Name Col" },
-      { key: "step_field", labelFa: "ستون گام / مرحله", labelEn: "Step / Activity Col" },
-      { key: "assignee_field", labelFa: "ستون فرد / کارتابل", labelEn: "Assignee / Cartable Col" },
-      { key: "wait_field", labelFa: "ستون زمان انتظار", labelEn: "Wait Hours Col" },
-      { key: "status_field", labelFa: "ستون وضعیت", labelEn: "Status Col" },
+      { key: "process_field", labelFa: "نام فرآیند", labelEn: "Process Name" },
+      { key: "request_id_field", labelFa: "شناسه شیء / پرونده", labelEn: "Object / Case ID" },
+      { key: "row_id_field", labelFa: "شناسه ترتیب رویداد (id)", labelEn: "Event Order ID" },
+      { key: "step_field", labelFa: "گام / مرحله", labelEn: "Step / Activity" },
+      { key: "entered_at_field", labelFa: "تاریخ ورود", labelEn: "Entered At" },
+      { key: "exited_at_field", labelFa: "تاریخ خروج", labelEn: "Exited At" },
+      { key: "wait_field", labelFa: "مدت انتظار واقعی", labelEn: "Actual Wait" },
+      { key: "sla_field", labelFa: "زمان استاندارد / SLA", labelEn: "Standard / SLA" },
+      { key: "status_field", labelFa: "وضعیت (خاتمه/درگردش)", labelEn: "Status" },
+      { key: "assignee_field", labelFa: "فرد اقدام‌کننده", labelEn: "Person" },
+      { key: "assignee_role_field", labelFa: "سمت / پست", labelEn: "Post / Role" },
+      { key: "department_field", labelFa: "اداره / واحد", labelEn: "Office" },
+      { key: "deputy_field", labelFa: "معاونت", labelEn: "Deputy" },
     ];
     return (
       <div
-        className="p-2.5 rounded-lg border grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2 shrink-0"
+        className="p-2.5 rounded-lg border grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2 shrink-0"
         style={{ borderColor: activeThemeTokens.border, backgroundColor: activeThemeTokens.surface }}
       >
         {fields.map((f) => {
@@ -821,7 +896,10 @@ export default function BpmnProcessViewer({
             <div className="text-sm font-bold mt-0.5">
               {effSummary.overdueCount.toLocaleString(isFa ? "fa-IR" : "en-US")}{" "}
               <span className="text-[10px] opacity-65">
-                (SLA: {effSummary.slaHours}h{serverDrill?.step_summary?.sla_breach_pct !== undefined ? ` · ${serverDrill.step_summary.sla_breach_pct}%` : ""})
+                ({effSummary.slaHours != null ? `SLA: ${effSummary.slaHours}h` : isFa ? "بدون استاندارد" : "No SLA"}
+                {serverDrill?.step_summary?.sla_breach_pct !== undefined && serverDrill?.step_summary?.sla_breach_pct !== null
+                  ? ` · ${serverDrill.step_summary.sla_breach_pct}%`
+                  : ""})
               </span>
             </div>
           </div>
@@ -990,7 +1068,20 @@ export default function BpmnProcessViewer({
                     return (
                       <tr key={`${it.requestId}-${i}`} className="border-b last:border-0" style={{ borderColor: activeThemeTokens.border }}>
                         <td className="py-1.5 px-2">
-                          <div className="font-bold">{it.requestId}</div>
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-bold">{it.requestId}</span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedStepKey(null);
+                                handleHighlightObjectPath(it.requestId);
+                              }}
+                              className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-600 dark:text-cyan-400 text-[9px] font-semibold hover:bg-cyan-500/25"
+                              title={isFa ? "نمایش مسیر همین پرونده روی نقشه BPMN" : "Highlight this object path on BPMN"}
+                            >
+                              {isFa ? "مسیر" : "Path"}
+                            </button>
+                          </div>
                           {it.requestTitle && (
                             <div className="text-[10px] truncate max-w-[190px]" style={{ color: activeThemeTokens.muted_text }}>
                               {it.requestTitle}
@@ -1240,7 +1331,7 @@ export default function BpmnProcessViewer({
             <select
               aria-label={isFa ? "معیار نقشه حرارتی" : "Heatmap Metric"}
               value={heatmapMetric}
-              onChange={(e) => setHeatmapMetric(e.target.value as any)}
+              onChange={(e) => setHeatmapMetric(e.target.value as BpmnHeatmapMetric)}
               className="px-2 py-1 rounded-md border text-[11px] font-medium"
               style={{
                 background: activeThemeTokens.surface,
@@ -1248,11 +1339,46 @@ export default function BpmnProcessViewer({
                 borderColor: activeThemeTokens.border,
               }}
             >
-              <option value="avg_wait">{isFa ? "بر اساس میانگین زمان انتظار" : "Avg Wait Time"}</option>
-              <option value="max_wait">{isFa ? "بر اساس حداکثر زمان انتظار" : "Max Wait Time"}</option>
-              <option value="pending_count">{isFa ? "بر اساس تعداد در کارتابل" : "Pending Count"}</option>
+              <option value="avg_wait">{isFa ? "رنگ‌آمیزی: میانگین انتظار" : "Color: Avg Wait"}</option>
+              <option value="p90_wait">{isFa ? "رنگ‌آمیزی: صدک ۹۰ انتظار (P90)" : "Color: P90 Wait"}</option>
+              <option value="max_wait">{isFa ? "رنگ‌آمیزی: حداکثر انتظار" : "Color: Max Wait"}</option>
+              <option value="pending_count">{isFa ? "رنگ‌آمیزی: تعداد درگردش / کارتابل" : "Color: Active Count"}</option>
+              <option value="rework_rate">{isFa ? "رنگ‌آمیزی: نرخ دوباره‌کاری (%)" : "Color: Rework %"}</option>
+              <option value="sla_breach_pct">{isFa ? "رنگ‌آمیزی: خارج از استاندارد (%)" : "Color: Breach %"}</option>
+              <option value="bottleneck_score">{isFa ? "رنگ‌آمیزی: امتیاز گلوگاه ۶بعدی" : "Color: 6-Cat Bottleneck"}</option>
             </select>
           )}
+
+          {/* Object ID Path Highlighting */}
+          <div className="flex items-center gap-1">
+            <input
+              value={highlightedObjectId}
+              onChange={(e) => {
+                setHighlightedObjectId(e.target.value);
+                if (!e.target.value.trim()) setHighlightedPathSteps([]);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") handleHighlightObjectPath(highlightedObjectId);
+              }}
+              placeholder={isFa ? "ردیابی object_id..." : "Trace object_id..."}
+              className="px-2 py-1 rounded-md border text-[11px] bg-transparent w-28"
+              style={{ borderColor: activeThemeTokens.border }}
+            />
+            {highlightedObjectId && (
+              <button
+                type="button"
+                disabled={loadingObjectPath}
+                onClick={() =>
+                  highlightedPathSteps.length > 0
+                    ? (setHighlightedObjectId(""), setHighlightedPathSteps([]))
+                    : handleHighlightObjectPath(highlightedObjectId)
+                }
+                className="px-2 py-1 rounded-md border border-cyan-500/40 bg-cyan-500/10 text-cyan-600 dark:text-cyan-400 text-[10px] font-semibold"
+              >
+                {loadingObjectPath ? "..." : highlightedPathSteps.length > 0 ? (isFa ? "پاک" : "Clear") : (isFa ? "مسیر" : "Trace")}
+              </button>
+            )}
+          </div>
 
           {!publicShareToken && (
             <button
@@ -1294,16 +1420,34 @@ export default function BpmnProcessViewer({
                 {isFa ? (dragMode ? "چیدمان فعال" : "جابه‌جایی گام") : "Drag Nodes"}
               </button>
 
-              {layoutDirty && (
+              {positionHistory.length > 0 && (
                 <button
                   type="button"
-                  disabled={savingLayout}
-                  onClick={() => handleSaveLayout(false)}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-600 text-white text-[11px] font-semibold hover:bg-emerald-700 disabled:opacity-50"
+                  onClick={handleUndoLayout}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-semibold hover:bg-amber-500/10"
+                  style={{ borderColor: activeThemeTokens.border }}
+                  title={isFa ? "واگرد آخرین تغییر چیدمان" : "Undo layout move"}
                 >
-                  <Save className="w-3 h-3" />
-                  {isFa ? "ذخیره چیدمان" : "Save Layout"}
+                  <Undo2 className="w-3 h-3" />
+                  {isFa ? "واگرد" : "Undo"}
                 </button>
+              )}
+
+              {layoutDirty && (
+                <>
+                  <span className="px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-600 dark:text-amber-300 text-[10px] font-bold">
+                    {isFa ? "تغییرات ذخیره نشده" : "Unsaved changes"}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={savingLayout}
+                    onClick={() => handleSaveLayout(false)}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-600 text-white text-[11px] font-semibold hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    <Save className="w-3 h-3" />
+                    {isFa ? "ذخیره چیدمان" : "Save Layout"}
+                  </button>
+                </>
               )}
 
               {Object.keys(customPositions).length > 0 && (
@@ -1336,6 +1480,69 @@ export default function BpmnProcessViewer({
       </div>
 
       {renderFieldMapperPanel()}
+
+      {/* Provenance, Unit, Completion Uncertainty & Object Path Strip */}
+      {(bpmnAnalytics?.overall_metrics || highlightedPathSteps.length > 0 || bpmnAnalytics?.cache_stale) && (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-[10px] shrink-0"
+          style={{ borderColor: activeThemeTokens.border, backgroundColor: activeThemeTokens.surface }}
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            {bpmnAnalytics?.overall_metrics?.object_based && (
+              <span>
+                {isFa ? "اشیاء:" : "Objects:"}{" "}
+                <b>{bpmnAnalytics.overall_metrics.object_based.total_objects.toLocaleString(isFa ? "fa-IR" : "en-US")}</b>
+                {" · "}
+                {isFa ? "درگردش:" : "Active:"}{" "}
+                <b>{bpmnAnalytics.overall_metrics.object_based.in_progress_objects.toLocaleString(isFa ? "fa-IR" : "en-US")}</b>
+                {" · "}
+                {isFa ? "خاتمه:" : "Finished:"}{" "}
+                <b>{bpmnAnalytics.overall_metrics.object_based.finished_objects.toLocaleString(isFa ? "fa-IR" : "en-US")}</b>
+                {bpmnAnalytics.overall_metrics.completion_rule?.finished_objects_is_estimated && (
+                  <span className="text-amber-500 font-semibold ms-1">
+                    ({isFa ? "تخمینی - گام پایانی تایید نشده" : "estimated"})
+                  </span>
+                )}
+              </span>
+            )}
+            {bpmnAnalytics?.overall_metrics?.time_unit && (
+              <span className="px-1.5 py-0.5 rounded bg-slate-500/10">
+                {isFa ? `واحد: ${bpmnAnalytics.overall_metrics.time_unit}` : `Unit: ${bpmnAnalytics.overall_metrics.time_unit}`}
+              </span>
+            )}
+            {bpmnAnalytics?.cache_stale && (
+              <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-600 font-bold">
+                {isFa ? "⚠ کش نیازمند بازمحاسبه (داده تغییر کرده)" : "Cache Stale"}
+              </span>
+            )}
+          </div>
+          {highlightedPathSteps.length > 0 && (
+            <div className="flex items-center gap-1.5 text-cyan-600 dark:text-cyan-400 font-semibold overflow-x-auto max-w-full">
+              <span>{isFa ? `مسیر ${highlightedObjectId}:` : `Path ${highlightedObjectId}:`}</span>
+              <span className="truncate">{highlightedPathSteps.join(" ← ")}</span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {selectedTransition && (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border border-blue-500/40 bg-blue-500/10 text-[11px] shrink-0"
+        >
+          <div>
+            <b>{graph.nodes.find((n) => n.id === selectedTransition.source)?.label}</b>
+            {" → "}
+            <b>{graph.nodes.find((n) => n.id === selectedTransition.target)?.label}</b>
+            {" · "}
+            {isFa ? `تعداد عبور: ${selectedTransition.flowCount ?? 0}` : `Flows: ${selectedTransition.flowCount ?? 0}`}
+            {selectedTransition.sharePct != null && ` (${selectedTransition.sharePct}%)`}
+            {selectedTransition.transitionType && ` · ${selectedTransition.transitionType}`}
+          </div>
+          <button type="button" onClick={() => setSelectedTransition(null)} className="text-[10px] underline">
+            {isFa ? "بستن" : "Close"}
+          </button>
+        </div>
+      )}
 
       {showFormulaPanel && datasetId && (
         <div
@@ -1512,7 +1719,24 @@ export default function BpmnProcessViewer({
               const edgeHeat = Math.max(dstStats?.heatRatio || 0, (srcStats?.heatRatio || 0) * 0.75);
               const isHot = heatmapEnabled && edgeHeat >= 0.75;
               const isWarm = heatmapEnabled && !isHot && edgeHeat >= 0.45;
-              const strokeColor = isHot
+              const tType = edge.transitionType || "normal";
+              const isPathEdge =
+                highlightedPathSteps.length > 1 &&
+                highlightedPathSteps.some(
+                  (s, i) =>
+                    i < highlightedPathSteps.length - 1 &&
+                    normalizeBpmnText(s) === normalizeBpmnText(src.stepKey || src.label) &&
+                    normalizeBpmnText(highlightedPathSteps[i + 1]) === normalizeBpmnText(dst.stepKey || dst.label)
+                );
+              const strokeColor = isPathEdge
+                ? "#06b6d4"
+                : tType === "self_loop"
+                ? "#e11d48"
+                : tType === "backtrack" || tType === "revisit"
+                ? "#d97706"
+                : tType === "conditional"
+                ? "#0891b2"
+                : isHot
                 ? "#ef4444"
                 : isWarm
                 ? "#f97316"
@@ -1520,37 +1744,39 @@ export default function BpmnProcessViewer({
                 ? "#64748b"
                 : "#94a3b8";
               const marker = isHot ? "url(#bpmnArrowHot)" : isWarm ? "url(#bpmnArrowWarm)" : "url(#bpmnArrow)";
+              const dashArray = tType === "self_loop" || tType === "backtrack" || tType === "revisit" || tType === "conditional" ? "5 4" : undefined;
 
               return (
-                <g key={edge.id}>
-                  {heatmapEnabled && edgeHeat > 0.2 && (
+                <g key={edge.id} onClick={() => setSelectedTransition(edge)} className="cursor-pointer">
+                  {(heatmapEnabled && edgeHeat > 0.2) || isPathEdge ? (
                     <path
                       d={path}
                       fill="none"
                       stroke={strokeColor}
-                      strokeWidth={6 + edgeHeat * 7}
-                      opacity={0.18 + edgeHeat * 0.22}
+                      strokeWidth={isPathEdge ? 10 : 6 + edgeHeat * 7}
+                      opacity={isPathEdge ? 0.35 : 0.18 + edgeHeat * 0.22}
                       strokeLinecap="round"
                     />
-                  )}
+                  ) : null}
                   <path
                     d={path}
                     fill="none"
                     stroke={strokeColor}
-                    strokeWidth={isHot ? 2.6 : 2}
+                    strokeWidth={isPathEdge ? 3.2 : isHot ? 2.6 : 2}
+                    strokeDasharray={dashArray}
                     markerEnd={marker}
                   />
                   {edge.label && (
                     <g>
                       <rect
-                        x={midX - 28}
+                        x={midX - 36}
                         y={midY - 10}
-                        width={56}
+                        width={72}
                         height={18}
                         rx={4}
                         fill={isDark ? "#0f172a" : "#ffffff"}
-                        stroke={activeThemeTokens.border}
-                        strokeWidth={0.8}
+                        stroke={isPathEdge ? "#06b6d4" : activeThemeTokens.border}
+                        strokeWidth={isPathEdge ? 1.5 : 0.8}
                       />
                       <text
                         x={midX}
@@ -1629,6 +1855,10 @@ export default function BpmnProcessViewer({
               }
 
               const st = stepMap[node.id];
+              const isPathNode =
+                highlightedPathSteps.length > 0 &&
+                highlightedPathSteps.some((s) => normalizeBpmnText(s) === normalizeBpmnText(node.stepKey || node.label));
+              const isDimmed = highlightedPathSteps.length > 0 && !isPathNode;
               const pal = heatmapEnabled && st
                 ? getHeatPalette(st.heatRatio, isDark)
                 : {
@@ -1643,9 +1873,11 @@ export default function BpmnProcessViewer({
               return (
                 <g
                   key={node.id}
+                  opacity={isDimmed ? 0.32 : 1}
                   onPointerDown={(e) => {
                     if (!dragMode) return;
                     e.stopPropagation();
+                    pushLayoutSnapshot();
                     dragStateRef.current = {
                       nodeId: node.id,
                       startClientX: e.clientX,
@@ -1673,8 +1905,8 @@ export default function BpmnProcessViewer({
                     height={node.height}
                     rx={12}
                     fill={pal.fill}
-                    stroke={pal.stroke}
-                    strokeWidth={isHovered || st?.isBottleneck ? 2.8 : 1.8}
+                    stroke={isPathNode ? "#06b6d4" : pal.stroke}
+                    strokeWidth={isPathNode ? 3.4 : isHovered || st?.isBottleneck ? 2.8 : 1.8}
                   />
                   <rect
                     x={node.x + 1}
@@ -1754,14 +1986,14 @@ export default function BpmnProcessViewer({
               )}
             </div>
             <div className="grid grid-cols-2 gap-x-2 gap-y-1 text-[10px]">
-              <div>{isFa ? "۱. کل درخواست‌ها:" : "1. Total:"} <b>{hoveredStepMetrics.totalCount.toLocaleString(isFa ? "fa-IR" : "en-US")}</b></div>
-              <div>{isFa ? "۲. مانده کارتابل:" : "2. Pending:"} <b>{hoveredStepMetrics.pendingCount.toLocaleString(isFa ? "fa-IR" : "en-US")}</b></div>
-              <div>{isFa ? "۳. تکمیل‌شده:" : "3. Completed:"} <b>{hoveredStepMetrics.completedCount.toLocaleString(isFa ? "fa-IR" : "en-US")}</b></div>
-              <div>{isFa ? "۴. میانگین انتظار:" : "4. Avg Wait:"} <b>{hoveredStepMetrics.avgWaitHours} س</b></div>
-              <div>{isFa ? "۵. حداقل انتظار:" : "5. Min Wait:"} <b>{hoveredStepMetrics.minWaitHours} س</b></div>
+              <div>{isFa ? "۱. کل رویداد / شیء:" : "1. Total:"} <b>{hoveredStepMetrics.totalCount.toLocaleString(isFa ? "fa-IR" : "en-US")} / {hoveredStepMetrics.objectCount.toLocaleString(isFa ? "fa-IR" : "en-US")}</b></div>
+              <div>{isFa ? "۲. مانده درگردش:" : "2. Active:"} <b>{hoveredStepMetrics.pendingCount.toLocaleString(isFa ? "fa-IR" : "en-US")}</b></div>
+              <div>{isFa ? "۳. خاتمه‌یافته:" : "3. Completed:"} <b>{hoveredStepMetrics.completedCount.toLocaleString(isFa ? "fa-IR" : "en-US")}</b></div>
+              <div>{isFa ? "۴. میانگین / میانه:" : "4. Avg / Med:"} <b>{hoveredStepMetrics.avgWaitHours} / {hoveredStepMetrics.medianWaitHours ?? "—"} س</b></div>
+              <div>{isFa ? "۵. P90 انتظار:" : "5. P90 Wait:"} <b>{hoveredStepMetrics.p90WaitHours ?? "—"} س</b></div>
               <div>{isFa ? "۶. حداکثر انتظار:" : "6. Max Wait:"} <b>{hoveredStepMetrics.maxWaitHours} س</b></div>
-              <div>{isFa ? "۷. سقف SLA:" : "7. SLA Limit:"} <b>{hoveredStepMetrics.slaHours} س</b></div>
-              <div>{isFa ? "۸. نقض SLA:" : "8. SLA Breach:"} <b className={hoveredStepMetrics.overdueCount > 0 ? "text-red-500" : ""}>{hoveredStepMetrics.overdueCount} ({hoveredStepMetrics.slaBreachPct}%)</b></div>
+              <div>{isFa ? "۷. استاندارد SLA:" : "7. SLA Limit:"} <b>{hoveredStepMetrics.slaHours != null ? `${hoveredStepMetrics.slaHours} س` : (isFa ? "نامشخص" : "None")}</b></div>
+              <div>{isFa ? "۸. نقض SLA:" : "8. SLA Breach:"} <b className={hoveredStepMetrics.overdueCount > 0 ? "text-red-500" : ""}>{hoveredStepMetrics.slaBreachPct != null ? `${hoveredStepMetrics.overdueCount} (${hoveredStepMetrics.slaBreachPct}%)` : (isFa ? "— (بدون استاندارد)" : "N/A")}</b></div>
               <div>{isFa ? "۹. دوباره‌کاری:" : "9. Rework:"} <b>{hoveredStepMetrics.reworkCount} ({hoveredStepMetrics.reworkRate}%)</b></div>
               <div>{isFa ? "۱۰. افراد کارتابل:" : "10. Assignees:"} <b>{hoveredStepMetrics.assigneeCount}</b></div>
               <div className="col-span-2 pt-0.5 flex items-center justify-between">
@@ -1770,6 +2002,25 @@ export default function BpmnProcessViewer({
                   {hoveredStepMetrics.bottleneckScore} / 100
                 </b>
               </div>
+              {hoveredStepMetrics.bottleneckCategories && (
+                <div className="col-span-2 pt-1 flex flex-wrap gap-1">
+                  {[
+                    { k: "time", l: isFa ? "زمانی" : "Time" },
+                    { k: "volume", l: isFa ? "حجمی" : "Vol" },
+                    { k: "conditional", l: isFa ? "شرطی" : "Cond" },
+                    { k: "rework", l: isFa ? "برگشت" : "Rework" },
+                    { k: "org", l: isFa ? "سازمانی" : "Org" },
+                    { k: "periodic", l: isFa ? "مقطعی" : "Periodic" },
+                  ].map((cat) => {
+                    const cv = hoveredStepMetrics.bottleneckCategories?.[cat.k];
+                    return (
+                      <span key={cat.k} className="px-1.5 py-0.5 rounded bg-slate-500/15 text-[9px]">
+                        {cat.l}: {cv != null ? Math.round(cv) : "—"}
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
             </div>
             <div className="mt-1.5 pt-1 border-t text-[10px] font-semibold text-blue-500" style={{ borderColor: activeThemeTokens.border }}>
               {dragMode
@@ -1784,15 +2035,29 @@ export default function BpmnProcessViewer({
       <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] shrink-0" style={{ color: activeThemeTokens.muted_text }}>
         {heatmapEnabled ? (
           <div className="flex items-center gap-2">
-            <span className="font-semibold">{isFa ? "نقشه حرارتی زمان انتظار:" : "Wait-Time Heatmap:"}</span>
-            <span>{minMetricValue} {heatmapMetric === "pending_count" ? (isFa ? "درخواست" : "req") : (isFa ? "ساعت" : "h")}</span>
-            <div
-              className="w-28 h-2 rounded-full"
-              style={{ background: "linear-gradient(90deg, #10b981 0%, #f59e0b 45%, #f97316 72%, #ef4444 100%)" }}
-            />
-            <span className="font-bold text-red-500">
-              {maxMetricValue} {heatmapMetric === "pending_count" ? (isFa ? "درخواست" : "req") : (isFa ? "ساعت (گلوگاه)" : "h (Bottleneck)")}
-            </span>
+            {(() => {
+              const unitTxt =
+                heatmapMetric === "pending_count"
+                  ? isFa ? "درخواست" : "req"
+                  : heatmapMetric === "rework_rate" || heatmapMetric === "sla_breach_pct"
+                  ? "%"
+                  : heatmapMetric === "bottleneck_score"
+                  ? isFa ? "امتیاز" : "pts"
+                  : isFa ? "ساعت" : "h";
+              return (
+                <>
+                  <span className="font-semibold">{isFa ? "نقشه حرارتی معیار انتخابی:" : "Metric Heatmap:"}</span>
+                  <span>{minMetricValue} {unitTxt}</span>
+                  <div
+                    className="w-28 h-2 rounded-full"
+                    style={{ background: "linear-gradient(90deg, #10b981 0%, #f59e0b 45%, #f97316 72%, #ef4444 100%)" }}
+                  />
+                  <span className="font-bold text-red-500">
+                    {maxMetricValue} {unitTxt} {isFa ? "(گلوگاه)" : "(Hot)"}
+                  </span>
+                </>
+              );
+            })()}
           </div>
         ) : (
           <span />

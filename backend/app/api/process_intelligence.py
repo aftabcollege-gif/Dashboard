@@ -25,13 +25,13 @@ router = APIRouter(prefix="/process-intelligence", tags=["Process Intelligence &
 
 
 class ProcessMappingUpdate(BaseModel):
-    mapping: dict[str, Optional[str]] = Field(default_factory=dict)
+    mapping: dict[str, Any] = Field(default_factory=dict)
     reference_sequence: Optional[list[str]] = None
     confirmed: bool = True
 
 
 class ProcessAnalyzeRequest(BaseModel):
-    mapping: Optional[dict[str, Optional[str]]] = None
+    mapping: Optional[dict[str, Any]] = None
     reference_sequence: Optional[list[str]] = None
     date_start: Optional[str] = None
     date_end: Optional[str] = None
@@ -109,7 +109,7 @@ def run_process_analysis(
     ds = get_dataset_for_org(db, dataset_id, user.organization_id)
     enforce_permission(db, user, "dataset", ds.id, "view")
     enforce_permission(db, user, "process_intel", "*", "view")
-    return analyze_process_intelligence(
+    res = analyze_process_intelligence(
         db,
         ds,
         user,
@@ -120,6 +120,13 @@ def run_process_analysis(
         filters=body.filters,
         process_name=body.process_name,
     )
+    d_raw = permission_resolver.resolve(
+        db, user, "drill_down", ds.id, "view_raw_records",
+        parent_chain=[("dataset", ds.id)],
+    )
+    if not d_raw.allowed and d_raw.reason.startswith("explicit_deny"):
+        res = {**res, "cases_preview": [], "raw_records_redacted": True}
+    return res
 
 
 @router.get("/datasets/{dataset_id}/cases")

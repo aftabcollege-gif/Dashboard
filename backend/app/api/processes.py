@@ -47,6 +47,7 @@ from app.engines.process_mining_v13 import (
     save_confirmed_step_mappings,
     suggest_step_mappings,
 )
+from app.models.data import Dataset
 from app.models.identity import User
 from app.models.process_bpm import (
     AnalyticalAnnotationLayer,
@@ -1380,16 +1381,37 @@ def get_latest_process_snapshot(
         .order_by(AnalyticalAnnotationLayer.created_at.desc())
         .all()
     )
+    snap_summary = dict(snap.summary_json or {})
+    snap_ds_ver = snap_summary.get("dataset_data_version")
+    cur_ds_ver = None
+    is_stale = False
+    if snap.dataset_id:
+        cur_ds = db.query(Dataset).filter(Dataset.id == snap.dataset_id).first()
+        if cur_ds:
+            cur_ds_ver = cur_ds.data_version
+            if snap_ds_ver is not None and int(cur_ds.data_version) != int(snap_ds_ver):
+                is_stale = True
     return {
         "snapshot_id": snap.id,
         "process_id": snap.process_id,
         "process_version_id": snap.process_version_id,
         "source_mode": snap.source_mode,
+        "source_provenance": snap_summary.get("source_provenance"),
+        "snapshot_dataset_data_version": snap_ds_ver,
+        "current_dataset_data_version": cur_ds_ver,
+        "is_stale": is_stale,
+        "contract_version": snap_summary.get("contract_version"),
         "total_rows": snap.total_rows,
         "total_cases": snap.total_cases,
         "conformance_rate": snap.conformance_rate,
-        "summary": snap.summary_json,
+        "summary": {**snap_summary, "is_stale": is_stale, "current_dataset_data_version": cur_ds_ver},
         "process_kpis": snap.kpis_json,
+        "overall_metrics": snap_summary.get("overall_metrics") or {},
+        "ordering_report": snap_summary.get("ordering_report") or {},
+        "data_quality": snap_summary.get("data_quality") or {},
+        "rework_intelligence": snap_summary.get("rework_intelligence") or {},
+        "organizational_analytics": snap_summary.get("organizational_analytics") or {},
+        "designed_vs_actual": snap_summary.get("designed_vs_actual") or {},
         "uncomputable_metrics": snap.uncomputable_metrics_json,
         "steps": [
             {
@@ -1399,6 +1421,9 @@ def get_latest_process_snapshot(
                 "kpis": b.kpis_json,
                 "bottleneck_score": b.bottleneck_score,
                 "bottleneck_level": b.bottleneck_level,
+                "bottleneck_categories": (b.kpis_json or {}).get("bottleneck_categories"),
+                "dominant_category": (b.kpis_json or {}).get("dominant_category"),
+                "dominant_category_fa": (b.kpis_json or {}).get("dominant_category_fa"),
                 "rank_order": b.rank_order,
             }
             for b in bn_rows

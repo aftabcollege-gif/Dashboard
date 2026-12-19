@@ -25,7 +25,19 @@ export interface BpmnEdge {
   source: string;
   target: string;
   label?: string;
+  flowCount?: number;
+  sharePct?: number;
+  transitionType?: "normal" | "conditional" | "revisit" | "backtrack" | "self_loop";
 }
+
+export type BpmnHeatmapMetric =
+  | "avg_wait"
+  | "p90_wait"
+  | "max_wait"
+  | "pending_count"
+  | "rework_rate"
+  | "sla_breach_pct"
+  | "bottleneck_score";
 
 export interface BpmnGraphModel {
   processName: string;
@@ -41,14 +53,17 @@ export interface BpmnWidgetConfig {
   assignee_field?: string;
   assignee_role_field?: string;
   request_id_field?: string;
+  row_id_field?: string;
   request_title_field?: string;
   status_field?: string;
   sla_field?: string;
   entered_at_field?: string;
+  exited_at_field?: string;
   department_field?: string;
+  deputy_field?: string;
   pending_status_values?: string[];
   heatmap_enabled?: boolean;
-  heatmap_metric?: "avg_wait" | "max_wait" | "pending_count";
+  heatmap_metric?: BpmnHeatmapMetric;
   bpmn_xml?: string;
   nodes?: BpmnNode[];
   edges?: BpmnEdge[];
@@ -99,17 +114,29 @@ export interface BpmnStepMetrics {
   stepLabel: string;
   pendingCount: number;
   completedCount: number;
+  unknownStatusCount: number;
   totalCount: number;
+  objectCount: number;
   avgWaitHours: number;
+  medianWaitHours: number | null;
+  p90WaitHours: number | null;
+  p95WaitHours: number | null;
   minWaitHours: number;
   maxWaitHours: number;
-  slaHours: number;
+  sumWaitHours: number | null;
+  standardAvg: number | null;
+  stdDevPct: number | null;
+  slaHours: number | null;
   overdueCount: number;
-  slaBreachPct: number;
+  slaBreachPct: number | null;
   reworkCount: number;
   reworkRate: number;
+  revisitCount: number;
+  backtrackCount: number;
+  selfLoopCount: number;
   assigneeCount: number;
   bottleneckScore: number;
+  bottleneckCategories?: Record<string, number | null>;
   flowSharePct: number;
   matchedRule?: string | null;
   severity?: string;
@@ -128,6 +155,8 @@ const DEFAULT_PENDING_STATUSES = [
   "overdue",
   "open",
   "active",
+  "درگردش",
+  "در گردش",
   "در انتظار اقدام",
   "در انتظار",
   "دارای تاخیر",
@@ -512,18 +541,24 @@ export function buildBpmnGraphFromTransitions(
   const edges: BpmnEdge[] = [];
   const hasIncoming = new Set<string>();
   const hasOutgoing = new Set<string>();
-  transitions.forEach((t, idx) => {
+  transitions.forEach((t: any, idx) => {
     const sId = stepToNodeId.get(normalizeBpmnText(t.source));
     const tId = stepToNodeId.get(normalizeBpmnText(t.target));
-    if (sId && tId && sId !== tId) {
+    if (sId && tId) {
+      const shareStr = t.share_pct != null ? ` (${t.share_pct}%)` : "";
       edges.push({
         id: `tr_${idx}`,
         source: sId,
         target: tId,
-        label: t.flow_count ? `${t.flow_count.toLocaleString()}` : undefined,
+        label: t.flow_count ? `${Number(t.flow_count).toLocaleString()}${shareStr}` : undefined,
+        flowCount: Number(t.flow_count || 0),
+        sharePct: t.share_pct != null ? Number(t.share_pct) : undefined,
+        transitionType: t.transition_type || (sId === tId ? "self_loop" : "normal"),
       });
-      hasIncoming.add(tId);
-      hasOutgoing.add(sId);
+      if (sId !== tId) {
+        hasIncoming.add(tId);
+        hasOutgoing.add(sId);
+      }
     }
   });
   const taskNodes = nodes.filter((n) => n.type === "userTask");
@@ -652,13 +687,18 @@ export function inferBpmnFieldMapping(
 }
 
 export function isRowPendingStatus(statusRaw: any, customPendingValues?: string[]): boolean {
-  const s = String(statusRaw ?? "").trim().toLowerCase();
-  if (!s) return true; // If no status column exists, treat rows in step as active
-  if (["completed", "done", "closed", "approved", "finished", "تکمیل‌شده", "تکمیل شده", "پایان‌یافته", "بسته"].some((k) => s.includes(k))) {
+  const s = normalizeBpmnText(statusRaw).toLowerCase();
+  if (!s) return false;
+  if (
+    [
+      "completed", "done", "closed", "approved", "finished",
+      "خاتمه یافته", "خاتمه", "تکمیل‌شده", "تکمیل شده", "پایان‌یافته", "بسته",
+    ].some((k) => s.includes(k))
+  ) {
     return false;
   }
   const pool = (customPendingValues && customPendingValues.length > 0 ? customPendingValues : DEFAULT_PENDING_STATUSES).map((x) =>
-    x.toLowerCase()
+    normalizeBpmnText(x).toLowerCase()
   );
   return pool.some((k) => s.includes(k));
 }
@@ -667,7 +707,7 @@ export function computeBpmnAnalytics(
   rows: Record<string, any>[],
   columns: string[],
   config?: BpmnWidgetConfig,
-  heatmapMetric: "avg_wait" | "max_wait" | "pending_count" = "avg_wait",
+  heatmapMetric: BpmnHeatmapMetric = "avg_wait",
   serverAnalytics?: BpmnAnalyticsPayload
 ): {
   graph: BpmnGraphModel;
@@ -766,6 +806,57 @@ export function computeBpmnAnalytics(
     }
   }
 
+  // Enrich graph edges with live SQL transition counts, share_pct & transition_type
+  if (serverAnalytics?.transitions && serverAnalytics.transitions.length > 0) {
+    const nodeKeyById = new Map<string, string>();
+    const nodeIdByKey = new Map<string, string>();
+    for (const n of graph.nodes) {
+      nodeKeyById.set(n.id, normalizeBpmnText(n.stepKey || n.label));
+      nodeIdByKey.set(normalizeBpmnText(n.stepKey || n.label), n.id);
+    }
+    const trLookup = new Map<string, (typeof serverAnalytics.transitions)[number]>();
+    for (const t of serverAnalytics.transitions) {
+      trLookup.set(`${normalizeBpmnText(t.source)}->${normalizeBpmnText(t.target)}`, t);
+    }
+    const existingPairs = new Set<string>();
+    const enrichedEdges = graph.edges.map((e) => {
+      const sk = nodeKeyById.get(e.source) || "";
+      const tk = nodeKeyById.get(e.target) || "";
+      const pair = `${sk}->${tk}`;
+      existingPairs.add(pair);
+      const hit = trLookup.get(pair);
+      if (!hit) return e;
+      const shareStr = hit.share_pct != null ? ` (${hit.share_pct}%)` : "";
+      return {
+        ...e,
+        label: e.label || `${Number(hit.flow_count || 0).toLocaleString()}${shareStr}`,
+        flowCount: Number(hit.flow_count || 0),
+        sharePct: hit.share_pct != null ? Number(hit.share_pct) : undefined,
+        transitionType: hit.transition_type || (e.source === e.target ? "self_loop" : "normal"),
+      };
+    });
+    serverAnalytics.transitions.forEach((t, idx) => {
+      const sk = normalizeBpmnText(t.source);
+      const tk = normalizeBpmnText(t.target);
+      const pair = `${sk}->${tk}`;
+      const sId = nodeIdByKey.get(sk);
+      const tId = nodeIdByKey.get(tk);
+      if (sId && tId && !existingPairs.has(pair)) {
+        const shareStr = t.share_pct != null ? ` (${t.share_pct}%)` : "";
+        enrichedEdges.push({
+          id: `srv_tr_${idx}`,
+          source: sId,
+          target: tId,
+          label: `${Number(t.flow_count || 0).toLocaleString()}${shareStr}`,
+          flowCount: Number(t.flow_count || 0),
+          sharePct: t.share_pct != null ? Number(t.share_pct) : undefined,
+          transitionType: t.transition_type || (sId === tId ? "self_loop" : "normal"),
+        });
+      }
+    });
+    graph = { ...graph, edges: enrichedEdges };
+  }
+
   // Group sampled / local rows by normalized step key
   const itemsByNormStep = new Map<string, BpmnCartableItem[]>();
   rows.forEach((r, idx) => {
@@ -839,17 +930,29 @@ export function computeBpmnAnalytics(
 
     let pendingCount: number;
     let completedCount: number;
+    let unknownStatusCount: number;
     let totalCount: number;
+    let objectCount: number;
     let avgWaitHours: number;
+    let medianWaitHours: number | null;
+    let p90WaitHours: number | null;
+    let p95WaitHours: number | null;
     let minWaitHours: number;
     let maxWaitHours: number;
-    let slaHours: number;
+    let sumWaitHours: number | null;
+    let standardAvg: number | null;
+    let stdDevPct: number | null;
+    let slaHours: number | null;
     let overdueCount: number;
-    let slaBreachPct: number;
+    let slaBreachPct: number | null;
     let reworkCount: number;
     let reworkRate: number;
+    let revisitCount: number;
+    let backtrackCount: number;
+    let selfLoopCount: number;
     let assigneeCount: number;
     let bottleneckScore: number;
+    let bottleneckCategories: Record<string, number | null> | undefined;
     let flowSharePct: number;
     let srvIsBottleneck: boolean | undefined;
     let matchedRule: string | null | undefined;
@@ -859,17 +962,29 @@ export function computeBpmnAnalytics(
     if (useServerStats && srvStep) {
       pendingCount = srvStep.pending_count;
       completedCount = srvStep.completed_count;
+      unknownStatusCount = srvStep.unknown_status_count ?? 0;
       totalCount = srvStep.total_count;
+      objectCount = srvStep.object_count ?? totalCount;
       avgWaitHours = srvStep.avg_wait_hours;
+      medianWaitHours = srvStep.median_wait_hours ?? null;
+      p90WaitHours = srvStep.p90_wait_hours ?? null;
+      p95WaitHours = srvStep.p95_wait_hours ?? null;
       minWaitHours = srvStep.min_wait_hours ?? 0;
       maxWaitHours = srvStep.max_wait_hours;
-      slaHours = srvStep.sla_hours || 24;
+      sumWaitHours = srvStep.sum_wait_hours ?? null;
+      standardAvg = srvStep.standard_avg ?? null;
+      stdDevPct = srvStep.std_dev_pct ?? null;
+      slaHours = srvStep.sla_hours ?? null;
       overdueCount = srvStep.overdue_count;
-      slaBreachPct = srvStep.sla_breach_pct ?? (totalCount > 0 ? Math.round((overdueCount / totalCount) * 1000) / 10 : 0);
+      slaBreachPct = srvStep.sla_breach_pct !== undefined ? srvStep.sla_breach_pct : null;
       reworkCount = srvStep.rework_count ?? 0;
       reworkRate = srvStep.rework_rate ?? 0;
+      revisitCount = srvStep.revisit_count ?? 0;
+      backtrackCount = srvStep.backtrack_count ?? 0;
+      selfLoopCount = srvStep.self_loop_count ?? 0;
       assigneeCount = srvStep.assignee_count ?? srvAssignees.length;
       bottleneckScore = srvStep.bottleneck_score ?? 0;
+      bottleneckCategories = srvStep.bottleneck_categories;
       flowSharePct = srvStep.flow_share_pct ?? 0;
       srvIsBottleneck = srvStep.is_bottleneck;
       matchedRule = srvStep.matched_rule;
@@ -905,12 +1020,17 @@ export function computeBpmnAnalytics(
     } else {
       completedCount = matchedItems.length - pendingItems.length;
       pendingCount = pendingItems.length;
+      unknownStatusCount = srvStep?.unknown_status_count ?? 0;
       totalCount = matchedItems.length;
+      objectCount = srvStep?.object_count ?? new Set(matchedItems.map((it) => it.requestId)).size;
       const statPool = pendingItems.length > 0 ? pendingItems : matchedItems;
       avgWaitHours =
         statPool.length > 0
           ? Math.round((statPool.reduce((acc, it) => acc + it.waitHours, 0) / statPool.length) * 10) / 10
           : 0;
+      medianWaitHours = srvStep?.median_wait_hours ?? null;
+      p90WaitHours = srvStep?.p90_wait_hours ?? null;
+      p95WaitHours = srvStep?.p95_wait_hours ?? null;
       minWaitHours =
         statPool.length > 0
           ? Math.round(Math.min(...statPool.map((it) => it.waitHours)) * 10) / 10
@@ -919,15 +1039,29 @@ export function computeBpmnAnalytics(
         statPool.length > 0
           ? Math.round(Math.max(...statPool.map((it) => it.waitHours)) * 10) / 10
           : 0;
+      sumWaitHours = srvStep?.sum_wait_hours ?? (statPool.length > 0 ? Math.round(statPool.reduce((acc, it) => acc + it.waitHours, 0) * 10) / 10 : null);
+      standardAvg = srvStep?.standard_avg ?? null;
+      stdDevPct = srvStep?.std_dev_pct ?? null;
       slaHours =
-        statPool.length > 0
+        srvStep?.sla_hours !== undefined
+          ? srvStep.sla_hours
+          : mapping.sla_field && statPool.length > 0
           ? Math.round(statPool.reduce((acc, it) => acc + it.slaHours, 0) / statPool.length)
-          : 24;
+          : null;
       overdueCount = pendingItems.filter((it) => it.isOverdue).length;
-      slaBreachPct = totalCount > 0 ? Math.round((overdueCount / totalCount) * 1000) / 10 : 0;
+      slaBreachPct =
+        srvStep?.sla_breach_pct !== undefined
+          ? srvStep.sla_breach_pct
+          : mapping.sla_field && totalCount > 0
+          ? Math.round((overdueCount / totalCount) * 1000) / 10
+          : null;
       reworkCount = srvStep?.rework_count ?? 0;
       reworkRate = srvStep?.rework_rate ?? 0;
+      revisitCount = srvStep?.revisit_count ?? 0;
+      backtrackCount = srvStep?.backtrack_count ?? 0;
+      selfLoopCount = srvStep?.self_loop_count ?? 0;
       bottleneckScore = srvStep?.bottleneck_score ?? 0;
+      bottleneckCategories = srvStep?.bottleneck_categories;
       flowSharePct = srvStep?.flow_share_pct ?? 0;
       srvIsBottleneck = srvStep?.is_bottleneck;
       matchedRule = srvStep?.matched_rule;
@@ -974,12 +1108,25 @@ export function computeBpmnAnalytics(
       assigneeCount = srvStep?.assignee_count ?? assignees.length;
     }
 
-    const mVal =
-      heatmapMetric === "max_wait"
-        ? maxWaitHours
-        : heatmapMetric === "pending_count"
-        ? pendingCount
-        : avgWaitHours;
+    const pickMetric = (metric: BpmnHeatmapMetric): number => {
+      switch (metric) {
+        case "p90_wait":
+          return Number(p90WaitHours ?? avgWaitHours ?? 0);
+        case "max_wait":
+          return maxWaitHours;
+        case "pending_count":
+          return pendingCount;
+        case "rework_rate":
+          return reworkRate;
+        case "sla_breach_pct":
+          return Number(slaBreachPct ?? 0);
+        case "bottleneck_score":
+          return bottleneckScore;
+        default:
+          return avgWaitHours;
+      }
+    };
+    const mVal = pickMetric(heatmapMetric);
     if (totalCount > 0) metricValues.push(mVal);
 
     const metrics: BpmnStepMetrics = {
@@ -987,17 +1134,29 @@ export function computeBpmnAnalytics(
       stepLabel: node.label,
       pendingCount,
       completedCount,
+      unknownStatusCount,
       totalCount,
+      objectCount,
       avgWaitHours,
+      medianWaitHours,
+      p90WaitHours,
+      p95WaitHours,
       minWaitHours,
       maxWaitHours,
+      sumWaitHours,
+      standardAvg,
+      stdDevPct,
       slaHours,
       overdueCount,
       slaBreachPct,
       reworkCount,
       reworkRate,
+      revisitCount,
+      backtrackCount,
+      selfLoopCount,
       assigneeCount,
       bottleneckScore,
+      bottleneckCategories,
       flowSharePct,
       matchedRule,
       severity,
@@ -1023,15 +1182,23 @@ export function computeBpmnAnalytics(
     const m = stepMap[node.id];
     if (!m) continue;
     const rawVal =
-      heatmapMetric === "max_wait"
+      heatmapMetric === "p90_wait"
+        ? Number(m.p90WaitHours ?? m.avgWaitHours ?? 0)
+        : heatmapMetric === "max_wait"
         ? m.maxWaitHours
         : heatmapMetric === "pending_count"
         ? m.pendingCount
+        : heatmapMetric === "rework_rate"
+        ? m.reworkRate
+        : heatmapMetric === "sla_breach_pct"
+        ? Number(m.slaBreachPct ?? 0)
+        : heatmapMetric === "bottleneck_score"
+        ? m.bottleneckScore
         : m.avgWaitHours;
     const span = Math.max(1e-6, maxMetricValue - minMetricValue);
     m.heatRatio = m.totalCount === 0 ? 0 : maxMetricValue === minMetricValue ? (rawVal > 0 ? 0.5 : 0) : (rawVal - minMetricValue) / span;
     if (!m.isBottleneck) {
-      m.isBottleneck = m.pendingCount > 0 && (m.heatRatio >= 0.72 || m.avgWaitHours > m.slaHours * 1.15);
+      m.isBottleneck = m.pendingCount > 0 && (m.heatRatio >= 0.72 || (m.slaHours != null && m.slaHours > 0 && m.avgWaitHours > m.slaHours * 1.15));
     }
 
     totalPendingRequests += m.pendingCount;

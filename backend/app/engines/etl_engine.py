@@ -18,6 +18,7 @@ from app.core.cache import cache_manager
 from app.core.security import decrypt_secret
 from app.core.sql_guard import validate_readonly_sql_ast
 from app.core.validation import normalize_digits, parse_flexible_date
+from app.engines.process_contract import parse_persian_float
 from app.database import db_session_scope
 from app.engines.connectors import (
     DataConnectorEngine,
@@ -75,6 +76,55 @@ def _get_pipeline_lock(pipeline_id: str) -> threading.Lock:
         if pipeline_id not in _PIPELINE_LOCKS:
             _PIPELINE_LOCKS[pipeline_id] = threading.Lock()
         return _PIPELINE_LOCKS[pipeline_id]
+
+
+def _compute_typed_max_cursor(series: Any) -> Optional[str]:
+    """Computes typed maximum cursor value (numeric, datetime/Jalali, or fallback string) without lexicographic drift."""
+    import pandas as pd
+
+    non_null = series.dropna()
+    if len(non_null) == 0:
+        return None
+    if pd.api.types.is_numeric_dtype(non_null):
+        m = non_null.max()
+        return str(int(m)) if pd.api.types.is_integer_dtype(non_null) else str(m)
+    if pd.api.types.is_datetime64_any_dtype(non_null):
+        m = non_null.max()
+        return m.isoformat() if hasattr(m, "isoformat") else str(m)
+
+    vals = [v for v in non_null.tolist() if str(v).strip() != ""]
+    if not vals:
+        return None
+
+    # Check if purely numeric strings (including Persian/Arabic digits)
+    num_pairs: list[tuple[float, str]] = []
+    all_num = True
+    for v in vals:
+        pv = parse_persian_float(v)
+        if pv is None:
+            all_num = False
+            break
+        num_pairs.append((pv, str(v).strip()))
+    if all_num and num_pairs:
+        best_num, best_raw = max(num_pairs, key=lambda x: x[0])
+        if float(best_num).is_integer() and "." not in best_raw and "٫" not in best_raw:
+            return str(int(best_num))
+        return best_raw
+
+    # Check if temporal strings (ISO or Jalali)
+    dt_pairs: list[tuple[datetime, str]] = []
+    all_dt = True
+    for v in vals:
+        dt = parse_flexible_date(v)
+        if dt is None:
+            all_dt = False
+            break
+        dt_pairs.append((dt, str(v).strip()))
+    if all_dt and dt_pairs:
+        _, best_raw = max(dt_pairs, key=lambda x: x[0])
+        return best_raw
+
+    return max(str(v).strip() for v in vals)
 
 
 def _acquire_distributed_etl_lock(pipeline_id: str, ttl_sec: int) -> tuple[bool, Optional[str], Any]:
@@ -576,9 +626,10 @@ def run_etl_pipeline(
                 if inc_col:
                     s_inc = sanitize_identifier(inc_col)
                     if s_inc in transformed_df.columns and len(transformed_df) > 0:
-                        max_cursor = str(transformed_df[s_inc].max())
-                        checkpoint.last_cursor_value = max_cursor
-                        logs.append(f"Updated checkpoint cursor {s_inc} = {max_cursor}")
+                        max_cursor = _compute_typed_max_cursor(transformed_df[s_inc])
+                        if max_cursor is not None:
+                            checkpoint.last_cursor_value = max_cursor
+                            logs.append(f"Updated checkpoint cursor {s_inc} = {max_cursor}")
                 checkpoint.last_success_at = datetime.now(timezone.utc)
 
                 total_res = warehouse.execute_query(f'SELECT COUNT(*) AS cnt FROM "{dataset.warehouse_table}"')

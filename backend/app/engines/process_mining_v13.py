@@ -7,6 +7,7 @@ import math
 import re
 import statistics
 from collections import Counter, defaultdict
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from sqlalchemy.orm import Session
@@ -16,6 +17,7 @@ from app.core.rls_cls import (
     apply_cls_and_masking,
     build_data_security_context,
     build_security_cte_sql,
+    build_security_projection_and_where,
 )
 from app.core.security import decrypt_secret
 from app.core.tenant import get_data_source_for_org
@@ -25,7 +27,23 @@ from app.core.validation import (
     safe_eval_arithmetic_ast,
     validate_formula_ast_only,
 )
+from app.engines.bottleneck_rules import (
+    load_active_bottleneck_rule,
+    score_steps_with_rule,
+)
 from app.engines.connectors import DataConnectorEngine, sql_dialect_for_source, validate_readonly_sql
+from app.engines.process_contract import (
+    DATA_DICTIONARY_VERSION,
+    KPI_FORMULA_VERSION,
+    compute_event_object_trace_analytics,
+    is_finished_status_text,
+    parse_persian_float,
+    sql_norm_col,
+    sql_numeric_expr,
+    sql_status_bucket_expr,
+    sql_timestamp_expr,
+    suggest_canonical_mapping,
+)
 from app.engines.warehouse import sanitize_identifier, warehouse
 from app.models.data import DataSource, DataSourceCredential, Dataset
 from app.models.identity import User
@@ -116,31 +134,15 @@ def _token_similarity(a: str, b: str) -> float:
 
 
 def _sql_norm_col(col: str) -> str:
-    return (
-        f'TRIM(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(CAST("{col}" AS VARCHAR), \'\'), '
-        f"'ي', 'ی'), 'ى', 'ی'), 'ك', 'ک'), CHR(8204), ' '))"
-    )
+    return sql_norm_col(col)
 
 
-def _sql_ascii_digits(expr: str) -> str:
-    return (
-        f"TRANSLATE(CAST({expr} AS VARCHAR), "
-        f"'۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789')"
-    )
+def _sql_num_expr(col: str, col_type: Optional[str] = None) -> str:
+    return sql_numeric_expr(col, col_type)
 
 
-def _sql_num_expr(col: str) -> str:
-    quoted_col = f'"{col}"'
-    cleaned = f"REPLACE(REPLACE(REPLACE(TRIM({_sql_ascii_digits(quoted_col)}), '٫', '.'), '٬', ''), ',', '')"
-    return f"TRY_CAST(NULLIF({cleaned}, '') AS DOUBLE)"
-
-
-def _sql_ts_expr(col: str) -> str:
-    norm_s = _sql_ascii_digits(f'"{col}"')
-    return (
-        f'COALESCE(TRY_CAST("{col}" AS TIMESTAMP), '
-        f"TRY_CAST(REPLACE({norm_s}, '/', '-') AS TIMESTAMP))"
-    )
+def _sql_ts_expr(col: str, col_type: Optional[str] = None) -> str:
+    return sql_timestamp_expr(col, col_type)
 
 
 def _decrypt_ds_creds(db: Session, data_source_id: str) -> dict[str, Any]:
@@ -245,7 +247,36 @@ def inspect_external_db_for_process_mining(
             }
             for row in df.head(preview_limit).to_dict(orient="records")
         ]
-        # Auto-suggest standard process mining columns
+        # Auto-suggest standard process mining columns via unified 14-field contract + fallback aliases
+        canon_sug = suggest_canonical_mapping([{"name": str(c["name"])} for c in columns])
+        cm = canon_sug.get("mapping") or {}
+        if cm.get("step_name"):
+            suggested_map["activity"] = cm["step_name"]
+        if cm.get("object_id"):
+            suggested_map["case_id"] = cm["object_id"]
+        if cm.get("entered_at"):
+            suggested_map["timestamp"] = cm["entered_at"]
+        if cm.get("exited_at"):
+            suggested_map["end_time"] = cm["exited_at"]
+        if cm.get("wait_value"):
+            suggested_map["wait_hours"] = cm["wait_value"]
+        if cm.get("standard_value"):
+            suggested_map["sla_hours"] = cm["standard_value"]
+        if cm.get("assignee"):
+            suggested_map["actor"] = cm["assignee"]
+        if cm.get("status"):
+            suggested_map["status"] = cm["status"]
+        if cm.get("process_name"):
+            suggested_map["process_name"] = cm["process_name"]
+        if cm.get("row_id"):
+            suggested_map["row_id"] = cm["row_id"]
+        if cm.get("org_post"):
+            suggested_map["org_post"] = cm["org_post"]
+        if cm.get("office"):
+            suggested_map["office"] = cm["office"]
+        if cm.get("deputy"):
+            suggested_map["deputy"] = cm["deputy"]
+
         alias_map = {
             "activity": ["step_name", "activity", "activity_name", "step", "task", "گام", "مرحله"],
             "case_id": ["case_id", "request_code", "request_id", "case_code", "instance_id", "ticket_id", "پرونده", "شماره_درخواست"],
@@ -260,6 +291,8 @@ def inspect_external_db_for_process_mining(
         }
         col_lows = {str(c["name"]).lower(): str(c["name"]) for c in columns}
         for key, aliases in alias_map.items():
+            if suggested_map.get(key):
+                continue
             for al in aliases:
                 if al in col_lows:
                     suggested_map[key] = col_lows[al]
@@ -707,6 +740,38 @@ def run_process_mining_v13(
     total_rows = 0
     source_provenance: dict[str, Any] = {"source_mode": mode}
 
+    allowed_edges: set[tuple[str, str]] = set()
+    for fl in flows:
+        s_act = acts_by_elem.get(fl.source_element_id)
+        t_act = acts_by_elem.get(fl.target_element_id)
+        if s_act and t_act and s_act.activity_type != "startEvent" and t_act.activity_type != "endEvent":
+            allowed_edges.add((s_act.stable_step_id, t_act.stable_step_id))
+
+    def _resolve_stable(step_name: str, explicit_sid: Optional[str] = None) -> Optional[str]:
+        if explicit_sid and explicit_sid in acts_by_stable:
+            return explicit_sid
+        ns = normalize_persian_text(step_name)
+        m = step_map_lookup.get(ns)
+        if m:
+            return m.stable_step_id
+        for sid, act in acts_by_stable.items():
+            if normalize_persian_text(act.name) == ns or sid == step_name:
+                return sid
+        return None
+
+    sql_trace_done = False
+    step_loops: Counter[str] = Counter()
+    step_handoffs: Counter[str] = Counter()
+    transitions: Counter[tuple[str, str]] = Counter()
+    variant_counter: Counter[tuple[str, ...]] = Counter()
+    sql_variants: list[dict[str, Any]] = []
+    deviations_list: list[dict[str, Any]] = []
+    lead_times: list[float] = []
+    sql_total_cases = 0
+    sql_conformant_cases = 0
+    sql_avg_lead_h: Optional[float] = None
+    contract_ana: dict[str, Any] = {}
+
     if mode == "offline_dataset":
         if not (link and link.dataset_id):
             raise ValueError("برای اجرای کاوش آفلاین، اتصال مجموعه‌داده (Dataset) الزامی است.")
@@ -717,18 +782,25 @@ def run_process_mining_v13(
         )
         if not ds:
             raise ValueError("مجموعه‌داده متصل‌شده یافت نشد.")
-        source_provenance = {"source_mode": "offline_dataset", "dataset_id": ds.id, "dataset_name": ds.name}
+        source_provenance = {
+            "source_mode": "offline_dataset",
+            "dataset_id": ds.id,
+            "dataset_name": ds.name,
+            "dataset_data_version": ds.data_version,
+            "is_stale": False,
+        }
         col_map = dict(link.column_mapping_json or {})
         step_col = col_map.get("activity") or col_map.get("step_name")
         if not step_col:
             raise ValueError("ستون نام گام/فعالیت در نگاشت دیتاست مشخص نشده است.")
 
-        case_col = col_map.get("case_id")
-        ts_col = col_map.get("timestamp") or col_map.get("start_time")
-        wait_col = col_map.get("wait_hours")
+        case_col = col_map.get("case_id") or col_map.get("object_id") or col_map.get("request_id")
+        ts_col = col_map.get("timestamp") or col_map.get("entered_at") or col_map.get("start_time")
+        end_ts_col = col_map.get("end_time") or col_map.get("exited_at")
+        wait_col = col_map.get("wait_hours") or col_map.get("wait_value")
         proc_dur_col = col_map.get("processing_hours")
-        sla_col = col_map.get("sla_hours")
-        actor_col = col_map.get("actor")
+        sla_col = col_map.get("sla_hours") or col_map.get("standard_value")
+        actor_col = col_map.get("actor") or col_map.get("assignee")
         status_col = col_map.get("status")
         rework_col = col_map.get("rework_flag")
         proc_col = col_map.get("process_name")
@@ -736,20 +808,22 @@ def run_process_mining_v13(
 
         if not wait_col:
             uncomputable.append({"metric": "avg_wait_hours/median/p90", "reason_fa": "ستون مدت انتظار در دیتاست نگاشت نشده است.", "reason_en": "wait_hours column not mapped"})
-        if not proc_dur_col:
+        if not proc_dur_col and not (ts_col and end_ts_col):
             uncomputable.append({"metric": "avg_processing_hours", "reason_fa": "ستون مدت زمان پردازش در دیتاست وجود ندارد.", "reason_en": "processing_hours column not mapped"})
         if not case_col:
             uncomputable.append({"metric": "lead_time_hours/conformance", "reason_fa": "ستون شناسه پرونده (case_id) نگاشت نشده است؛ تحلیل ترتیب مسیرها محدود است.", "reason_en": "case_id column not mapped"})
 
         cols_meta = warehouse.describe_table(ds.warehouse_table)
+        col_t_map = {str(m.get("column_name")): str(m.get("column_type") or "") for m in cols_meta if m.get("column_name")}
         sec_ctx = build_data_security_context(db, user, dataset_id=ds.id)
-        cte_sql, base_params, visible_cols = build_security_cte_sql(ds.warehouse_table, cols_meta, sec_ctx)
-        if step_col not in visible_cols:
+        sub_sql, base_params, visible_cols = build_security_projection_and_where(ds.warehouse_table, cols_meta, sec_ctx)
+        vis_set = set(visible_cols)
+        if step_col not in vis_set:
             raise ValueError("دسترسی به ستون گام فرآیند طبق سیاست امنیت ستونی (CLS) محدود شده است.")
 
         where_parts = [f"{_sql_norm_col(step_col)} <> ''"]
         params = list(base_params)
-        if proc_col and proc_filter and proc_col in visible_cols:
+        if proc_col and proc_filter and proc_col in vis_set:
             where_parts.append(f"{_sql_norm_col(proc_col)} = ?")
             params.append(normalize_persian_text(proc_filter))
         if step_filter_set:
@@ -757,181 +831,293 @@ def run_process_mining_v13(
             where_parts.append(f"{_sql_norm_col(step_col)} IN ({placeholders})")
             params.extend(sorted(step_filter_set))
 
-        # 100% SQL pushdown step aggregation over full dataset (handles Persian/Arabic numerals & decimals)
-        wait_expr = f"COALESCE({_sql_num_expr(wait_col)}, 0.0)" if wait_col and wait_col in visible_cols else "NULL"
-        proc_expr = f"COALESCE({_sql_num_expr(proc_dur_col)}, 0.0)" if proc_dur_col and proc_dur_col in visible_cols else "NULL"
-        sla_expr = _sql_num_expr(sla_col) if sla_col and sla_col in visible_cols else "NULL"
-        pending_expr = (
-            f"CASE WHEN LOWER(COALESCE(CAST(\"{status_col}\" AS VARCHAR), '')) IN ('completed','done','closed','approved','تکمیل','پایان','بسته') THEN 0 ELSE 1 END"
-            if status_col and status_col in visible_cols
-            else "1"
+        ts_valid = ts_col if (ts_col and ts_col in vis_set) else None
+        if (dt_from is not None or dt_to is not None) and ts_valid:
+            ts_filt_expr = _sql_ts_expr(ts_valid, col_t_map.get(ts_valid))
+            if dt_from is not None:
+                where_parts.append(f"{ts_filt_expr} >= TRY_CAST(? AS TIMESTAMPTZ)")
+                params.append(dt_from.isoformat())
+            if dt_to is not None:
+                where_parts.append(f"{ts_filt_expr} <= TRY_CAST(? AS TIMESTAMPTZ)")
+                params.append(dt_to.isoformat())
+
+        base_cte = (
+            f"_v13_sec AS ({sub_sql}), "
+            f"_proc_base AS (SELECT *, ROW_NUMBER() OVER () AS __v13_seq_idx FROM _v13_sec WHERE {' AND '.join(where_parts)})"
         )
+
+        # 100% SQL pushdown step aggregation over full dataset (handles Persian/Arabic numerals, Jalali & nullable SLA)
+        wait_expr = _sql_num_expr(wait_col, col_t_map.get(wait_col)) if wait_col and wait_col in vis_set else "CAST(NULL AS DOUBLE)"
+        proc_expr = _sql_num_expr(proc_dur_col, col_t_map.get(proc_dur_col)) if proc_dur_col and proc_dur_col in vis_set else "CAST(NULL AS DOUBLE)"
+        sla_raw_expr = _sql_num_expr(sla_col, col_t_map.get(sla_col)) if sla_col and sla_col in vis_set else "CAST(NULL AS DOUBLE)"
+        sla_expr = f"CASE WHEN {sla_raw_expr} > 0 THEN {sla_raw_expr} ELSE CAST(NULL AS DOUBLE) END"
+        if status_col and status_col in vis_set:
+            status_case = sql_status_bucket_expr(
+                status_col,
+                custom_finished=col_map.get("finished_status_values"),
+                custom_in_progress=col_map.get("pending_status_values"),
+            )
+            pending_expr = f"CASE WHEN {status_case} = 'finished' THEN 0 ELSE 1 END"
+        else:
+            pending_expr = "1"
         rework_expr = (
             f"CASE WHEN LOWER(COALESCE(CAST(\"{rework_col}\" AS VARCHAR), '')) IN ('1','true','yes','rework','بله','دوباره‌کاری') THEN 1 ELSE 0 END"
-            if rework_col and rework_col in visible_cols
+            if rework_col and rework_col in vis_set
             else "0"
         )
-        overdue_expr = (
-            f"CASE WHEN ({wait_expr} > COALESCE({sla_expr}, 999999)) THEN 1 ELSE 0 END"
-            if wait_col and sla_col and wait_col in visible_cols and sla_col in visible_cols
-            else (
-                f"CASE WHEN LOWER(COALESCE(CAST(\"{status_col}\" AS VARCHAR), '')) LIKE '%تاخیر%' OR LOWER(COALESCE(CAST(\"{status_col}\" AS VARCHAR), '')) LIKE '%overdue%' THEN 1 ELSE 0 END"
-                if status_col and status_col in visible_cols
-                else "0"
+        if wait_col and sla_col and wait_col in vis_set and sla_col in vis_set:
+            overdue_expr = f"CASE WHEN {wait_expr} IS NOT NULL AND {sla_expr} IS NOT NULL AND {wait_expr} > {sla_expr} THEN 1 ELSE 0 END"
+        elif status_col and status_col in vis_set:
+            overdue_expr = (
+                f"CASE WHEN LOWER(COALESCE(CAST(\"{status_col}\" AS VARCHAR), '')) LIKE '%تاخیر%' "
+                f"OR LOWER(COALESCE(CAST(\"{status_col}\" AS VARCHAR), '')) LIKE '%overdue%' THEN 1 ELSE 0 END"
             )
-        )
-        actor_sel = _sql_norm_col(actor_col) if actor_col and actor_col in visible_cols else "NULL"
-
-        # If date bounds are active and ts_col exists, fetch bounded filtered events so Jalali & Persian-digit timestamps filter accurately too
-        if (dt_from is not None or dt_to is not None) and ts_col and ts_col in visible_cols:
-            ts_sel = _sql_ts_expr(ts_col)
-            ts_raw_sel = f'CAST("{ts_col}" AS VARCHAR)'
-            cid_sel = _sql_norm_col(case_col) if case_col and case_col in visible_cols else "''"
-            actor_tr_sel = _sql_norm_col(actor_col) if actor_col and actor_col in visible_cols else "''"
-            flt_sql = (
-                f"WITH {cte_sql} "
-                f"SELECT {cid_sel} AS cid, {_sql_norm_col(step_col)} AS sname, "
-                f"{ts_sel} AS ts, {ts_raw_sel} AS ts_raw, {actor_tr_sel} AS actor, "
-                f"{wait_expr} AS wait_h, {proc_expr} AS proc_h, {sla_expr} AS sla_h, "
-                f"{pending_expr} AS pend, {overdue_expr} AS over_d, {rework_expr} AS rew "
-                f'FROM "{ds.warehouse_table}" WHERE {" AND ".join(where_parts)} LIMIT 50000'
-            )
-            flt_res = warehouse.execute_query(flt_sql, params, limit=50000)
-            grouped_flt: dict[str, list[dict[str, Any]]] = defaultdict(list)
-            for idx_f, tr in enumerate(flt_res["rows"]):
-                parsed_ts = None
-                raw_ts_v = tr.get("ts") if tr.get("ts") is not None else tr.get("ts_raw")
-                if raw_ts_v is not None:
-                    try:
-                        parsed_ts = parse_flexible_date(raw_ts_v)
-                    except Exception:
-                        parsed_ts = None
-                if dt_from is not None and (parsed_ts is None or parsed_ts < dt_from):
-                    continue
-                if dt_to is not None and (parsed_ts is None or parsed_ts > dt_to):
-                    continue
-                sname = str(tr["sname"])
-                ev_item = {
-                    "case_code": str(tr["cid"] or f"ROW_{idx_f + 1}"),
-                    "step_name": sname,
-                    "ts": parsed_ts,
-                    "actor": str(tr.get("actor") or ""),
-                    "wait_hours": float(tr["wait_h"]) if tr.get("wait_h") is not None else None,
-                    "processing_hours": float(tr["proc_h"]) if tr.get("proc_h") is not None else None,
-                    "sla_hours": float(tr["sla_h"]) if tr.get("sla_h") is not None else None,
-                    "is_rework": bool(tr.get("rew")),
-                    "is_pending": bool(tr.get("pend")),
-                    "is_overdue": bool(tr.get("over_d")),
-                    "status": "pending" if tr.get("pend") else "completed",
-                }
-                grouped_flt[sname].append(ev_item)
-                if case_col and str(tr.get("cid") or "").strip():
-                    rows_events.append(ev_item)
-            rows_events.sort(key=lambda r: (r["case_code"], r["ts"].isoformat() if hasattr(r.get("ts"), "isoformat") else ""))
-            total_rows = sum(len(v) for v in grouped_flt.values())
-            step_sql_stats = {}
-            for sname, items in grouped_flt.items():
-                waits = [float(i["wait_hours"]) for i in items if i["wait_hours"] is not None]
-                procs = [float(i["processing_hours"]) for i in items if i["processing_hours"] is not None]
-                slas = [float(i["sla_hours"]) for i in items if i["sla_hours"] is not None]
-                sw = sorted(waits)
-                p90 = sw[min(len(sw) - 1, int(0.9 * len(sw)))] if sw else None
-                pending = sum(1 for i in items if i["is_pending"])
-                step_sql_stats[sname] = {
-                    "volume_count": len(items),
-                    "pending_count": pending,
-                    "completed_count": len(items) - pending,
-                    "avg_wait_hours": round(sum(waits) / len(waits), 2) if waits else None,
-                    "median_wait_hours": round(statistics.median(waits), 2) if waits else None,
-                    "p90_wait_hours": round(p90, 2) if p90 is not None else None,
-                    "max_wait_hours": round(max(waits), 2) if waits else None,
-                    "avg_processing_hours": round(sum(procs) / len(procs), 2) if procs else None,
-                    "sla_target_hours": round(sum(slas) / len(slas), 2) if slas else None,
-                    "overdue_count": sum(1 for i in items if i["is_overdue"]),
-                    "rework_count": sum(1 for i in items if i["is_rework"]),
-                    "unique_actors": len({i["actor"] for i in items if i["actor"]}),
-                }
         else:
-            agg_sql = (
-                f"WITH {cte_sql} "
-                f"SELECT {_sql_norm_col(step_col)} AS step_name, "
-                f"COUNT(*) AS volume_count, "
-                f"SUM({pending_expr}) AS pending_count, "
-                f"COUNT(*) - SUM({pending_expr}) AS completed_count, "
-                f"AVG({wait_expr}) AS avg_wait, "
-                f"MEDIAN({wait_expr}) AS median_wait, "
-                f"QUANTILE_CONT({wait_expr}, 0.9) AS p90_wait, "
-                f"MAX({wait_expr}) AS max_wait, "
-                f"AVG({proc_expr}) AS avg_proc, "
-                f"AVG({sla_expr}) AS sla_target, "
-                f"SUM({overdue_expr}) AS overdue_cnt, "
-                f"SUM({rework_expr}) AS rework_cnt, "
-                f"COUNT(DISTINCT {actor_sel}) AS unique_actors "
-                f'FROM "{ds.warehouse_table}" WHERE {" AND ".join(where_parts)} GROUP BY 1 ORDER BY volume_count DESC'
-            )
-            agg_res = warehouse.execute_query(agg_sql, params, limit=500)
-            step_rows = agg_res["rows"]
-            total_rows = sum(int(r.get("volume_count") or 0) for r in step_rows)
+            overdue_expr = "0"
+        actor_sel = _sql_norm_col(actor_col) if actor_col and actor_col in vis_set else "''"
 
-            # Pull bounded ordered traces for conformance & handoff mining when case_id exists
-            if case_col and case_col in visible_cols:
-                ts_sel = _sql_ts_expr(ts_col) if ts_col and ts_col in visible_cols else "NULL"
-                ts_raw_sel = f'CAST("{ts_col}" AS VARCHAR)' if ts_col and ts_col in visible_cols else "NULL"
-                actor_tr_sel = _sql_norm_col(actor_col) if actor_col and actor_col in visible_cols else "''"
-                tr_where = where_parts + [f"{_sql_norm_col(case_col)} <> ''"]
-                trace_sql = (
-                    f"WITH {cte_sql} "
-                    f"SELECT {_sql_norm_col(case_col)} AS cid, {_sql_norm_col(step_col)} AS sname, "
-                    f"{ts_sel} AS ts, {ts_raw_sel} AS ts_raw, {actor_tr_sel} AS actor, "
-                    f"{wait_expr} AS wait_h, {sla_expr} AS sla_h, {rework_expr} AS rew "
-                    f'FROM "{ds.warehouse_table}" WHERE {" AND ".join(tr_where)} '
-                    f"ORDER BY cid, ts NULLS LAST LIMIT 50000"
-                )
-                tr_res = warehouse.execute_query(trace_sql, params, limit=50000)
-                for tr in tr_res["rows"]:
-                    parsed_ts = None
-                    raw_ts_v = tr.get("ts") if tr.get("ts") is not None else tr.get("ts_raw")
-                    if raw_ts_v is not None:
-                        try:
-                            parsed_ts = parse_flexible_date(raw_ts_v)
-                        except Exception:
-                            parsed_ts = None
-                    rows_events.append(
-                        {
-                            "case_code": str(tr["cid"]),
-                            "step_name": str(tr["sname"]),
-                            "ts": parsed_ts,
-                            "actor": str(tr.get("actor") or ""),
-                            "wait_hours": float(tr["wait_h"]) if tr.get("wait_h") is not None else None,
-                            "sla_hours": float(tr["sla_h"]) if tr.get("sla_h") is not None else None,
-                            "is_rework": bool(tr.get("rew")),
-                            "processing_hours": None,
-                            "status": "completed",
-                        }
-                    )
-                rows_events.sort(
-                    key=lambda r: (
-                        r["case_code"],
-                        r["ts"].isoformat() if hasattr(r.get("ts"), "isoformat") else "",
-                    )
-                )
-            step_sql_stats = {
-                str(r["step_name"]): {
-                    "volume_count": int(r.get("volume_count") or 0),
-                    "pending_count": int(r.get("pending_count") or 0),
-                    "completed_count": int(r.get("completed_count") or 0),
-                    "avg_wait_hours": round(float(r["avg_wait"]), 2) if r.get("avg_wait") is not None else None,
-                    "median_wait_hours": round(float(r["median_wait"]), 2) if r.get("median_wait") is not None else None,
-                    "p90_wait_hours": round(float(r["p90_wait"]), 2) if r.get("p90_wait") is not None else None,
-                    "max_wait_hours": round(float(r["max_wait"]), 2) if r.get("max_wait") is not None else None,
-                    "avg_processing_hours": round(float(r["avg_proc"]), 2) if r.get("avg_proc") is not None else None,
-                    "sla_target_hours": round(float(r["sla_target"]), 2) if r.get("sla_target") is not None else None,
-                    "overdue_count": int(r.get("overdue_cnt") or 0),
-                    "rework_count": int(r.get("rework_cnt") or 0),
-                    "unique_actors": int(r.get("unique_actors") or 0),
-                }
-                for r in step_rows
+        agg_sql = (
+            f"WITH {base_cte} "
+            f"SELECT {_sql_norm_col(step_col)} AS step_name, "
+            f"COUNT(*) AS volume_count, "
+            f"SUM({pending_expr}) AS pending_count, "
+            f"COUNT(*) - SUM({pending_expr}) AS completed_count, "
+            f"AVG({wait_expr}) AS avg_wait, "
+            f"MEDIAN({wait_expr}) AS median_wait, "
+            f"QUANTILE_CONT({wait_expr}, 0.9) AS p90_wait, "
+            f"MAX({wait_expr}) AS max_wait, "
+            f"AVG({proc_expr}) AS avg_proc, "
+            f"AVG({sla_expr}) AS sla_target, "
+            f"SUM({overdue_expr}) AS overdue_cnt, "
+            f"SUM({rework_expr}) AS rework_cnt, "
+            f"COUNT(DISTINCT NULLIF({actor_sel}, '')) AS unique_actors "
+            f"FROM _proc_base GROUP BY 1 ORDER BY volume_count DESC"
+        )
+        agg_res = warehouse.execute_query(agg_sql, params, limit=500)
+        step_rows = agg_res["rows"]
+        total_rows = sum(int(r.get("volume_count") or 0) for r in step_rows)
+
+        step_sql_stats = {
+            str(r["step_name"]): {
+                "volume_count": int(r.get("volume_count") or 0),
+                "pending_count": int(r.get("pending_count") or 0),
+                "completed_count": int(r.get("completed_count") or 0),
+                "avg_wait_hours": round(float(r["avg_wait"]), 2) if r.get("avg_wait") is not None else None,
+                "median_wait_hours": round(float(r["median_wait"]), 2) if r.get("median_wait") is not None else None,
+                "p90_wait_hours": round(float(r["p90_wait"]), 2) if r.get("p90_wait") is not None else None,
+                "max_wait_hours": round(float(r["max_wait"]), 2) if r.get("max_wait") is not None else None,
+                "avg_processing_hours": round(float(r["avg_proc"]), 2) if r.get("avg_proc") is not None else None,
+                "sla_target_hours": round(float(r["sla_target"]), 2) if r.get("sla_target") is not None else None,
+                "overdue_count": int(r.get("overdue_cnt") or 0),
+                "rework_count": int(r.get("rework_cnt") or 0),
+                "unique_actors": int(r.get("unique_actors") or 0),
             }
+            for r in step_rows
+        }
+
+        # Unified contract analytics across 100% of rows
+        contract_cfg = {
+            "process_name": proc_col if (proc_col and proc_col in vis_set) else None,
+            "object_id": case_col if (case_col and case_col in vis_set) else None,
+            "row_id": (col_map.get("row_id") if col_map.get("row_id") in vis_set else None),
+            "step_name": step_col,
+            "entered_at": ts_valid,
+            "exited_at": end_ts_col if (end_ts_col and end_ts_col in vis_set) else None,
+            "wait_value": wait_col if (wait_col and wait_col in vis_set) else None,
+            "standard_value": sla_col if (sla_col and sla_col in vis_set) else None,
+            "sla_hours": sla_col if (sla_col and sla_col in vis_set) else None,
+            "status": status_col if (status_col and status_col in vis_set) else None,
+            "assignee": actor_col if (actor_col and actor_col in vis_set) else None,
+            "org_post": col_map.get("org_post") if col_map.get("org_post") in vis_set else None,
+            "office": col_map.get("office") if col_map.get("office") in vis_set else None,
+            "deputy": col_map.get("deputy") if col_map.get("deputy") in vis_set else None,
+            "wait_unit": str(col_map.get("wait_unit") or "hours"),
+            "standard_unit": str(col_map.get("standard_unit") or "hours"),
+            "display_unit": str(col_map.get("display_unit") or "hours"),
+        }
+        contract_ana = compute_event_object_trace_analytics(
+            base_cte,
+            params,
+            contract_cfg,
+            active_process=proc_filter,
+            eff_ctx=sec_ctx,
+            wait_unit=contract_cfg["wait_unit"],
+            standard_unit=contract_cfg["standard_unit"],
+            display_unit=contract_cfg["display_unit"],
+            cols_meta=cols_meta,
+        )
+
+        # 100%-Row SQL Trace Conformance, Loops, Handoffs, Variants & Lead Time (ZERO 50k LIMIT!)
+        if case_col and case_col in vis_set and total_rows > 0:
+            sql_trace_done = True
+            cid_sel = _sql_norm_col(case_col)
+            sname_sel = _sql_norm_col(step_col)
+            ts_sel = _sql_ts_expr(ts_valid, col_t_map.get(ts_valid)) if ts_valid else "CAST(NULL AS TIMESTAMPTZ)"
+            end_sel = (
+                _sql_ts_expr(end_ts_col, col_t_map.get(end_ts_col))
+                if end_ts_col and end_ts_col in vis_set
+                else ts_sel
+            )
+            order_key = "COALESCE(ts, TIMESTAMPTZ '9999-12-31 00:00:00Z'), __v13_seq_idx"
+
+            # Build deterministic SQL mapping from normalized step name -> stable_step_id
+            sid_case_parts: list[str] = []
+            sid_params: list[str] = []
+            seen_norm_s: set[str] = set()
+            for ns_k, m_obj in step_map_lookup.items():
+                if ns_k and m_obj.stable_step_id and ns_k not in seen_norm_s:
+                    seen_norm_s.add(ns_k)
+                    sid_case_parts.append("WHEN LOWER(sname) = LOWER(?) THEN ?")
+                    sid_params.extend([ns_k, m_obj.stable_step_id])
+            for sid, a_obj in acts_by_stable.items():
+                ns_a = normalize_persian_text(a_obj.name)
+                if ns_a and ns_a not in seen_norm_s:
+                    seen_norm_s.add(ns_a)
+                    sid_case_parts.append("WHEN LOWER(sname) = LOWER(?) THEN ?")
+                    sid_params.extend([ns_a, sid])
+            sid_sql = (
+                f"(CASE {' '.join(sid_case_parts)} ELSE CAST(NULL AS VARCHAR) END)"
+                if sid_case_parts
+                else "CAST(NULL AS VARCHAR)"
+            )
+
+            allowed_edge_strs = sorted({f"{a}->{b}" for a, b in allowed_edges})
+            wrong_seq_sql = "0"
+            ws_params: list[str] = []
+            if allowed_edge_strs:
+                edge_ph = ", ".join("?" for _ in allowed_edge_strs)
+                wrong_seq_sql = (
+                    f"CASE WHEN prev_sid IS NOT NULL AND sid IS NOT NULL AND prev_sid <> sid "
+                    f"AND NOT ((prev_sid || '->' || sid) IN ({edge_ph})) THEN 1 ELSE 0 END"
+                )
+                ws_params.extend(allowed_edge_strs)
+            unexp_sql = "CASE WHEN prev_sname IS NULL AND sid IS NULL THEN 1 ELSE 0 END" if (version and acts_by_stable) else "0"
+
+            trace_ctes = (
+                f"{base_cte}, "
+                f"_v13_ev AS ("
+                f"  SELECT {cid_sel} AS cid, {sname_sel} AS sname, {ts_sel} AS ts, {end_sel} AS end_ts, "
+                f"  {actor_sel} AS actor, __v13_seq_idx, {sid_sql} AS sid "
+                f"  FROM _proc_base WHERE {cid_sel} <> ''"
+                f"), "
+                f"_v13_win AS ("
+                f"  SELECT *, "
+                f"  LAG(sname) OVER (PARTITION BY cid ORDER BY {order_key}) AS prev_sname, "
+                f"  LAG(actor) OVER (PARTITION BY cid ORDER BY {order_key}) AS prev_actor, "
+                f"  LAG(sid) OVER (PARTITION BY cid ORDER BY {order_key}) AS prev_sid, "
+                f"  ROW_NUMBER() OVER (PARTITION BY cid, sname ORDER BY {order_key}) AS occ_in_case "
+                f"  FROM _v13_ev"
+                f"), "
+                f"_v13_ord AS ("
+                f"  SELECT *, "
+                f"  CASE WHEN occ_in_case > 1 THEN 1 ELSE 0 END AS is_loop, "
+                f"  CASE WHEN prev_actor <> '' AND actor <> '' AND prev_actor <> actor THEN 1 ELSE 0 END AS is_handoff, "
+                f"  {wrong_seq_sql} AS is_wrong_seq, "
+                f"  {unexp_sql} AS is_unexp "
+                f"  FROM _v13_win"
+                f"), "
+                f"_v13_cases AS ("
+                f"  SELECT cid, "
+                f"  STRING_AGG(sname, '|||' ORDER BY {order_key}) AS path_str, "
+                f"  MAX(is_loop) AS has_loop, MAX(is_wrong_seq) AS has_wrong_seq, MAX(is_unexp) AS has_unexp, "
+                f"  EXTRACT(EPOCH FROM (MAX(COALESCE(end_ts, ts)) - MIN(ts))) / 3600.0 AS lead_h "
+                f"  FROM _v13_ord GROUP BY cid"
+                f")"
+            )
+            tr_params = params + sid_params + ws_params
+
+            lh_res = warehouse.execute_query(
+                f"WITH {trace_ctes} SELECT sname, SUM(is_loop) AS loops, SUM(is_handoff) AS handoffs FROM _v13_ord GROUP BY sname",
+                tr_params,
+                limit=500,
+            )
+            for lhr in lh_res["rows"]:
+                sn_k = str(lhr.get("sname") or "")
+                step_loops[sn_k] = int(lhr.get("loops") or 0)
+                step_handoffs[sn_k] = int(lhr.get("handoffs") or 0)
+
+            ed_res = warehouse.execute_query(
+                f"WITH {trace_ctes} SELECT prev_sname AS f, sname AS t, COUNT(*) AS cnt "
+                f"FROM _v13_ord WHERE prev_sname IS NOT NULL GROUP BY 1, 2 ORDER BY cnt DESC LIMIT 40",
+                tr_params,
+                limit=40,
+            )
+            for edr in ed_res["rows"]:
+                transitions[(str(edr["f"]), str(edr["t"]))] = int(edr.get("cnt") or 0)
+
+            csum_v13 = warehouse.execute_query(
+                f"WITH {trace_ctes} SELECT COUNT(*) AS total_cases, "
+                f"SUM(CASE WHEN has_loop = 0 AND has_wrong_seq = 0 AND has_unexp = 0 THEN 1 ELSE 0 END) AS conf_cases, "
+                f"AVG(CASE WHEN lead_h >= 0 THEN lead_h END) AS avg_lead_h "
+                f"FROM _v13_cases",
+                tr_params,
+            )
+            if csum_v13["rows"]:
+                sql_total_cases = int(csum_v13["rows"][0].get("total_cases") or 0)
+                sql_conformant_cases = int(csum_v13["rows"][0].get("conf_cases") or 0)
+                alh = csum_v13["rows"][0].get("avg_lead_h")
+                sql_avg_lead_h = round(float(alh), 2) if alh is not None else None
+
+            var_v13 = warehouse.execute_query(
+                f"WITH {trace_ctes} SELECT path_str, COUNT(*) AS cnt "
+                f"FROM _v13_cases GROUP BY path_str ORDER BY cnt DESC LIMIT 12",
+                tr_params,
+                limit=12,
+            )
+            for vr in var_v13["rows"]:
+                cnt_v = int(vr.get("cnt") or 0)
+                sql_variants.append({
+                    "path": [p for p in str(vr.get("path_str") or "").split("|||") if p],
+                    "case_count": cnt_v,
+                    "share_pct": round((cnt_v / max(1, sql_total_cases)) * 100.0, 1),
+                })
+
+            dev_v13 = warehouse.execute_query(
+                f"WITH {trace_ctes} "
+                f"SELECT cid, prev_sname, sname, is_loop, is_wrong_seq, is_unexp "
+                f"FROM _v13_ord "
+                f"WHERE is_loop = 1 OR is_wrong_seq = 1 OR is_unexp = 1 "
+                f"LIMIT 100",
+                tr_params,
+                limit=100,
+            )
+            for dr in dev_v13["rows"]:
+                cid_v = str(dr.get("cid") or "")
+                sn_v = str(dr.get("sname") or "")
+                ps_v = str(dr.get("prev_sname") or "")
+                if dr.get("is_loop"):
+                    deviations_list.append({
+                        "deviation_type": "self_loop_rework",
+                        "case_code": cid_v,
+                        "from_step": sn_v,
+                        "to_step": sn_v,
+                        "expected_step": "",
+                        "severity": "medium",
+                        "frequency": 1,
+                        "description": f"تکرار یا برگشت گام «{sn_v}» در پرونده {cid_v}",
+                    })
+                elif dr.get("is_wrong_seq"):
+                    deviations_list.append({
+                        "deviation_type": "wrong_sequence",
+                        "case_code": cid_v,
+                        "from_step": ps_v,
+                        "to_step": sn_v,
+                        "expected_step": "",
+                        "severity": "high",
+                        "frequency": 1,
+                        "description": f"انتقال خارج از مدل رسمی BPMN از «{ps_v}» به «{sn_v}»",
+                    })
+                elif dr.get("is_unexp"):
+                    deviations_list.append({
+                        "deviation_type": "unexpected_step",
+                        "case_code": cid_v,
+                        "from_step": sn_v,
+                        "to_step": "",
+                        "expected_step": "",
+                        "severity": "medium",
+                        "frequency": 1,
+                        "description": f"گام «{sn_v}» در مدل رسمی BPMN تعریف نشده است.",
+                    })
     elif mode == "external_db":
         if not (link and link.data_source_id):
             raise ValueError("برای اجرای کاوش آنلاین (external_db)، اتصال پایگاه‌داده ثبت‌شده الزامی است.")
@@ -940,24 +1126,25 @@ def run_process_mining_v13(
         if not step_col:
             raise ValueError("ستون نام گام/فعالیت در نگاشت پایگاه‌داده آنلاین مشخص نشده است.")
 
-        case_col = col_map.get("case_id")
-        ts_col = col_map.get("timestamp") or col_map.get("start_time")
-        wait_col = col_map.get("wait_hours")
+        case_col = col_map.get("case_id") or col_map.get("object_id") or col_map.get("request_id")
+        ts_col = col_map.get("timestamp") or col_map.get("entered_at") or col_map.get("start_time")
+        wait_col = col_map.get("wait_hours") or col_map.get("wait_value")
         proc_dur_col = col_map.get("processing_hours")
-        sla_col = col_map.get("sla_hours")
-        actor_col = col_map.get("actor")
+        sla_col = col_map.get("sla_hours") or col_map.get("standard_value")
+        actor_col = col_map.get("actor") or col_map.get("assignee")
         status_col = col_map.get("status")
         rework_col = col_map.get("rework_flag")
         proc_col = col_map.get("process_name")
         proc_filter = col_map.get("process_name_value")
 
+        ext_max_rows = 100000
         try:
             src, df = _extract_external_db_df(
                 db,
                 user=user,
                 data_source_id=link.data_source_id,
                 table_or_query=link.table_or_query,
-                max_rows=50000,
+                max_rows=ext_max_rows,
             )
         except PermissionError:
             raise
@@ -970,6 +1157,8 @@ def run_process_mining_v13(
             "data_source_name": src.name,
             "source_type": src.source_type,
             "table_or_query": link.table_or_query,
+            "window_capped": len(df) >= ext_max_rows,
+            "max_rows": ext_max_rows,
         }
 
         if step_col not in df.columns:
@@ -991,10 +1180,7 @@ def run_process_mining_v13(
         def _to_float(v: Any) -> Optional[float]:
             if v is None or (isinstance(v, float) and math.isnan(v)) or v == "":
                 return None
-            try:
-                return float(v)
-            except Exception:
-                return None
+            return parse_persian_float(v)
 
         for idx, row in enumerate(df.to_dict(orient="records")):
             sname = normalize_persian_text(str(row.get(step_col) or ""))
@@ -1015,14 +1201,15 @@ def run_process_mining_v13(
             total_rows += 1
             wait_v = _to_float(row.get(wait_col)) if wait_col and wait_col in row else None
             proc_v = _to_float(row.get(proc_dur_col)) if proc_dur_col and proc_dur_col in row else None
-            sla_v = _to_float(row.get(sla_col)) if sla_col and sla_col in row else None
-            status_raw = str(row.get(status_col) or "").strip().lower() if status_col and status_col in row else ""
-            is_completed = status_raw in ("completed", "done", "closed", "approved", "تکمیل", "تکمیل‌شده", "پایان", "بسته") if status_col else True
-            rew_raw = str(row.get(rework_col) or "").strip().lower() if rework_col and rework_col in row else ""
+            sla_raw_v = _to_float(row.get(sla_col)) if sla_col and sla_col in row else None
+            sla_v = sla_raw_v if (sla_raw_v is not None and sla_raw_v > 0) else None
+            status_raw = normalize_persian_text(str(row.get(status_col) or "")).lower() if status_col and status_col in row else ""
+            is_completed = is_finished_status_text(status_raw) if status_col else True
+            rew_raw = normalize_persian_text(str(row.get(rework_col) or "")).lower() if rework_col and rework_col in row else ""
             is_rew = rew_raw in ("1", "true", "yes", "rework", "بله", "دوباره‌کاری")
             actor_v = normalize_persian_text(str(row.get(actor_col) or "")) if actor_col and actor_col in row else ""
             is_overdue = (
-                (wait_v is not None and sla_v is not None and wait_v > sla_v)
+                (wait_v is not None and sla_v is not None and sla_v > 0 and wait_v > sla_v)
                 or ("تاخیر" in status_raw)
                 or ("overdue" in status_raw)
             )
@@ -1129,9 +1316,9 @@ def run_process_mining_v13(
         for sname, items in grouped.items():
             waits = [float(i.wait_hours) for i in items if i.wait_hours is not None]
             procs = [float(i.processing_hours) for i in items if i.processing_hours is not None]
-            slas = [float(i.sla_hours) for i in items if i.sla_hours is not None]
-            pending = sum(1 for i in items if i.status not in ("completed", "done", "closed", "تکمیل"))
-            overdue = sum(1 for i in items if i.wait_hours is not None and i.sla_hours is not None and i.wait_hours > i.sla_hours)
+            slas = [float(i.sla_hours) for i in items if i.sla_hours is not None and float(i.sla_hours) > 0]
+            pending = sum(1 for i in items if not is_finished_status_text(i.status))
+            overdue = sum(1 for i in items if i.wait_hours is not None and i.sla_hours is not None and float(i.sla_hours) > 0 and i.wait_hours > i.sla_hours)
             rew = sum(1 for i in items if i.is_rework)
             sw = sorted(waits)
             p90 = sw[min(len(sw) - 1, int(0.9 * len(sw)))] if sw else None
@@ -1150,132 +1337,118 @@ def run_process_mining_v13(
                 "unique_actors": len({i.actor_name for i in items if i.actor_name}),
             }
 
-    # Trace reconstruction for loops, handoffs, variants, lead time & conformance
-    traces: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for ev in rows_events:
-        traces[ev["case_code"]].append(ev)
+    if not sql_trace_done:
+        # Trace reconstruction for loops, handoffs, variants, lead time & conformance (external_db / live_instances)
+        traces: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for ev in rows_events:
+            traces[ev["case_code"]].append(ev)
 
-    step_loops: Counter[str] = Counter()
-    step_handoffs: Counter[str] = Counter()
-    transitions: Counter[tuple[str, str]] = Counter()
-    variant_counter: Counter[tuple[str, ...]] = Counter()
-    lead_times: list[float] = []
+        conformant_cases = 0
+        for cid, events in traces.items():
+            seq_names = [e["step_name"] for e in events]
+            variant_counter[tuple(seq_names)] += 1
+            seen_in_case: set[str] = set()
+            case_conformant = True
+            ts_vals = [e["ts"] for e in events if e.get("ts") is not None]
+            if len(ts_vals) >= 2:
+                try:
+                    delta_h = (ts_vals[-1] - ts_vals[0]).total_seconds() / 3600.0
+                    if delta_h >= 0:
+                        lead_times.append(delta_h)
+                except Exception:
+                    pass
 
-    allowed_edges: set[tuple[str, str]] = set()
-    for fl in flows:
-        s_act = acts_by_elem.get(fl.source_element_id)
-        t_act = acts_by_elem.get(fl.target_element_id)
-        if s_act and t_act and s_act.activity_type != "startEvent" and t_act.activity_type != "endEvent":
-            allowed_edges.add((s_act.stable_step_id, t_act.stable_step_id))
-
-    deviations_list: list[dict[str, Any]] = []
-    conformant_cases = 0
-
-    def _resolve_stable(step_name: str, explicit_sid: Optional[str] = None) -> Optional[str]:
-        if explicit_sid and explicit_sid in acts_by_stable:
-            return explicit_sid
-        ns = normalize_persian_text(step_name)
-        m = step_map_lookup.get(ns)
-        if m:
-            return m.stable_step_id
-        for sid, act in acts_by_stable.items():
-            if normalize_persian_text(act.name) == ns or sid == step_name:
-                return sid
-        return None
-
-    for cid, events in traces.items():
-        seq_names = [e["step_name"] for e in events]
-        variant_counter[tuple(seq_names)] += 1
-        seen_in_case: set[str] = set()
-        case_conformant = True
-        ts_vals = [e["ts"] for e in events if e.get("ts") is not None]
-        if len(ts_vals) >= 2:
-            try:
-                delta_h = (ts_vals[-1] - ts_vals[0]).total_seconds() / 3600.0
-                if delta_h >= 0:
-                    lead_times.append(delta_h)
-            except Exception:
-                pass
-
-        for idx, ev in enumerate(events):
-            sn = ev["step_name"]
-            if sn in seen_in_case:
-                step_loops[sn] += 1
-                case_conformant = False
-                if len(deviations_list) < 200:
-                    deviations_list.append(
-                        {
-                            "deviation_type": "self_loop_rework",
-                            "case_code": cid,
-                            "from_step": sn,
-                            "to_step": sn,
-                            "expected_step": "",
-                            "severity": "medium",
-                            "frequency": 1,
-                            "description": f"تکرار یا برگشت گام «{sn}» در پرونده {cid}",
-                        }
-                    )
-            seen_in_case.add(sn)
-            if idx > 0:
-                prev = events[idx - 1]
-                transitions[(prev["step_name"], sn)] += 1
-                if prev.get("actor") and ev.get("actor") and prev["actor"] != ev["actor"]:
-                    step_handoffs[sn] += 1
-                if allowed_edges:
-                    s1 = _resolve_stable(prev["step_name"], prev.get("stable_step_id"))
-                    s2 = _resolve_stable(sn, ev.get("stable_step_id"))
-                    if s1 and s2 and s1 != s2 and (s1, s2) not in allowed_edges:
-                        case_conformant = False
-                        if len(deviations_list) < 200:
-                            deviations_list.append(
-                                {
-                                    "deviation_type": "wrong_sequence",
-                                    "case_code": cid,
-                                    "from_step": prev["step_name"],
-                                    "to_step": sn,
-                                    "expected_step": "",
-                                    "severity": "high",
-                                    "frequency": 1,
-                                    "description": f"انتقال خارج از مدل رسمی BPMN از «{prev['step_name']}» به «{sn}»",
-                                }
-                            )
-            elif version and acts_by_stable:
-                s_cur = _resolve_stable(sn, ev.get("stable_step_id"))
-                if not s_cur:
+            for idx, ev in enumerate(events):
+                sn = ev["step_name"]
+                if sn in seen_in_case:
+                    step_loops[sn] += 1
                     case_conformant = False
                     if len(deviations_list) < 200:
                         deviations_list.append(
                             {
-                                "deviation_type": "unexpected_step",
+                                "deviation_type": "self_loop_rework",
                                 "case_code": cid,
                                 "from_step": sn,
-                                "to_step": "",
+                                "to_step": sn,
                                 "expected_step": "",
                                 "severity": "medium",
                                 "frequency": 1,
-                                "description": f"گام «{sn}» در مدل رسمی BPMN تعریف نشده است.",
+                                "description": f"تکرار یا برگشت گام «{sn}» در پرونده {cid}",
                             }
                         )
-        if case_conformant:
-            conformant_cases += 1
+                seen_in_case.add(sn)
+                if idx > 0:
+                    prev = events[idx - 1]
+                    transitions[(prev["step_name"], sn)] += 1
+                    if prev.get("actor") and ev.get("actor") and prev["actor"] != ev["actor"]:
+                        step_handoffs[sn] += 1
+                    if allowed_edges:
+                        s1 = _resolve_stable(prev["step_name"], prev.get("stable_step_id"))
+                        s2 = _resolve_stable(sn, ev.get("stable_step_id"))
+                        if s1 and s2 and s1 != s2 and (s1, s2) not in allowed_edges:
+                            case_conformant = False
+                            if len(deviations_list) < 200:
+                                deviations_list.append(
+                                    {
+                                        "deviation_type": "wrong_sequence",
+                                        "case_code": cid,
+                                        "from_step": prev["step_name"],
+                                        "to_step": sn,
+                                        "expected_step": "",
+                                        "severity": "high",
+                                        "frequency": 1,
+                                        "description": f"انتقال خارج از مدل رسمی BPMN از «{prev['step_name']}» به «{sn}»",
+                                    }
+                                )
+                elif version and acts_by_stable:
+                    s_cur = _resolve_stable(sn, ev.get("stable_step_id"))
+                    if not s_cur:
+                        case_conformant = False
+                        if len(deviations_list) < 200:
+                            deviations_list.append(
+                                {
+                                    "deviation_type": "unexpected_step",
+                                    "case_code": cid,
+                                    "from_step": sn,
+                                    "to_step": "",
+                                    "expected_step": "",
+                                    "severity": "medium",
+                                    "frequency": 1,
+                                    "description": f"گام «{sn}» در مدل رسمی BPMN تعریف نشده است.",
+                                }
+                            )
+            if case_conformant:
+                conformant_cases += 1
 
-    total_cases = len(traces)
+        total_cases = len(traces)
+        avg_lead_h = round(sum(lead_times) / len(lead_times), 2) if lead_times else None
+        variants = [
+            {"path": list(path), "case_count": cnt, "share_pct": round((cnt / max(1, total_cases)) * 100.0, 1)}
+            for path, cnt in variant_counter.most_common(12)
+        ]
+    else:
+        total_cases = sql_total_cases
+        conformant_cases = sql_conformant_cases
+        avg_lead_h = sql_avg_lead_h
+        variants = sql_variants
+
     conformance_rate = round((conformant_cases / total_cases) * 100.0, 1) if total_cases > 0 else 100.0
 
-    # Assemble all 18 KPIs per step and compute bottleneck score via active rule
+    # Assemble all 18 KPIs per step and compute bottleneck score via active AST rule + 6-category breakdown
     rule = _load_active_rule(db, user.organization_id, process.id)
     total_vol = sum(s["volume_count"] for s in step_sql_stats.values()) or 1
-    avg_lead_h = round(sum(lead_times) / len(lead_times), 2) if lead_times else None
+    c_step_map = {str(sm.get("step_name") or ""): sm for sm in (contract_ana.get("step_metrics") or [])}
 
     step_results: list[dict[str, Any]] = []
     for sname, st in step_sql_stats.items():
         mapped = step_map_lookup.get(normalize_persian_text(sname))
         act_obj = acts_by_stable.get(mapped.stable_step_id) if mapped else None
-        sla_target = st["sla_target_hours"] or (act_obj.sla_hours if act_obj else None)
+        act_sla = act_obj.sla_hours if (act_obj and act_obj.sla_hours is not None and float(act_obj.sla_hours) > 0) else None
+        sla_target = st["sla_target_hours"] if (st["sla_target_hours"] is not None and st["sla_target_hours"] > 0) else act_sla
         vol = max(1, st["volume_count"])
         overdue = st["overdue_count"]
-        sla_breach_pct = round((overdue / vol) * 100.0, 1) if sla_target is not None or overdue > 0 else 0.0
-        sla_comp_pct = round(max(0.0, 100.0 - sla_breach_pct), 1)
+        sla_breach_pct = round((overdue / vol) * 100.0, 1) if sla_target is not None or overdue > 0 else None
+        sla_comp_pct = round(max(0.0, 100.0 - sla_breach_pct), 1) if sla_breach_pct is not None else None
         loops = int(step_loops.get(sname, 0))
         rework_pct = round(((st["rework_count"] + loops) / vol) * 100.0, 1)
         handoffs = int(step_handoffs.get(sname, 0))
@@ -1283,6 +1456,7 @@ def run_process_mining_v13(
         avg_p = st["avg_processing_hours"]
         cycle_h = round((avg_w or 0.0) + (avg_p or 0.0), 2) if (avg_w is not None or avg_p is not None) else None
         flow_share = round((st["volume_count"] / total_vol) * 100.0, 1)
+        cm = c_step_map.get(sname) or {}
 
         kpis = {
             "volume_count": st["volume_count"],
@@ -1304,6 +1478,10 @@ def run_process_mining_v13(
             "handoff_count": handoffs,
             "flow_share_pct": flow_share,
             "overdue_count": overdue,
+            "object_metrics": cm.get("object_metrics"),
+            "episodic_spike_ratio": cm.get("episodic_spike_ratio"),
+            "top_assignee_share": cm.get("top_assignee_share"),
+            "assignee_wait_dispersion": cm.get("assignee_wait_dispersion"),
         }
         bn_score, bn_level = _compute_bottleneck_score_for_step(kpis, rule)
         kpis["bottleneck_score"] = bn_score
@@ -1318,6 +1496,43 @@ def run_process_mining_v13(
             }
         )
 
+    # Enrich every step with unified 6-category diagnostic breakdown
+    if step_results:
+        org_rule = load_active_bottleneck_rule(
+            db,
+            organization_id=user.organization_id,
+            dataset_id=link.dataset_id if link else None,
+            process_name=process.name,
+        )
+        cat_proxies = [
+            {
+                "step_name": sr["step_name"],
+                "avg_wait_hours": sr["kpis"].get("avg_wait_hours") or 0.0,
+                "p90_wait_hours": sr["kpis"].get("p90_wait_hours") or sr["kpis"].get("avg_wait_hours") or 0.0,
+                "max_wait_hours": sr["kpis"].get("max_wait_hours") or 0.0,
+                "sum_wait_hours": (sr["kpis"].get("avg_wait_hours") or 0.0) * max(1, sr["kpis"].get("volume_count") or 1),
+                "pending_count": sr["kpis"].get("pending_count") or 0,
+                "total_count": sr["kpis"].get("volume_count") or 0,
+                "overdue_count": sr["kpis"].get("overdue_count") or 0,
+                "sla_hours": sr["kpis"].get("sla_target_hours"),
+                "sla_breach_pct": sr["kpis"].get("sla_breach_pct"),
+                "rework_rate": sr["kpis"].get("rework_rate_pct") or 0.0,
+                "episodic_spike_ratio": sr["kpis"].get("episodic_spike_ratio") or 1.0,
+                "top_assignee_share": sr["kpis"].get("top_assignee_share") or 0.0,
+                "assignee_wait_dispersion": sr["kpis"].get("assignee_wait_dispersion") or 1.0,
+            }
+            for sr in step_results
+        ]
+        score_steps_with_rule(cat_proxies, rule=org_rule)
+        for sr, cp in zip(step_results, cat_proxies):
+            sr["bottleneck_categories"] = cp.get("bottleneck_categories")
+            sr["dominant_category"] = cp.get("dominant_category")
+            sr["dominant_category_fa"] = cp.get("dominant_category_fa")
+            sr["bottleneck_reasons_fa"] = cp.get("bottleneck_reasons_fa")
+            sr["kpis"]["bottleneck_categories"] = cp.get("bottleneck_categories")
+            sr["kpis"]["dominant_category"] = cp.get("dominant_category")
+            sr["kpis"]["dominant_category_fa"] = cp.get("dominant_category_fa")
+
     step_results.sort(key=lambda x: x["bottleneck_score"], reverse=True)
     if only_bottlenecks:
         filtered_bn = [s for s in step_results if s["bottleneck_level"] in ("medium", "high", "critical") or float(s["bottleneck_score"] or 0) >= 35.0]
@@ -1326,19 +1541,80 @@ def run_process_mining_v13(
     for idx, sr in enumerate(step_results):
         sr["rank_order"] = idx + 1
 
-    variants = [
-        {"path": list(path), "case_count": cnt, "share_pct": round((cnt / max(1, total_cases)) * 100.0, 1)}
-        for path, cnt in variant_counter.most_common(12)
-    ]
     trans_list = [
         {"from": f, "to": t, "count": cnt}
         for (f, t), cnt in transitions.most_common(40)
     ]
 
-    # Process-level 18-KPI summary (with UI-aligned & backward-compatible aliases)
+    # Designed BPMN vs Actual execution comparison keyed by stableStepId (never solely display names!)
+    designed_edges: list[dict[str, Any]] = []
+    for fl in flows:
+        s_act = acts_by_elem.get(fl.source_element_id)
+        t_act = acts_by_elem.get(fl.target_element_id)
+        if s_act and t_act and s_act.activity_type != "startEvent" and t_act.activity_type != "endEvent":
+            designed_edges.append(
+                {
+                    "from_stable_step_id": s_act.stable_step_id,
+                    "to_stable_step_id": t_act.stable_step_id,
+                    "from_label": s_act.name,
+                    "to_label": t_act.name,
+                    "from_element_id": s_act.bpmn_element_id,
+                    "to_element_id": t_act.bpmn_element_id,
+                }
+            )
+
+    actual_transitions_stable: list[dict[str, Any]] = []
+    for (f, t), cnt in transitions.most_common(60):
+        f_sid = _resolve_stable(f)
+        t_sid = _resolve_stable(t)
+        in_bpmn = bool(f_sid and t_sid and (f_sid, t_sid) in allowed_edges)
+        actual_transitions_stable.append(
+            {
+                "from": f,
+                "to": t,
+                "count": cnt,
+                "from_stable_step_id": f_sid,
+                "to_stable_step_id": t_sid,
+                "in_designed_bpmn": in_bpmn,
+            }
+        )
+
+    mapping_ambiguities: list[dict[str, Any]] = []
+    seen_stable_counts: Counter[str] = Counter(m.stable_step_id for m in step_map_lookup.values() if m.stable_step_id)
+    for m in step_map_lookup.values():
+        if not m.is_confirmed or m.relation_cardinality != "1:1" or seen_stable_counts.get(m.stable_step_id, 0) > 1:
+            mapping_ambiguities.append(
+                {
+                    "excel_step_name": m.excel_step_name,
+                    "stable_step_id": m.stable_step_id,
+                    "bpmn_step_label": m.bpmn_step_label,
+                    "cardinality": m.relation_cardinality,
+                    "is_confirmed": bool(m.is_confirmed),
+                    "reason": "multi_mapped_or_unconfirmed",
+                }
+            )
+    unmapped_actual = [sr["step_name"] for sr in step_results if not sr.get("stable_step_id")]
+    mapped_stable_ids = {sr.get("stable_step_id") for sr in step_results if sr.get("stable_step_id")}
+    unmapped_designed = [
+        {"stable_step_id": a.stable_step_id, "name": a.name}
+        for a in acts
+        if a.activity_type not in ("startEvent", "endEvent") and a.stable_step_id not in mapped_stable_ids
+    ]
+    designed_vs_actual = {
+        "bpmn_version_id": version.id if version else None,
+        "bpmn_version_number": version.version_number if version else None,
+        "designed_edges": designed_edges,
+        "actual_transitions": actual_transitions_stable,
+        "mapping_ambiguities": mapping_ambiguities,
+        "unmapped_actual_steps": unmapped_actual,
+        "unmapped_designed_steps": unmapped_designed,
+        "has_ambiguity": bool(mapping_ambiguities or unmapped_actual),
+    }
+
+    # Process-level 18-KPI summary (with UI-aligned & backward-compatible aliases + nullable SLA)
     waits_all = [s["kpis"]["avg_wait_hours"] for s in step_results if s["kpis"]["avg_wait_hours"] is not None]
-    slas_breach = [s["kpis"]["sla_breach_pct"] for s in step_results]
-    overall_sla = round(100.0 - (sum(slas_breach) / max(1, len(slas_breach))), 1)
+    slas_breach = [s["kpis"]["sla_breach_pct"] for s in step_results if s["kpis"].get("sla_breach_pct") is not None]
+    overall_sla = round(100.0 - (sum(slas_breach) / len(slas_breach)), 1) if slas_breach else None
     top_bn_step = step_results[0]["step_name"] if step_results else None
     dom_var_pct = variants[0]["share_pct"] if variants else 0.0
     proc_kpis = {
@@ -1351,7 +1627,7 @@ def run_process_mining_v13(
         "avg_lead_time_hours": avg_lead_h,
         "sla_compliance_pct": overall_sla,
         "overall_sla_compliance_pct": overall_sla,
-        "sla_breach_pct": round(sum(slas_breach) / max(1, len(slas_breach)), 1),
+        "sla_breach_pct": round(sum(slas_breach) / len(slas_breach), 1) if slas_breach else None,
         "rework_rate_pct": round(sum(s["kpis"]["rework_rate_pct"] for s in step_results) / max(1, len(step_results)), 1),
         "loop_count": sum(s["kpis"]["loop_count"] for s in step_results),
         "handoff_count": sum(s["kpis"]["handoff_count"] for s in step_results),
@@ -1363,6 +1639,23 @@ def run_process_mining_v13(
     }
 
     # Persist Snapshot + Bottlenecks + Deviations + Evidence-backed Improvement Suggestions
+    snap_summary = {
+        "total_steps": len(step_results),
+        "bottleneck_count": proc_kpis["bottleneck_count"],
+        "deviations_count": len(deviations_list),
+        "rule_name": rule.name if rule else "فرمول پیش‌فرض امتیاز گلوگاه v1.4",
+        "source_provenance": source_provenance,
+        "dataset_data_version": source_provenance.get("dataset_data_version"),
+        "is_stale": False,
+        "contract_version": {"data_dictionary": DATA_DICTIONARY_VERSION, "kpi_formula": KPI_FORMULA_VERSION},
+        "overall_metrics": contract_ana.get("overall_metrics") or {},
+        "ordering_report": contract_ana.get("ordering_report") or {},
+        "data_quality": contract_ana.get("data_quality") or {},
+        "rework_intelligence": contract_ana.get("rework_intelligence") or {},
+        "organizational_analytics": contract_ana.get("organizational_analytics") or {},
+        "designed_vs_actual": designed_vs_actual,
+        "correlation_disclaimer_fa": "شاخص‌های آماری و ریشه‌های احتمالی صرفاً همبستگی آماری هستند مگر با لایه علیت تأییدشده ثبت شوند.",
+    }
     snap = ProcessAnalysisSnapshot(
         organization_id=user.organization_id,
         process_id=process.id,
@@ -1373,14 +1666,7 @@ def run_process_mining_v13(
         total_rows=total_rows,
         total_cases=total_cases,
         conformance_rate=conformance_rate,
-        summary_json={
-            "total_steps": len(step_results),
-            "bottleneck_count": proc_kpis["bottleneck_count"],
-            "deviations_count": len(deviations_list),
-            "rule_name": rule.name if rule else "فرمول پیش‌فرض امتیاز گلوگاه v1.4",
-            "source_provenance": source_provenance,
-            "correlation_disclaimer_fa": "شاخص‌های آماری و ریشه‌های احتمالی صرفاً همبستگی آماری هستند مگر با لایه علیت تأییدشده ثبت شوند.",
-        },
+        summary_json=snap_summary,
         kpis_json=proc_kpis,
         uncomputable_metrics_json=uncomputable,
         variants_json=variants,
@@ -1515,11 +1801,21 @@ def run_process_mining_v13(
         "process_version_id": version.id if version else None,
         "source_mode": mode,
         "source_provenance": source_provenance,
+        "dataset_data_version": source_provenance.get("dataset_data_version"),
+        "is_stale": False,
+        "contract_version": {"data_dictionary": DATA_DICTIONARY_VERSION, "kpi_formula": KPI_FORMULA_VERSION},
         "total_rows": total_rows,
         "total_cases": total_cases,
         "conformance_rate": conformance_rate,
         "summary": snap.summary_json,
         "process_kpis": proc_kpis,
+        "overall_metrics": contract_ana.get("overall_metrics") or {},
+        "ordering_report": contract_ana.get("ordering_report") or {},
+        "data_quality": contract_ana.get("data_quality") or {},
+        "rework_intelligence": contract_ana.get("rework_intelligence") or {},
+        "conditional_paths": contract_ana.get("conditional_paths") or {"variants": [], "branch_comparisons": []},
+        "organizational_analytics": contract_ana.get("organizational_analytics") or {},
+        "designed_vs_actual": designed_vs_actual,
         "uncomputable_metrics": uncomputable,
         "steps": step_results,
         "variants": variants,

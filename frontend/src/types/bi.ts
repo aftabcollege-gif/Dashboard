@@ -27,6 +27,9 @@ export interface BpmnProcessSummary {
   process_name: string;
   total_count: number;
   pending_count: number;
+  finished_count?: number;
+  unknown_status_count?: number;
+  object_count?: number;
   step_count: number;
   avg_wait_hours: number;
 }
@@ -35,18 +38,30 @@ export interface BpmnServerStepSummary {
   step_name: string;
   step_order: number;
   total_count: number;
+  object_count?: number;
   pending_count: number;
   completed_count: number;
+  unknown_status_count?: number;
   avg_wait_hours: number;
+  median_wait_hours?: number | null;
+  p90_wait_hours?: number | null;
+  p95_wait_hours?: number | null;
   min_wait_hours?: number;
   max_wait_hours: number;
-  sla_hours: number;
+  sum_wait_hours?: number | null;
+  standard_avg?: number | null;
+  std_dev_pct?: number | null;
+  sla_hours: number | null;
   overdue_count: number;
-  sla_breach_pct?: number;
+  sla_breach_pct?: number | null;
   rework_count?: number;
   rework_rate?: number;
+  revisit_count?: number;
+  backtrack_count?: number;
+  self_loop_count?: number;
   assignee_count: number;
   bottleneck_score?: number;
+  bottleneck_categories?: Record<string, number | null>;
   flow_share_pct?: number;
   is_bottleneck?: boolean;
   matched_rule?: string | null;
@@ -57,16 +72,78 @@ export interface BpmnServerTransition {
   source: string;
   target: string;
   flow_count: number;
+  object_count?: number;
+  share_pct?: number;
+  transition_type?: "normal" | "conditional" | "revisit" | "backtrack" | "self_loop";
+  avg_wait_hours?: number | null;
 }
 
 export interface BpmnServerAssignee {
   assigneeName: string;
   assigneeRole: string;
+  officeName?: string;
+  deputyName?: string;
   pendingCount: number;
   totalCount: number;
   avgWaitHours: number;
   maxWaitHours: number;
   overdueCount: number;
+  peerPostAvgWaitHours?: number | null;
+  peerPostDiffPct?: number | null;
+}
+
+export interface BpmnOverallMetrics {
+  kpi_formula_version?: string;
+  unit?: string;
+  time_unit?: string;
+  event_based?: {
+    total_events: number;
+    in_progress_events: number;
+    finished_events: number;
+    unknown_status_events: number;
+    avg_wait: number | null;
+    median_wait: number | null;
+    p90_wait: number | null;
+    p95_wait: number | null;
+    max_wait: number | null;
+    sum_wait: number | null;
+    standard_avg?: number | null;
+    out_of_standard_count?: number;
+    out_of_standard_pct?: number | null;
+  };
+  object_based?: {
+    total_objects: number;
+    in_progress_objects: number;
+    finished_objects: number;
+    unknown_status_objects: number;
+    multi_active_conflict_objects?: number;
+    avg_total_wait?: number | null;
+    median_total_wait?: number | null;
+    p90_total_wait?: number | null;
+    p95_total_wait?: number | null;
+    max_total_wait?: number | null;
+    sum_total_wait?: number | null;
+    avg_calendar_cycle_hours?: number | null;
+    median_calendar_cycle_hours?: number | null;
+    out_of_standard_objects_pct?: number | null;
+    rework_objects: number;
+    rework_rate_pct: number | null;
+  };
+  calendar_vs_wait_disclaimer_fa?: string;
+  completion_rule?: {
+    confirmed?: boolean;
+    certainty?: string;
+    terminal_steps?: string[];
+    finished_objects_is_estimated?: boolean;
+    note_fa?: string;
+  };
+  fpy?: {
+    fpy_pct: number | null;
+    numerator: number;
+    denominator: number;
+    reliability_status: string;
+    note_fa?: string;
+  };
 }
 
 export interface BpmnAnalyticsPayload {
@@ -81,6 +158,22 @@ export interface BpmnAnalyticsPayload {
   step_summary: BpmnServerStepSummary[];
   transitions: BpmnServerTransition[];
   assignees_by_step: Record<string, BpmnServerAssignee[]>;
+  overall_metrics?: BpmnOverallMetrics;
+  data_quality?: Record<string, any>;
+  ordering_report?: Record<string, any>;
+  rework_intelligence?: Record<string, any>;
+  organizational_analytics?: {
+    assignees?: Record<string, any>[];
+    org_posts?: Record<string, any>[];
+    offices?: Record<string, any>[];
+    deputies?: Record<string, any>[];
+    semantic_disclaimer?: string;
+  };
+  conditional_paths?: {
+    variants?: Record<string, any>[];
+    branch_comparisons?: Record<string, any>[];
+  };
+  cache_stale?: boolean;
   saved_layout?: {
     id: string;
     node_positions: Record<string, { x: number; y: number }>;

@@ -438,9 +438,14 @@ class AiAnalyticsEngine:
 
     @staticmethod
     def _infer_bpmn_config_from_cols(cols_info: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
-        """Detects BPMN process columns (process, step, wait time, SLA, assignee, status, timestamps) from dataset columns."""
+        """Detects BPMN process columns using the unified canonical 14-field dictionary."""
         if not cols_info:
             return None
+
+        from app.engines.process_contract import suggest_canonical_mapping
+
+        sugg = suggest_canonical_mapping(cols_info)
+        m = dict(sugg.get("mapping") or {})
 
         norm_cols: list[dict[str, str]] = []
         for c in cols_info:
@@ -453,130 +458,61 @@ class AiAnalyticsEngine:
                 "n_name": AiAnalyticsEngine._norm_col_text(cname),
                 "n_label": AiAnalyticsEngine._norm_col_text(clabel),
             })
-
         if not norm_cols:
             return None
 
-        def _pick(
-            hints: tuple[str, ...],
-            *,
-            exclude_names: set[str] | None = None,
-            exclude_tokens: tuple[str, ...] = (),
-        ) -> Optional[str]:
-            ex = exclude_names or set()
+        used = {str(v) for v in m.values() if v}
+
+        def _pick_extra(hints: tuple[str, ...]) -> Optional[str]:
             norm_hints = [AiAnalyticsEngine._norm_col_text(h) for h in hints]
-            norm_ex_toks = [AiAnalyticsEngine._norm_col_text(t) for t in exclude_tokens if t]
-
-            def _blocked(item: dict[str, str], hint: str) -> bool:
-                if item["name"] in ex:
-                    return True
-                hay = f"{item['n_name']} {item['n_label']}"
-                for t in norm_ex_toks:
-                    if t in hay and t not in hint:
-                        return True
-                return False
-
-            # Pass 1: exact match on normalized name or label
             for h in norm_hints:
                 for item in norm_cols:
-                    if _blocked(item, h):
+                    if item["name"] in used:
                         continue
                     if item["n_name"] == h or item["n_label"] == h:
                         return item["name"]
-
-            # Pass 2: phrase substring match
             for h in norm_hints:
                 for item in norm_cols:
-                    if _blocked(item, h):
+                    if item["name"] in used:
                         continue
                     if h in item["n_name"] or h in item["n_label"]:
                         return item["name"]
             return None
 
-        # 1) Process name column (must NOT match step/stage/activity/code/time columns like "مرحله فرایند" or "گام فرایند")
-        process_col = _pick(
-            (
-                "process_name", "workflow_name", "process_title", "process_type",
-                "نام فرایندهای سازمان", "نام فرایند سازمان", "فرایندهای سازمان",
-                "نام فرایند", "عنوان فرایند", "نوع فرایند", "فرایند",
-                "process", "workflow",
-            ),
-            exclude_tokens=("step", "stage", "activity", "task", "node", "گام", "مرحله", "فعالیت", "کد", "شناسه", "id", "code", "مدت", "زمان", "تاریخ", "wait", "sla", "time"),
-        )
+        step_col = m.get("step_field")
+        process_col = m.get("process_field")
+        wait_col = m.get("wait_field")
+        assignee_col = m.get("assignee_field")
+        req_col = m.get("request_id_field")
 
-        # 2) Step / activity column (must exclude process_col if found)
-        used = {process_col} if process_col else set()
-        step_col = _pick(
-            (
-                "step_name", "activity_name", "stage_name", "task_name",
-                "گامهای هر فرایند", "گام های هر فرایند", "نام گام", "نام مرحله", "گام فرایند", "مرحله فرایند",
-                "گام", "مرحله", "فعالیت", "step", "stage", "activity", "task",
-            ),
-            exclude_names=used,
-            exclude_tokens=("کد", "شناسه", "id", "code", "مدت", "زمان", "تاریخ", "wait", "sla", "تعداد"),
-        )
-        if not step_col:
-            step_col = _pick(("step_name", "step", "stage", "activity", "task", "گام", "مرحله", "فعالیت"), exclude_names=used)
-        if step_col:
-            used.add(step_col)
-
-        # 3) Wait / duration / delay column
-        wait_col = _pick(
-            (
-                "wait_hours", "wait_time", "waiting_hours", "duration_hours", "cycle_hours", "delay_hours",
-                "مدت انتظار", "زمان انتظار", "میزان انتظار", "تاخیر", "توقف", "مدت زمان", "مدت",
-                "wait", "duration", "delay", "latency",
-            ),
-            exclude_names=used,
-        )
-
-        # 4) Assignee / cartable owner / person column (NEVER steal process_col or step_col!)
-        assignee_col = _pick(
-            (
-                "assignee_name", "assignee", "actor_name", "actor", "handler", "operator", "agent",
-                "employee_name", "employee", "staff", "owner_name", "owner", "person", "username", "user_name", "user",
-                "نام کارشناس", "صاحب کارتابل", "در کارتابل", "کارتابل", "نام مجری", "مجری",
-                "اقدام کننده", "کاربر اقدام کننده", "تحویل گیرنده", "مسئول کارتابل", "نام مسئول", "مسئول",
-                "نام و نام خانوادگی", "نام خانوادگی", "نام کامل", "نام همکار", "نام کارمند", "نام شخص", "نام فرد", "نام کاربر",
-                "کارشناس", "متصدی", "عامل", "کاربر", "شخص", "پشتیبان", "درخواست دهنده",
-            ),
-            exclude_names=used,
-            exclude_tokens=("فرایند", "فرآیند", "گام", "مرحله", "واحد", "بخش", "دپارتمان", "شرکت", "سمت", "نقش", "نقش کارتابل"),
-        )
-
-        sla_col = _pick(("sla_hours", "sla", "target_hours", "max_hours", "سقف مجاز", "سقف", "مهلت", "مجاز", "هدف"), exclude_names=used)
-        status_col = _pick(("status", "state", "وضعیت درخواست", "وضعیت گام", "وضعیت"), exclude_names=used)
-        req_col = _pick(
-            (
-                "request_code", "request_id", "case_id", "instance_id", "process_instance_id", "ticket_id", "ticket_code",
-                "کد درخواست", "شماره درخواست", "شناسه درخواست", "شماره پرونده", "کد پرونده", "شناسه پرونده", "کد رهگیری",
-                "درخواست", "پرونده", "case", "request", "ticket",
-            ),
-            exclude_names=used,
-        )
-        req_title_col = _pick(("request_title", "case_title", "title", "subject", "description", "عنوان درخواست", "موضوع درخواست", "عنوان", "موضوع", "شرح"), exclude_names=used)
-        entered_at_col = _pick(("entered_at", "event_time", "start_time", "created_at", "timestamp", "date", "تاریخ ورود", "زمان ورود", "تاریخ ثبت", "تاریخ", "زمان"), exclude_names=used)
-        dept_col = _pick(("department", "unit", "org_unit", "واحد سازمانی", "واحد", "بخش", "دپارتمان", "اداره", "معاونت"), exclude_names=used)
-        role_col = _pick(("assignee_role", "actor_role", "role", "position", "سمت", "نقش", "پست"), exclude_names=used)
-        step_id_col = _pick(("step_id", "node_id", "task_id", "کد گام", "کد مرحله", "شناسه گام"), exclude_names=used)
-
-        # Must look like a process dataset (step + any of process / wait / assignee / req)
         if not step_col or (not process_col and not wait_col and not assignee_col and not req_col):
             return None
+
+        req_title_col = _pick_extra(("request_title", "case_title", "title", "subject", "description", "عنوان درخواست", "موضوع درخواست", "عنوان", "موضوع", "شرح"))
+        step_id_col = _pick_extra(("step_id", "node_id", "task_id", "کد گام", "کد مرحله", "شناسه گام"))
+        std_col = m.get("standard_time_field") or m.get("sla_field")
+        post_col = m.get("org_post_field") or m.get("assignee_role_field")
+        off_col = m.get("office_field") or m.get("department_field")
 
         return {
             "process_field": process_col,
             "step_field": step_col,
             "step_id_field": step_id_col,
+            "row_id_field": m.get("row_id_field"),
             "wait_field": wait_col,
-            "sla_field": sla_col,
+            "sla_field": std_col,
+            "standard_time_field": std_col,
             "assignee_field": assignee_col,
-            "assignee_role_field": role_col,
+            "assignee_role_field": post_col,
+            "org_post_field": post_col,
             "request_id_field": req_col,
             "request_title_field": req_title_col,
-            "entered_at_field": entered_at_col,
-            "status_field": status_col,
-            "department_field": dept_col,
+            "entered_at_field": m.get("entered_at_field"),
+            "exited_at_field": m.get("exited_at_field"),
+            "status_field": m.get("status_field"),
+            "department_field": off_col,
+            "office_field": off_col,
+            "deputy_field": m.get("deputy_field"),
             "heatmap_enabled": True,
             "heatmap_metric": "avg_wait" if wait_col else "pending_count",
         }

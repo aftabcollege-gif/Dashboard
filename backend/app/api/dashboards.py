@@ -34,10 +34,12 @@ from app.core.tenant import (
 )
 from app.database import get_db
 from app.engines.bpmn_analytics import execute_bpmn_step_drill, execute_bpmn_widget_sql
+from app.engines.bottleneck_rules import load_active_bottleneck_rule
 from app.engines.drill_engine import resolve_drill_state
 from app.engines.export_engine import export_to_excel_bytes
 from app.engines.query_engine import build_visual_query_sql, execute_dataset_sql
 from app.engines.warehouse import warehouse
+from app.models.intelligence import BpmnLayoutConfig, ProcessDatasetMapping
 from app.models.dashboard import (
     Dashboard,
     DashboardComment,
@@ -209,7 +211,12 @@ class WidgetDrillDetailsRequest(BaseModel):
 
 
 class BpmnDrillRequest(BaseModel):
-    step_name: str
+    step_name: Optional[str] = None
+    from_step: Optional[str] = None
+    to_step: Optional[str] = None
+    object_id: Optional[str] = None
+    sla_status: Optional[str] = None
+    status_filter: Optional[str] = None
     process_name: Optional[str] = None
     assignee_name: Optional[str] = None
     pending_only: bool = False
@@ -1969,12 +1976,48 @@ def _execute_single_widget(
         combined_sec_hash = sec_bundle.get("combined_context_hash") or sec_ctx.context_hash
         joined_versions = sec_bundle.get("joined_versions") or []
         perm_hash = permission_resolver.get_permission_context_hash(db, user) + ":" + combined_sec_hash
+        wcfg = db.query(WidgetConfig).filter(WidgetConfig.widget_id == w.id).first() if is_bpmn_raw else None
+        bpmn_meta_tokens: dict[str, Any] = {}
+        if is_bpmn_raw:
+            b_rule = load_active_bottleneck_rule(
+                db, organization_id=user.organization_id, dataset_id=ds.id, process_name=bpmn_process_name
+            )
+            b_map = (
+                db.query(ProcessDatasetMapping)
+                .filter(
+                    ProcessDatasetMapping.organization_id == user.organization_id,
+                    ProcessDatasetMapping.dataset_id == ds.id,
+                )
+                .order_by(ProcessDatasetMapping.updated_at.desc())
+                .first()
+            )
+            scope_candidates = [
+                f"ds:{ds.id}|w:{w.id}|p:{bpmn_process_name or '*'}",
+                f"ds:{ds.id}|w:{w.id}|p:*",
+                f"ds:{ds.id}|w:*|p:{bpmn_process_name or '*'}",
+                f"ds:{ds.id}|w:*|p:*",
+            ]
+            b_layouts = (
+                db.query(BpmnLayoutConfig)
+                .filter(
+                    BpmnLayoutConfig.organization_id == user.organization_id,
+                    BpmnLayoutConfig.scope_key.in_(scope_candidates),
+                )
+                .all()
+            )
+            bpmn_meta_tokens = {
+                "viz": wcfg.visualization_json if wcfg else None,
+                "rule": f"{b_rule.id}:{b_rule.updated_at}" if b_rule else None,
+                "mapping": f"{b_map.id}:{b_map.updated_at}" if b_map else None,
+                "layouts": sorted(f"{bl.id}:{bl.updated_at}" for bl in b_layouts),
+            }
         q_hash = cache_manager.hash_dict({
             "spec": visual_spec, "dim": drill_info["effective_dimension"],
             "raw": drill_info["is_raw_level"] or is_bpmn_chart, "chart": drill_info["effective_chart_type"],
             "joined_versions": joined_versions,
             "bpmn_process_name": bpmn_process_name if is_bpmn_raw else None,
             "bpmn_field_overrides": bpmn_field_overrides if is_bpmn_raw else None,
+            "bpmn_meta": bpmn_meta_tokens if is_bpmn_raw else None,
         })
         f_hash = cache_manager.hash_dict(effective_filters)
         cache_key = cache_manager.build_key(
@@ -1987,7 +2030,6 @@ def _execute_single_widget(
             res = {**cached, "cache_hit": True}
         else:
             if is_bpmn_raw:
-                wcfg = db.query(WidgetConfig).filter(WidgetConfig.widget_id == w.id).first()
                 res = execute_bpmn_widget_sql(
                     db,
                     ds,
@@ -2252,6 +2294,16 @@ def get_widget_bpmn_step_drill(
     ds_dec = permission_resolver.resolve(db, user, "dataset", ds.id, "view")
     if not ds_dec.allowed and ds_dec.reason.startswith("explicit_deny"):
         raise HTTPException(status_code=403, detail=f"Permission denied for dataset '{ds.name}' ({ds_dec.reason})")
+    d_raw_ds = permission_resolver.resolve(
+        db, user, "drill_down", ds.id, "view_raw_records", parent_chain=[("dataset", ds.id)]
+    )
+    d_raw_w = permission_resolver.resolve(
+        db, user, "drill_down", w.id, "view_raw_records", parent_chain=parent_chain + [("widget", w.id)]
+    )
+    if (not d_raw_ds.allowed and d_raw_ds.reason.startswith("explicit_deny")) or (
+        not d_raw_w.allowed and d_raw_w.reason.startswith("explicit_deny")
+    ):
+        raise HTTPException(status_code=403, detail="Access denied: raw record drill-down is explicitly denied")
 
     dash_filters_db = db.query(DashboardFilter).filter(DashboardFilter.dashboard_id == w.dashboard_id).all()
     df_meta = {df.id: df for df in dash_filters_db}
@@ -2286,6 +2338,11 @@ def get_widget_bpmn_step_drill(
             sec_ctx.rls_where_clauses,
             sec_ctx.rls_params,
             step_name=body.step_name,
+            from_step=body.from_step,
+            to_step=body.to_step,
+            object_id=body.object_id,
+            sla_status=body.sla_status,
+            status_filter=body.status_filter,
             process_name=body.process_name,
             assignee_name=body.assignee_name,
             pending_only=body.pending_only,
@@ -2304,7 +2361,14 @@ def get_widget_bpmn_step_drill(
     record_audit(
         db, user.organization_id, "bpmn_drill_step", "widget", resource_id=w.id,
         status="success", user_id=user.id, username=user.username, ip_address=ip,
-        details={"step_name": body.step_name, "process_name": body.process_name, "items": drill_res.get("total_items", 0)},
+        details={
+            "step_name": body.step_name,
+            "from_step": body.from_step,
+            "to_step": body.to_step,
+            "object_id": body.object_id,
+            "process_name": body.process_name,
+            "items": drill_res.get("total_items", 0),
+        },
     )
     return drill_res
 
@@ -2332,6 +2396,37 @@ def export_widget_bpmn_step_drill(
     if not ds:
         raise HTTPException(status_code=400, detail="Widget has no underlying dataset for BPMN export")
     enforce_permission(db, user, "dataset", ds.id, "view", ip_address=ip)
+    d_raw_ds = permission_resolver.resolve(
+        db, user, "drill_down", ds.id, "view_raw_records", parent_chain=[("dataset", ds.id)]
+    )
+    d_raw_w = permission_resolver.resolve(
+        db, user, "drill_down", w.id, "view_raw_records", parent_chain=parent_chain + [("widget", w.id)]
+    )
+    if (not d_raw_ds.allowed and d_raw_ds.reason.startswith("explicit_deny")) or (
+        not d_raw_w.allowed and d_raw_w.reason.startswith("explicit_deny")
+    ):
+        raise HTTPException(status_code=403, detail="Access denied: raw record drill-down is explicitly denied")
+
+    dash_filters_db = db.query(DashboardFilter).filter(DashboardFilter.dashboard_id == w.dashboard_id).all()
+    df_meta = {df.id: df for df in dash_filters_db}
+    effective_filters: list[dict[str, Any]] = []
+    for af in body.active_filters or []:
+        fid = af.get("filter_id")
+        meta = df_meta.get(fid) if fid else None
+        if meta:
+            if meta.scope == "dashboard" and meta.page_id and meta.page_id != w.page_id:
+                continue
+            if meta.excluded_widget_ids and w.id in meta.excluded_widget_ids:
+                continue
+            if meta.target_widget_ids and w.id not in meta.target_widget_ids:
+                continue
+        effective_filters.append(af)
+    for cf in body.cross_filters or []:
+        if cf.get("source_widget_id") != w.id:
+            effective_filters.append(cf)
+    for wf in db.query(WidgetFilter).filter(WidgetFilter.widget_id == w.id, WidgetFilter.is_active == True).all():
+        val = wf.value_json.get("value") if isinstance(wf.value_json, dict) and "value" in wf.value_json else wf.value_json
+        effective_filters.append({"field_name": wf.field_name, "operator": wf.operator, "value": val, "is_active": True})
 
     sec_ctx = build_data_security_context(db, user, ds.id)
     visual_spec = dict(wq.visual_spec_json) if wq and isinstance(wq.visual_spec_json, dict) else {}
@@ -2340,10 +2435,15 @@ def export_widget_bpmn_step_drill(
         ds,
         visual_spec,
         wcfg.visualization_json if wcfg else {},
-        list(body.active_filters or []),
+        effective_filters,
         sec_ctx.rls_where_clauses,
         sec_ctx.rls_params,
         step_name=body.step_name,
+        from_step=body.from_step,
+        to_step=body.to_step,
+        object_id=body.object_id,
+        sla_status=body.sla_status,
+        status_filter=body.status_filter,
         process_name=body.process_name,
         assignee_name=body.assignee_name,
         pending_only=body.pending_only,
@@ -2361,13 +2461,15 @@ def export_widget_bpmn_step_drill(
         return val
 
     step_sum = drill_res.get("step_summary") or {}
-    summary_rows = [{k: _safe_cell(v) for k, v in step_sum.items()}]
+    summary_cols = list(step_sum.keys()) or ["drillMode"]
+    summary_rows = [{k: _safe_cell(v) for k, v in step_sum.items()}] if step_sum else [{"drillMode": drill_res.get("drill_mode") or "step"}]
     assignee_rows = [
         {k: _safe_cell(v) for k, v in a.items()} for a in (drill_res.get("assignees") or [])
     ]
     item_rows = [
         {
             "requestId": _safe_cell(it.get("requestId")),
+            "stepName": _safe_cell(it.get("stepName")),
             "requestTitle": _safe_cell(it.get("requestTitle")),
             "assigneeName": _safe_cell(it.get("assigneeName")),
             "assigneeRole": _safe_cell(it.get("assigneeRole")),
@@ -2380,10 +2482,11 @@ def export_widget_bpmn_step_drill(
         for it in (drill_res.get("items") or [])
     ]
 
+    drill_label = body.step_name or (f"{body.from_step}->{body.to_step}" if body.from_step and body.to_step else (body.object_id or "Trace"))
     xlsx_bytes = export_to_excel_bytes(
-        f"BPMN Cartable - {body.step_name}",
+        f"BPMN Cartable - {drill_label}",
         [
-            {"name": "Step_Summary", "columns": list(step_sum.keys()), "rows": summary_rows},
+            {"name": "Step_Summary", "columns": summary_cols, "rows": summary_rows},
             {
                 "name": "Assignees",
                 "columns": ["assigneeName", "assigneeRole", "pendingCount", "totalCount", "avgWaitHours", "maxWaitHours", "overdueCount"],
@@ -2391,7 +2494,7 @@ def export_widget_bpmn_step_drill(
             },
             {
                 "name": "Requests",
-                "columns": ["requestId", "requestTitle", "assigneeName", "assigneeRole", "department", "waitHours", "slaHours", "status", "enteredAt"],
+                "columns": ["requestId", "stepName", "requestTitle", "assigneeName", "assigneeRole", "department", "waitHours", "slaHours", "status", "enteredAt"],
                 "rows": item_rows,
             },
         ],
@@ -2399,7 +2502,7 @@ def export_widget_bpmn_step_drill(
     record_audit(
         db, user.organization_id, "bpmn_drill_exported", "widget", resource_id=w.id,
         user_id=user.id, username=user.username, ip_address=ip,
-        details={"step_name": body.step_name, "exported_items": len(item_rows)},
+        details={"step_name": body.step_name, "from_step": body.from_step, "to_step": body.to_step, "object_id": body.object_id, "exported_items": len(item_rows)},
     )
     return StreamingResponse(
         io.BytesIO(xlsx_bytes),
@@ -2465,6 +2568,11 @@ def get_public_widget_bpmn_step_drill(
             [],
             [],
             step_name=body.step_name,
+            from_step=body.from_step,
+            to_step=body.to_step,
+            object_id=body.object_id,
+            sla_status=body.sla_status,
+            status_filter=body.status_filter,
             process_name=body.process_name,
             assignee_name=body.assignee_name,
             pending_only=body.pending_only,
