@@ -23,6 +23,32 @@ export interface BiTheme {
   tokens: ThemeTokens;
 }
 
+export interface BpmnProcessSchematicRegion {
+  id: string;
+  label: string;
+  mapped_step_name: string;
+  shape?: "rect" | "circle";
+  x_pct: number;
+  y_pct: number;
+  w_pct: number;
+  h_pct: number;
+  badge_anchor?: { x_pct: number; y_pct: number };
+  tooltip_anchor?: { x_pct: number; y_pct: number };
+}
+
+export interface BpmnProcessSchematicSummary {
+  process_id: string;
+  name: string;
+  source_process_name?: string | null;
+  schematic_mode: "bpmn_xml" | "xml_imported" | "image_overlay";
+  active_version_id?: string | null;
+  active_version_number?: number | null;
+  bpmn_xml?: string | null;
+  image_url?: string | null;
+  image_regions?: BpmnProcessSchematicRegion[];
+  updated_at?: string | null;
+}
+
 export interface BpmnProcessSummary {
   process_name: string;
   total_count: number;
@@ -32,6 +58,11 @@ export interface BpmnProcessSummary {
   object_count?: number;
   step_count: number;
   avg_wait_hours: number;
+  max_wait_hours?: number;
+  sla_breach_pct?: number | null;
+  rework_rate_pct?: number;
+  schematic?: BpmnProcessSchematicSummary | null;
+  steps_preview?: BpmnServerStepSummary[];
 }
 
 export interface BpmnServerStepSummary {
@@ -148,6 +179,7 @@ export interface BpmnOverallMetrics {
 
 export interface BpmnAnalyticsPayload {
   mode: "raw_plus_sql" | "sql_aggregated";
+  primary_display_level?: "processes_overview" | "process_map" | "overview" | "process_schematic";
   total_source_rows: number;
   active_source_rows: number;
   sampled_raw_rows: number;
@@ -155,6 +187,8 @@ export interface BpmnAnalyticsPayload {
   active_process: string | null;
   mapping: Record<string, any>;
   available_columns: string[];
+  available_columns_meta?: { field_name: string; display_name: string; data_type: string }[];
+  schematics?: BpmnProcessSchematicSummary[];
   step_summary: BpmnServerStepSummary[];
   transitions: BpmnServerTransition[];
   assignees_by_step: Record<string, BpmnServerAssignee[]>;

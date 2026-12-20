@@ -17,10 +17,13 @@ import {
   Filter,
   History,
   Layers,
+  Maximize2,
   MessageSquare,
+  Minimize2,
   Plus,
   Redo2,
   RefreshCw,
+  RotateCcw,
   Save,
   Settings2,
   Share2,
@@ -103,6 +106,19 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
   const [undoStack, setUndoStack] = useState<any[]>([]);
   const [redoStack, setRedoStack] = useState<any[]>([]);
   const [copiedWidget, setCopiedWidget] = useState<DashboardWidget | null>(null);
+
+  // Layer 4: Ephemeral per-widget fullscreen & ephemeral View-Mode drag/resize (NO DB/localStorage persistence)
+  const [fullscreenWidgetId, setFullscreenWidgetId] = useState<string | null>(null);
+  const [viewTempLayouts, setViewTempLayouts] = useState<Record<string, { x: number; y: number; w: number; h: number }>>({});
+
+  useEffect(() => {
+    if (!fullscreenWidgetId) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setFullscreenWidgetId(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [fullscreenWidgetId]);
 
   // Side Drawers & Modals
   const [showAddWidget, setShowAddWidget] = useState(false);
@@ -270,7 +286,8 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
         for (const [wid, ov] of Object.entries(bpmnFieldOverridesMap)) {
           const clean: Record<string, string> = {};
           for (const [k, v] of Object.entries(ov || {})) {
-            if (v) clean[k] = v;
+            if (v === "__NONE__" || v === null || v === "") clean[k] = "__NONE__";
+            else if (v) clean[k] = v;
           }
           if (Object.keys(clean).length > 0) cleanOverridesMap[wid] = clean;
         }
@@ -366,7 +383,8 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
       const rawFieldOv = overrideFields !== undefined ? overrideFields : bpmnFieldOverridesMap[w.id] || {};
       const cleanFieldOv: Record<string, string> = {};
       for (const [k, v] of Object.entries(rawFieldOv)) {
-        if (v) cleanFieldOv[k] = v;
+        if (v === "__NONE__" || v === null || v === "") cleanFieldOv[k] = "__NONE__";
+        else if (v) cleanFieldOv[k] = v;
       }
       const res = await apiFetch<WidgetDataResult>(`/dashboards/widgets/${w.id}/data`, {
         method: "POST",
@@ -396,6 +414,42 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
   const handleBpmnFieldOverride = async (w: DashboardWidget, overrides: Record<string, string | null>) => {
     setBpmnFieldOverridesMap((prev) => ({ ...prev, [w.id]: overrides }));
     await executeSingleWidget(w, drillStates[w.id] || [], false, undefined, overrides);
+  };
+
+  const handleBpmnMappingSaved = async (w: DashboardWidget, savedCfg: Record<string, any>) => {
+    setDash((prev) =>
+      prev
+        ? {
+            ...prev,
+            widgets: prev.widgets.map((item) =>
+              item.id === w.id
+                ? {
+                    ...item,
+                    query: {
+                      ...item.query,
+                      visual_spec: { ...(item.query.visual_spec || {}), bpmn_config: savedCfg },
+                    },
+                    config: {
+                      ...item.config,
+                      visualization: { ...(item.config.visualization || {}), bpmn_config: savedCfg },
+                    },
+                  }
+                : item
+            ),
+          }
+        : prev
+    );
+    setBpmnFieldOverridesMap((prev) => {
+      const next = { ...prev };
+      delete next[w.id];
+      return next;
+    });
+    const updatedWidget: DashboardWidget = {
+      ...w,
+      query: { ...w.query, visual_spec: { ...(w.query.visual_spec || {}), bpmn_config: savedCfg } },
+      config: { ...w.config, visualization: { ...(w.config.visualization || {}), bpmn_config: savedCfg } },
+    };
+    await executeSingleWidget(updatedWidget, drillStates[w.id] || [], false, undefined, {});
   };
 
   const getWidgetClickMode = (w: DashboardWidget): "drill" | "cross_filter" => {
@@ -519,20 +573,26 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
       : "xs";
 
   const gridLayouts = useMemo(() => {
-    const sorted = [...pageWidgets].sort(
-      (a, b) => (Number(a.layout?.y || 0) - Number(b.layout?.y || 0)) || (Number(a.layout?.x || 0) - Number(b.layout?.x || 0))
-    );
+    const getEffLayout = (w: DashboardWidget) =>
+      !editMode && viewTempLayouts[w.id] ? viewTempLayouts[w.id] : w.layout;
+
+    const sorted = [...pageWidgets].sort((a, b) => {
+      const la = getEffLayout(a);
+      const lb = getEffLayout(b);
+      return (Number(la?.y || 0) - Number(lb?.y || 0)) || (Number(la?.x || 0) - Number(lb?.x || 0));
+    });
 
     const lg = sorted.map((w) => {
-      const rawW = Math.max(2, Math.min(Number(w.layout?.w || 4), colsCount));
-      const rawX = Math.max(0, Math.min(Number(w.layout?.x || 0), Math.max(0, colsCount - rawW)));
-      const rawY = Math.max(0, Number(w.layout?.y || 0));
+      const eff = getEffLayout(w);
+      const rawW = Math.max(2, Math.min(Number(eff?.w || 4), colsCount));
+      const rawX = Math.max(0, Math.min(Number(eff?.x || 0), Math.max(0, colsCount - rawW)));
+      const rawY = Math.max(0, Number(eff?.y || 0));
       const hasFooter = Boolean(
         w.config?.advanced?.narrative_fa ||
           (w.config?.advanced?.analysis_type && w.description)
       );
       const minCardH = w.chart_type === "kpi" || w.chart_type === "gauge" ? (hasFooter ? 4 : 3) : 4;
-      const rawH = Math.max(minCardH, Number(w.layout?.h || 4));
+      const rawH = Math.max(minCardH, Number(eff?.h || 4));
       const displayX = isRtl ? Math.max(0, colsCount - rawW - rawX) : rawX;
       return {
         i: w.id,
@@ -582,17 +642,41 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
     });
 
     return { lg, md: lg, sm, xs };
-  }, [pageWidgets, colsCount, isRtl]);
+  }, [pageWidgets, colsCount, isRtl, editMode, viewTempLayouts]);
 
-  const handleLayoutChange = (currentLayout: any[]) => {
-    if (!editMode || !dash) return;
-    // Never overwrite canonical 12/16/24-col coordinates when viewing a narrow sm/xs breakpoint
+  const applyViewTempLayout = (currentLayout: any[]) => {
+    if (!dash || editMode) return;
     if (activeBreakpoint !== "lg" && activeBreakpoint !== "md") return;
-    const prevSnapshot = pageWidgets.map((w) => ({ i: w.id, ...w.layout }));
     const canonicalLayout = currentLayout.map((item) => {
       const canonicalX = isRtl ? Math.max(0, colsCount - item.w - item.x) : item.x;
       return { ...item, canonicalX };
     });
+    const changed = canonicalLayout.some((item) => {
+      const w = pageWidgets.find((pw) => pw.id === item.i);
+      if (!w) return false;
+      const cur = viewTempLayouts[w.id] || w.layout;
+      return cur.x !== item.canonicalX || cur.y !== item.y || cur.w !== item.w || cur.h !== item.h;
+    });
+    if (!changed) return;
+    setViewTempLayouts((prev) => {
+      const next = { ...prev };
+      for (const item of canonicalLayout) {
+        next[item.i] = { x: item.canonicalX, y: item.y, w: item.w, h: item.h };
+      }
+      return next;
+    });
+  };
+
+  const handleLayoutChange = (currentLayout: any[]) => {
+    if (!dash || !editMode) return;
+    // Never overwrite canonical 12/16/24-col coordinates when viewing a narrow sm/xs breakpoint
+    if (activeBreakpoint !== "lg" && activeBreakpoint !== "md") return;
+    const canonicalLayout = currentLayout.map((item) => {
+      const canonicalX = isRtl ? Math.max(0, colsCount - item.w - item.x) : item.x;
+      return { ...item, canonicalX };
+    });
+
+    const prevSnapshot = pageWidgets.map((w) => ({ i: w.id, ...w.layout }));
     const changed = canonicalLayout.some((item) => {
       const old = prevSnapshot.find((o) => o.i === item.i);
       return old && (old.x !== item.canonicalX || old.y !== item.y || old.w !== item.w || old.h !== item.h);
@@ -971,7 +1055,7 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
     (a, b) => (a.layout.y - b.layout.y) || (a.layout.x - b.layout.x)
   );
 
-  const renderWidgetCard = (w: DashboardWidget, mobileStack = false) => {
+  const renderWidgetCard = (w: DashboardWidget, mobileStack = false, isFullscreenModal = false) => {
     const wd = widgetData[w.id];
     const isSelected = selectedWidgetId === w.id;
     const autoType = wd?.effective_chart_type || w.chart_type;
@@ -1042,8 +1126,10 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
       ])
     );
     const customStyle = w.config.style || {};
-    const isCompactMetric = w.chart_type === "kpi" || effType === "gauge";
-    const mobileCardClass = mobileStack
+    const isCompactMetric = !isFullscreenModal && (w.chart_type === "kpi" || effType === "gauge");
+    const mobileCardClass = isFullscreenModal
+      ? "w-full h-full"
+      : mobileStack
       ? isCompactMetric
         ? "col-span-1 h-36"
         : effType === "bpmn"
@@ -1055,9 +1141,9 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
 
     return (
       <div
-        key={w.id}
+        key={isFullscreenModal ? `fs-${w.id}` : w.id}
         dir={isRtl ? "rtl" : "ltr"}
-        onClick={() => editMode && setSelectedWidgetId(w.id)}
+        onClick={() => editMode && !isFullscreenModal && setSelectedWidgetId(w.id)}
         className={`bi-card flex flex-col overflow-hidden transition-shadow ${mobileCardClass} ${
           isSelected ? "ring-2 ring-blue-500" : isCrossSource ? "ring-2 ring-emerald-500/70" : ""
         }`}
@@ -1070,7 +1156,7 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
         {/* Widget Header */}
         <div
           className={`px-3 py-1.5 border-b flex flex-wrap items-center justify-between gap-1.5 ${
-            editMode && !mobileStack ? "widget-drag-handle cursor-move" : ""
+            !mobileStack && !isFullscreenModal ? "widget-drag-handle cursor-grab active:cursor-grabbing" : ""
           }`}
           style={{ borderColor: "var(--bi-border)" }}
         >
@@ -1345,8 +1431,23 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
             >
               <RefreshCw className={`w-3 h-3 ${loadingWidgets[w.id] ? "animate-spin" : ""}`} />
             </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setFullscreenWidgetId(isFullscreenModal ? null : w.id);
+              }}
+              className="p-1.5 sm:p-1 rounded hover:bg-blue-500/10 text-blue-500"
+              title={
+                isFullscreenModal
+                  ? locale === "fa" ? "خروج از تمام‌صفحه (Esc)" : "Exit Fullscreen (Esc)"
+                  : locale === "fa" ? "نمایش تمام‌صفحه این ویجت" : "Fullscreen Widget"
+              }
+            >
+              {isFullscreenModal ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+            </button>
 
-            {editMode && (
+            {editMode && !isFullscreenModal && (
               <>
                 <button
                   onClick={(e) => { e.stopPropagation(); setSelectedWidgetId(w.id); }}
@@ -1415,6 +1516,7 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
                 bpmnAnalytics={wd?.bpmn_analytics}
                 onProcessSelect={(proc) => handleBpmnProcessSelect(w, proc)}
                 onFieldMappingOverride={(ov) => handleBpmnFieldOverride(w, ov)}
+                onBpmnMappingSaved={(savedCfg) => handleBpmnMappingSaved(w, savedCfg)}
               />
             )}
           </ErrorBoundary>
@@ -1687,6 +1789,20 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
             </select>
           )}
 
+          {!editMode && Object.keys(viewTempLayouts).length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setViewTempLayouts({});
+                showToast(locale === "fa" ? "چیدمان موقت به حالت پیش‌فرض بازگردانده شد" : "Temporary layout reset");
+              }}
+              className="px-2.5 py-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-300 text-xs font-semibold flex items-center gap-1"
+              title={locale === "fa" ? "تغییر اندازه/جایگاه در حالت نمایش موقتی است و با رفرش صفحه پاک می‌شود" : "Temporary view-mode layout resets on refresh"}
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              {locale === "fa" ? "بازنشانی چیدمان موقت" : "Reset View Layout"}
+            </button>
+          )}
           <button onClick={() => executePageWidgets(activePageId, false)} className="p-1.5 rounded-lg border hover:opacity-80" style={{ borderColor: "var(--bi-border)" }} title="Live Refresh">
             <RefreshCw className="w-3.5 h-3.5" />
           </button>
@@ -1911,9 +2027,16 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
                 }}
                 rowHeight={currentPage?.layout_settings?.row_height || 42}
                 margin={[currentPage?.layout_settings?.gap_px || 16, currentPage?.layout_settings?.gap_px || 16]}
-                isDraggable={editMode}
-                isResizable={editMode}
+                isDraggable={!isMobile && !fullscreenWidgetId}
+                isResizable={!isMobile && !fullscreenWidgetId}
                 draggableHandle=".widget-drag-handle"
+                draggableCancel="button, input, select, textarea, a, .no-drag"
+                onDragStop={(layout) => {
+                  if (!editMode) applyViewTempLayout(layout);
+                }}
+                onResizeStop={(layout) => {
+                  if (!editMode) applyViewTempLayout(layout);
+                }}
                 onLayoutChange={(layout) => handleLayoutChange(layout)}
               >
                 {pageWidgets.map((w) => renderWidgetCard(w, false))}
@@ -2379,6 +2502,24 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
           </div>
         </div>
       )}
+
+      {/* Per-Widget Ephemeral Fullscreen Modal (All Widget Types) */}
+      {fullscreenWidgetId && (() => {
+        const fsWidget = dash.widgets.find((item) => item.id === fullscreenWidgetId);
+        if (!fsWidget) return null;
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm p-3 sm:p-6 flex items-center justify-center"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setFullscreenWidgetId(null);
+            }}
+          >
+            <div className="w-full h-full max-w-[96vw] max-h-[94vh] flex flex-col">
+              {renderWidgetCard(fsWidget, false, true)}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Edit KPIs Modal (re-opens IntelligentDashboardStudio in edit/regenerate mode) */}
       {showEditKpisModal && dash && (

@@ -27,6 +27,7 @@ interface Props {
   bpmnAnalytics?: BpmnAnalyticsPayload;
   onProcessSelect?: (processName: string) => void;
   onFieldMappingOverride?: (overrides: Record<string, string | null>) => void;
+  onBpmnMappingSaved?: (savedConfig: Record<string, any>) => void;
 }
 
 const GEO_CITY_COORDS: Record<string, [number, number]> = {
@@ -67,6 +68,7 @@ export default function WidgetRenderer(props: Props) {
         bpmnAnalytics={props.bpmnAnalytics}
         onProcessSelect={props.onProcessSelect}
         onFieldMappingOverride={props.onFieldMappingOverride}
+        onBpmnMappingSaved={props.onBpmnMappingSaved}
       />
     );
   }

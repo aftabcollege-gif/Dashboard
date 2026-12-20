@@ -2,6 +2,7 @@ import type { BpmnAnalyticsPayload } from "@/types/bi";
 
 export type BpmnNodeType =
   | "startEvent"
+  | "intermediateEvent"
   | "endEvent"
   | "userTask"
   | "serviceTask"
@@ -68,6 +69,11 @@ export interface BpmnWidgetConfig {
   nodes?: BpmnNode[];
   edges?: BpmnEdge[];
   step_mapping?: Record<string, string>;
+  usage_mode?: "date_column" | "month_column";
+  usage_date_col?: string;
+  usage_month_col?: string;
+  usage_year_col?: string;
+  usage_calendar?: "auto" | "jalali" | "gregorian";
 }
 
 export function normalizeBpmnText(val: any): string {
@@ -283,6 +289,8 @@ export function parseBpmnXml(xmlText: string): BpmnGraphModel {
 
       const nodeTagMap: Record<string, BpmnNodeType> = {
         startevent: "startEvent",
+        intermediatethrowevent: "intermediateEvent",
+        intermediatecatchevent: "intermediateEvent",
         endevent: "endEvent",
         usertask: "userTask",
         servicetask: "serviceTask",
@@ -308,7 +316,7 @@ export function parseBpmnXml(xmlText: string): BpmnGraphModel {
         const nType = nodeTagMap[local] || "task";
         const label = (el.getAttribute("name") || id).trim();
         const b = shapeBounds.get(id);
-        const isEvent = nType === "startEvent" || nType === "endEvent";
+        const isEvent = nType === "startEvent" || nType === "intermediateEvent" || nType === "endEvent";
         const isGw = nType === "exclusiveGateway" || nType === "parallelGateway";
         rawNodes.push({
           id,
@@ -909,7 +917,7 @@ export function computeBpmnAnalytics(
 
   // Compute metrics for each task node in the graph
   const taskNodes = graph.nodes.filter(
-    (n) => !["startEvent", "endEvent", "exclusiveGateway", "parallelGateway"].includes(n.type)
+    (n) => !["startEvent", "intermediateEvent", "endEvent", "exclusiveGateway", "parallelGateway"].includes(n.type)
   );
   const stepMap: Record<string, BpmnStepMetrics> = {};
   const metricValues: number[] = [];

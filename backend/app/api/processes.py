@@ -24,13 +24,18 @@ from app.engines.annotations import (
     update_annotation_layer,
 )
 from app.engines.bpmn_manager import (
+    activate_process_version,
+    bind_schematic_to_dataset_process,
     clone_version_to_draft,
     compare_process_versions,
+    convert_generic_xml_to_bpmn_xml,
     create_process_with_initial_version,
+    get_dataset_schematics_payload,
     import_process_from_graph_payload,
     parse_and_validate_bpmn_xml,
     publish_process_version,
     sync_process_version_graph,
+    update_image_overlay_regions,
 )
 from app.engines.connectors import sql_dialect_for_source, validate_readonly_sql
 from app.engines.image_to_bpmn import (
@@ -118,6 +123,36 @@ class ConfirmMappingItem(BaseModel):
     bpmn_element_id: Optional[str] = None
     bpmn_step_label: Optional[str] = None
     match_type: str = Field(default="manual")
+
+
+class BindSchematicRequest(BaseModel):
+    dataset_id: str
+    source_process_name: str = Field(..., min_length=1, max_length=240)
+    process_name: Optional[str] = Field(default=None, max_length=220)
+    schematic_mode: str = Field(default="bpmn_xml", pattern="^(bpmn_xml|xml_imported|image_overlay)$")
+    bpmn_xml: Optional[str] = None
+    source_image_id: Optional[str] = None
+    image_regions: Optional[list[dict[str, Any]]] = None
+    changelog: str = Field(default="", max_length=1000)
+
+
+class ImageRegionItem(BaseModel):
+    id: str = Field(..., min_length=1, max_length=120)
+    label: str = Field(default="", max_length=240)
+    description: str = Field(default="", max_length=2000)
+    step_name: str = Field(default="", max_length=240)
+    stable_step_id: Optional[str] = Field(default=None, max_length=120)
+    shape: str = Field(default="rect", pattern="^(rect|circle)$")
+    x_pct: float = Field(default=10.0, ge=0.0, le=99.0)
+    y_pct: float = Field(default=10.0, ge=0.0, le=99.0)
+    w_pct: float = Field(default=14.0, ge=1.0, le=99.0)
+    h_pct: float = Field(default=10.0, ge=1.0, le=99.0)
+    badge_anchor: Optional[dict[str, float]] = None
+    tooltip_anchor: Optional[dict[str, float]] = None
+
+
+class UpdateImageRegionsRequest(BaseModel):
+    regions: list[ImageRegionItem] = Field(default_factory=list)
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     relation_cardinality: str = Field(default="1:1")
     is_confirmed: bool = True
@@ -255,11 +290,14 @@ def list_processes(user: User = Depends(get_current_user), db: Session = Depends
                 "id": p.id,
                 "code": p.code,
                 "name": p.name,
+                "source_process_name": p.source_process_name,
                 "description": p.description,
                 "category": p.category,
                 "status": p.status,
                 "active_version_id": p.active_version_id,
                 "active_version_number": ver.version_number if ver else None,
+                "schematic_mode": ver.schematic_mode if ver else "bpmn_xml",
+                "source_image_id": ver.source_image_id if ver else None,
                 "activity_count": act_count,
                 "linked_dataset_id": p.linked_dataset_id,
                 "last_conformance_rate": snap.conformance_rate if snap else None,
@@ -327,10 +365,198 @@ def preview_process_image(
     if not img:
         raise HTTPException(status_code=404, detail="تصویر فرآیند یافت نشد.")
     target = Path(img.processed_file_path if (processed and img.processed_file_path) else img.original_file_path).resolve()
+    if not processed and img.mime_type == "application/pdf":
+        # Prefer full-color rendered page PNG for browser <img> overlay over raw .pdf binary
+        p_orig = Path(img.original_file_path)
+        page_png = p_orig.with_name(f"{p_orig.stem}_page{img.selected_page}.png").resolve()
+        if page_png.exists():
+            target = page_png
     allowed_root = (Path(settings.DATA_DIR).resolve() / "process_images").resolve()
     if not str(target).startswith(str(allowed_root)) or not target.exists():
         raise HTTPException(status_code=404, detail="فایل تصویر در فضای امن یافت نشد.")
-    return FileResponse(str(target), media_type="image/png" if target.suffix.lower() == ".png" else img.mime_type)
+    media = "image/png" if target.suffix.lower() == ".png" else img.mime_type
+    return FileResponse(str(target), media_type=media)
+
+
+@router.get("/by-dataset/{dataset_id}")
+def list_dataset_bound_schematics(
+    dataset_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    enforce_permission(db, user, "process_intel", "*", "view")
+    get_dataset_for_org(db, dataset_id, user.organization_id)
+    return {
+        "dataset_id": dataset_id,
+        "schematics": get_dataset_schematics_payload(
+            db,
+            organization_id=user.organization_id,
+            dataset_id=dataset_id,
+        ),
+    }
+
+
+@router.post("/bind-schematic")
+def bind_process_schematic_to_dataset(
+    body: BindSchematicRequest,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    enforce_permission(db, user, "process_intel", "*", "design", ip_address=get_client_ip(request))
+    get_dataset_for_org(db, body.dataset_id, user.organization_id)
+    try:
+        proc, ver = bind_schematic_to_dataset_process(
+            db,
+            organization_id=user.organization_id,
+            user_id=user.id,
+            username=user.username,
+            dataset_id=body.dataset_id,
+            source_process_name=body.source_process_name,
+            process_name=body.process_name,
+            schematic_mode=body.schematic_mode,
+            bpmn_xml=body.bpmn_xml,
+            source_image_id=body.source_image_id,
+            image_regions=body.image_regions,
+            changelog=body.changelog,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    validation = parse_and_validate_bpmn_xml(ver.bpmn_xml) if ver.schematic_mode != "image_overlay" and ver.bpmn_xml else None
+    return {
+        "process": {
+            "id": proc.id,
+            "name": proc.name,
+            "source_process_name": proc.source_process_name,
+            "linked_dataset_id": proc.linked_dataset_id,
+            "active_version_id": proc.active_version_id,
+        },
+        "version": {
+            "id": ver.id,
+            "version_number": ver.version_number,
+            "status": ver.status,
+            "schematic_mode": ver.schematic_mode,
+            "bpmn_xml": ver.bpmn_xml,
+            "source_image_id": ver.source_image_id,
+            "image_regions": ver.image_regions_json,
+        },
+        "validation": validation,
+    }
+
+
+@router.post("/import-xml-file")
+async def import_xml_or_bpmn_for_dataset_process(
+    request: Request,
+    file: UploadFile = File(...),
+    dataset_id: str = Form(...),
+    source_process_name: str = Form(...),
+    process_name: Optional[str] = Form(None),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    enforce_permission(db, user, "process_intel", "*", "design", ip_address=get_client_ip(request))
+    get_dataset_for_org(db, dataset_id, user.organization_id)
+    ext = Path(file.filename or "process.xml").suffix.lower()
+    if ext not in {".xml", ".bpmn", ".bpmn2"}:
+        raise HTTPException(status_code=422, detail="تنها فایل‌های با پسوند .xml، .bpmn یا .bpmn2 مجاز هستند.")
+    raw_bytes = await file.read()
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        try:
+            raw_text = raw_bytes.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            raw_text = raw_bytes.decode("latin-1", errors="replace")
+
+    try:
+        converted = convert_generic_xml_to_bpmn_xml(
+            raw_text,
+            fallback_process_name=(process_name or source_process_name or "فرآیند واردشده"),
+        )
+        mode = "bpmn_xml" if converted["source_format"].startswith("bpmn2") else "xml_imported"
+        proc, ver = bind_schematic_to_dataset_process(
+            db,
+            organization_id=user.organization_id,
+            user_id=user.id,
+            username=user.username,
+            dataset_id=dataset_id,
+            source_process_name=source_process_name,
+            process_name=process_name or source_process_name,
+            schematic_mode=mode,
+            bpmn_xml=converted["bpmn_xml"],
+            source_type=f"upload_{converted['source_format']}",
+            changelog=f"بارگذاری فایل {file.filename or 'XML'} ({converted['source_format']})",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    return {
+        "source_format": converted["source_format"],
+        "process_id": proc.id,
+        "process_name": proc.name,
+        "source_process_name": proc.source_process_name,
+        "version_id": ver.id,
+        "version_number": ver.version_number,
+        "schematic_mode": ver.schematic_mode,
+        "bpmn_xml": ver.bpmn_xml,
+        "validation": converted["validation"],
+    }
+
+
+@router.post("/bind-image-overlay")
+async def bind_image_overlay_for_dataset_process(
+    request: Request,
+    file: UploadFile = File(...),
+    dataset_id: str = Form(...),
+    source_process_name: str = Form(...),
+    process_name: Optional[str] = Form(None),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Stores an original BPMN image as an interactive hotspot schematic overlay (WITHOUT converting to BPMN XML)."""
+    enforce_permission(db, user, "process_intel", "*", "design", ip_address=get_client_ip(request))
+    get_dataset_for_org(db, dataset_id, user.organization_id)
+    raw = await file.read()
+    try:
+        src = save_uploaded_process_source(
+            db,
+            organization_id=user.organization_id,
+            user_id=user.id,
+            filename=file.filename or "bpmn_schematic.png",
+            raw_bytes=raw,
+        )
+        proc, ver = bind_schematic_to_dataset_process(
+            db,
+            organization_id=user.organization_id,
+            user_id=user.id,
+            username=user.username,
+            dataset_id=dataset_id,
+            source_process_name=source_process_name,
+            process_name=process_name or source_process_name,
+            schematic_mode="image_overlay",
+            source_image_id=src.id,
+            image_regions=[],
+            source_type="image_overlay",
+            changelog=f"بارگذاری تصویر اصلی BPMN ({src.original_filename})",
+        )
+        src.process_id = proc.id
+        db.commit()
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    return {
+        "process_id": proc.id,
+        "process_name": proc.name,
+        "source_process_name": proc.source_process_name,
+        "version_id": ver.id,
+        "version_number": ver.version_number,
+        "schematic_mode": "image_overlay",
+        "source_image_id": src.id,
+        "image_url": f"/api/v1/processes/images/{src.id}/preview?processed=false",
+        "width_px": src.width_px,
+        "height_px": src.height_px,
+        "image_regions": ver.image_regions_json or [],
+    }
 
 
 @router.post("/image-extract")
@@ -904,6 +1130,7 @@ def get_process_detail(process_id: str, user: User = Depends(get_current_user), 
             "id": proc.id,
             "code": proc.code,
             "name": proc.name,
+            "source_process_name": proc.source_process_name,
             "description": proc.description,
             "category": proc.category,
             "status": proc.status,
@@ -916,6 +1143,8 @@ def get_process_detail(process_id: str, user: User = Depends(get_current_user), 
                 "version_number": v.version_number,
                 "status": v.status,
                 "is_immutable": v.is_immutable,
+                "schematic_mode": v.schematic_mode,
+                "source_image_id": v.source_image_id,
                 "changelog": v.changelog,
                 "source_type": v.source_type,
                 "published_at": v.published_at,
@@ -928,6 +1157,12 @@ def get_process_detail(process_id: str, user: User = Depends(get_current_user), 
             "version_number": active_ver.version_number,
             "status": active_ver.status,
             "is_immutable": active_ver.is_immutable,
+            "schematic_mode": active_ver.schematic_mode,
+            "source_image_id": active_ver.source_image_id,
+            "image_url": f"/api/v1/processes/images/{active_ver.source_image_id}/preview?processed=false"
+            if active_ver.source_image_id
+            else None,
+            "image_regions": active_ver.image_regions_json or [],
             "bpmn_xml": active_ver.bpmn_xml,
             "validation": {
                 "valid": active_validation["valid"],
@@ -952,6 +1187,7 @@ def get_process_detail(process_id: str, user: User = Depends(get_current_user), 
                 "activity_type": a.activity_type,
                 "lane_key": a.lane_key,
                 "sla_hours": a.sla_hours,
+                "description": (a.metadata_json or {}).get("description", ""),
             }
             for a in acts
         ],
@@ -959,10 +1195,12 @@ def get_process_detail(process_id: str, user: User = Depends(get_current_user), 
             {
                 "id": f.id,
                 "bpmn_element_id": f.bpmn_element_id,
+                "flow_type": f.flow_type,
                 "source_element_id": f.source_element_id,
                 "target_element_id": f.target_element_id,
                 "label": f.label,
                 "condition_expression": f.condition_expression,
+                "is_default": bool(f.is_default),
             }
             for f in flows
         ],
@@ -1046,12 +1284,20 @@ def get_process_version_detail(
     )
     if not ver:
         raise HTTPException(status_code=404, detail="نسخه فرآیند یافت نشد.")
-    parsed = parse_and_validate_bpmn_xml(ver.bpmn_xml)
+    parsed = (
+        parse_and_validate_bpmn_xml(ver.bpmn_xml)
+        if ver.schematic_mode != "image_overlay" and (ver.bpmn_xml or "").strip()
+        else None
+    )
     return {
         "id": ver.id,
         "version_number": ver.version_number,
         "status": ver.status,
         "is_immutable": ver.is_immutable,
+        "schematic_mode": ver.schematic_mode,
+        "source_image_id": ver.source_image_id,
+        "image_url": f"/api/v1/processes/images/{ver.source_image_id}/preview?processed=false" if ver.source_image_id else None,
+        "image_regions": ver.image_regions_json or [],
         "changelog": ver.changelog,
         "bpmn_xml": ver.bpmn_xml,
         "validation": {
@@ -1061,7 +1307,94 @@ def get_process_version_detail(
             "structural_errors": parsed.get("structural_errors") or [],
             "warnings": parsed["warnings"],
             "issues": parsed.get("issues") or [],
-        },
+        }
+        if parsed
+        else None,
+    }
+
+
+@router.post("/{process_id}/versions/{version_id}/activate")
+def activate_specific_process_version(
+    process_id: str,
+    version_id: str,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    enforce_permission(db, user, "process_intel", "*", "design", ip_address=get_client_ip(request))
+    proc = _get_org_process(db, user.organization_id, process_id)
+    ver = (
+        db.query(ProcessVersion)
+        .filter(
+            ProcessVersion.id == version_id,
+            ProcessVersion.process_id == proc.id,
+            ProcessVersion.organization_id == user.organization_id,
+        )
+        .first()
+    )
+    if not ver:
+        raise HTTPException(status_code=404, detail="نسخه مورد نظر یافت نشد.")
+    activate_process_version(
+        db,
+        process=proc,
+        version=ver,
+        user_id=user.id,
+        username=user.username,
+    )
+    return {
+        "process_id": proc.id,
+        "active_version_id": proc.active_version_id,
+        "version_number": ver.version_number,
+        "schematic_mode": ver.schematic_mode,
+    }
+
+
+@router.put("/{process_id}/versions/{version_id}/image-regions")
+def save_version_image_overlay_regions(
+    process_id: str,
+    version_id: str,
+    body: UpdateImageRegionsRequest,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    enforce_permission(db, user, "process_intel", "*", "design", ip_address=get_client_ip(request))
+    proc = _get_org_process(db, user.organization_id, process_id)
+    ver = (
+        db.query(ProcessVersion)
+        .filter(
+            ProcessVersion.id == version_id,
+            ProcessVersion.process_id == proc.id,
+            ProcessVersion.organization_id == user.organization_id,
+        )
+        .first()
+    )
+    if not ver:
+        raise HTTPException(status_code=404, detail="نسخه فرآیند یافت نشد.")
+    updated_ver = update_image_overlay_regions(
+        db,
+        process=proc,
+        version=ver,
+        regions=[r.model_dump() for r in body.regions],
+        user_id=user.id,
+    )
+    record_audit(
+        db,
+        user.organization_id,
+        "process_image_regions_updated",
+        "process_version",
+        resource_id=updated_ver.id,
+        user_id=user.id,
+        username=user.username,
+        ip_address=get_client_ip(request),
+        details={"process_id": proc.id, "regions_count": len(updated_ver.image_regions_json or [])},
+    )
+    return {
+        "process_id": proc.id,
+        "version_id": updated_ver.id,
+        "version_number": updated_ver.version_number,
+        "schematic_mode": updated_ver.schematic_mode,
+        "image_regions": updated_ver.image_regions_json or [],
     }
 
 

@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import {
   Activity,
   AlertTriangle,
@@ -8,12 +9,19 @@ import {
   CheckCircle2,
   Clock,
   Database,
+  FileCode2,
+  FileImage,
+  FileUp,
   GitBranch,
+  History,
   Layers,
   ListChecks,
   Loader2,
+  MapPin,
+  PenTool,
   Plus,
   RefreshCw,
+  Save,
   Search,
   Sliders,
   Workflow,
@@ -23,6 +31,7 @@ import AppShell from "@/components/layout/AppShell";
 import PermissionGuard from "@/components/common/PermissionGuard";
 import AnnotationLayerPanel from "@/components/analytics/AnnotationLayerPanel";
 import BpmnMining18Panel from "@/components/bpmn/BpmnMining18Panel";
+import ImageHotspotEditor, { ImageHotspotRegion } from "@/components/bpmn/ImageHotspotEditor";
 import { apiFetch } from "@/lib/api";
 import { useBi } from "@/lib/context";
 
@@ -46,14 +55,19 @@ const MAPPING_ROLES = [
 export default function ProcessIntelligencePage() {
   const { locale, showToast } = useBi();
   const isFa = locale === "fa";
+  const router = useRouter();
 
-  const [intelMode, setIntelMode] = useState<"bpmn18" | "dataset">("bpmn18");
+  const [intelMode, setIntelMode] = useState<"bpmn18" | "dataset">("dataset");
   const [datasets, setDatasets] = useState<any[]>([]);
   const [datasetId, setDatasetId] = useState("");
   const [processList, setProcessList] = useState<{ process_name: string; total_count: number }[]>([]);
+  const [datasetSchematics, setDatasetSchematics] = useState<any[]>([]);
   const [selectedProcess, setSelectedProcess] = useState<string>("");
   const [mappingInfo, setMappingInfo] = useState<any>(null);
   const [mappingEdits, setMappingEdits] = useState<Record<string, string>>({});
+  const [mappingDirty, setMappingDirty] = useState(false);
+  const [mapSaveMsg, setMapSaveMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
+  const [schematicActionMsg, setSchematicActionMsg] = useState<{ type: "ok" | "err"; text: string; processId?: string } | null>(null);
   const [refSequenceText, setRefSequenceText] = useState("");
   const [analysis, setAnalysis] = useState<any>(null);
   const [actions, setActions] = useState<any[]>([]);
@@ -62,6 +76,21 @@ export default function ProcessIntelligencePage() {
   const [selectedPresetKey, setSelectedPresetKey] = useState<string>("weighted_wait_sla");
   const [loading, setLoading] = useState(false);
   const [savingMap, setSavingMap] = useState(false);
+  const [schematicBusyProc, setSchematicBusyProc] = useState<string | null>(null);
+
+  // Per-process hidden upload file inputs & modal image hotspot editor
+  const uploadTargetRef = useRef<{ processName: string; kind: "xml" | "bpmn" | "image" } | null>(null);
+  const xmlUploadRef = useRef<HTMLInputElement | null>(null);
+  const bpmnUploadRef = useRef<HTMLInputElement | null>(null);
+  const imageUploadRef = useRef<HTMLInputElement | null>(null);
+  const [imageEditorState, setImageEditorState] = useState<{
+    processId: string;
+    versionId: string;
+    processName: string;
+    imageUrl: string;
+    regions: ImageHotspotRegion[];
+    steps: string[];
+  } | null>(null);
 
   // Drill-down cases & 4-level Org tab
   const [orgTab, setOrgTab] = useState<"assignees" | "org_posts" | "offices" | "deputies">("assignees");
@@ -92,11 +121,11 @@ export default function ProcessIntelligencePage() {
   }, []);
 
   const loadProcessIntelligence = useCallback(
-    async (dsId: string, procName: string = "") => {
+    async (dsId: string, procName: string = "", opts?: { preserveMappingEdits?: boolean }) => {
       if (!dsId) return;
       setLoading(true);
       try {
-        const [mapRes, procRes, anaRes, actRes, rulesRes] = await Promise.all([
+        const [mapRes, procRes, anaRes, actRes, rulesRes, schRes] = await Promise.all([
           apiFetch<any>(`/process-intelligence/datasets/${dsId}/mapping`),
           apiFetch<any>(`/process-intelligence/datasets/${dsId}/processes`).catch(() => ({ processes: [] })),
           apiFetch<any>(`/process-intelligence/datasets/${dsId}/analyze`, {
@@ -105,18 +134,24 @@ export default function ProcessIntelligencePage() {
           }),
           apiFetch<any[]>(`/process-intelligence/datasets/${dsId}/actions`).catch(() => []),
           apiFetch<any>(`/process-intelligence/datasets/${dsId}/bottleneck-rules`).catch(() => ({ presets: [], rules: [] })),
+          apiFetch<any>(`/processes/by-dataset/${dsId}`).catch(() => ({ schematics: [] })),
         ]);
         setRulePresets(rulesRes?.presets || []);
         setActiveRules(rulesRes?.rules || []);
         setMappingInfo(mapRes);
         const pList = procRes?.processes || [];
         setProcessList(pList);
-        const initM: Record<string, string> = {};
-        for (const r of MAPPING_ROLES) {
-          initM[r.key] = mapRes?.mapping?.[r.key] || "";
+        setDatasetSchematics(schRes?.schematics || []);
+
+        if (!opts?.preserveMappingEdits) {
+          const initM: Record<string, string> = {};
+          for (const r of MAPPING_ROLES) {
+            initM[r.key] = mapRes?.mapping?.[r.key] || "";
+          }
+          setMappingEdits(initM);
+          setMappingDirty(false);
+          setRefSequenceText((mapRes?.reference_sequence || []).join(", "));
         }
-        setMappingEdits(initM);
-        setRefSequenceText((mapRes?.reference_sequence || []).join(", "));
         setAnalysis(anaRes);
         setActions(actRes || []);
       } catch (err: any) {
@@ -131,6 +166,9 @@ export default function ProcessIntelligencePage() {
   useEffect(() => {
     if (datasetId) {
       setSelectedProcess("");
+      setMappingDirty(false);
+      setMapSaveMsg(null);
+      setSchematicActionMsg(null);
       loadProcessIntelligence(datasetId, "");
     }
   }, [datasetId, loadProcessIntelligence]);
@@ -138,13 +176,14 @@ export default function ProcessIntelligencePage() {
   const handleSelectProcess = async (procName: string) => {
     setSelectedProcess(procName);
     if (datasetId) {
-      await loadProcessIntelligence(datasetId, procName);
+      await loadProcessIntelligence(datasetId, procName, { preserveMappingEdits: mappingDirty });
     }
   };
 
-  const handleSaveMapping = async () => {
+  const handleSaveMapping = async (reAnalyze: boolean = true) => {
     if (!datasetId) return;
     setSavingMap(true);
+    setMapSaveMsg(null);
     try {
       const payloadMapping: Record<string, string | null> = {};
       for (const r of MAPPING_ROLES) {
@@ -154,16 +193,190 @@ export default function ProcessIntelligencePage() {
         .split(/[,،\n]/)
         .map((s) => s.trim())
         .filter(Boolean);
-      await apiFetch(`/process-intelligence/datasets/${datasetId}/mapping`, {
+      const savedRes = await apiFetch<any>(`/process-intelligence/datasets/${datasetId}/mapping`, {
         method: "POST",
         body: JSON.stringify({ mapping: payloadMapping, reference_sequence: refSeq, confirmed: true }),
       });
+      setMappingInfo(savedRes);
+      const synced: Record<string, string> = {};
+      for (const r of MAPPING_ROLES) {
+        synced[r.key] = savedRes?.mapping?.[r.key] || "";
+      }
+      setMappingEdits(synced);
+      setMappingDirty(false);
+      setMapSaveMsg({
+        type: "ok",
+        text: "نگاشت ستون‌ها با موفقیت ذخیره شد و پس از بارگذاری مجدد نیز حفظ می‌ماند.",
+      });
       showToast(isFa ? "نگاشت رویداد فرآیندی تأیید و ذخیره شد" : "Event log mapping confirmed");
-      await loadProcessIntelligence(datasetId, selectedProcess);
+      if (reAnalyze) {
+        await loadProcessIntelligence(datasetId, selectedProcess);
+      }
     } catch (err: any) {
-      showToast(err.message);
+      const msg = err?.message || "خطا در ذخیره نگاشت ستون‌ها";
+      setMapSaveMsg({ type: "err", text: msg });
+      showToast(msg);
     } finally {
       setSavingMap(false);
+    }
+  };
+
+  const refreshSchematicsOnly = async (dsId: string) => {
+    try {
+      const schRes = await apiFetch<any>(`/processes/by-dataset/${dsId}`);
+      setDatasetSchematics(schRes?.schematics || []);
+    } catch {
+      // ignore
+    }
+  };
+
+  const findSchematicForProcess = (procName: string) => {
+    const clean = procName.trim();
+    return datasetSchematics.find(
+      (s) =>
+        String(s.source_process_name || "").trim() === clean ||
+        String(s.name || "").trim() === clean
+    );
+  };
+
+  const handleOpenInBpmnStudio = async (procName: string) => {
+    if (!datasetId) return;
+    setSchematicBusyProc(procName);
+    try {
+      const existing = findSchematicForProcess(procName);
+      if (existing?.process_id && existing.schematic_mode !== "image_overlay") {
+        router.push(
+          `/process-studio?processId=${encodeURIComponent(existing.process_id)}&datasetId=${encodeURIComponent(datasetId)}&processName=${encodeURIComponent(procName)}`
+        );
+        return;
+      }
+      const res = await apiFetch<any>("/processes/bind-schematic", {
+        method: "POST",
+        body: JSON.stringify({
+          dataset_id: datasetId,
+          source_process_name: procName,
+          process_name: procName,
+          schematic_mode: "bpmn_xml",
+          changelog: `ایجاد نقشه استودیو BPMN برای «${procName}»`,
+        }),
+      });
+      router.push(
+        `/process-studio?processId=${encodeURIComponent(res.process.id)}&datasetId=${encodeURIComponent(datasetId)}&processName=${encodeURIComponent(procName)}`
+      );
+    } catch (err: any) {
+      showToast(err?.message || "خطا در اتصال نقشه استودیو BPMN");
+    } finally {
+      setSchematicBusyProc(null);
+    }
+  };
+
+  const triggerProcessFileUpload = (procName: string, kind: "xml" | "bpmn" | "image") => {
+    uploadTargetRef.current = { processName: procName, kind };
+    if (kind === "xml") xmlUploadRef.current?.click();
+    else if (kind === "bpmn") bpmnUploadRef.current?.click();
+    else imageUploadRef.current?.click();
+  };
+
+  const handlePerProcessFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    const target = uploadTargetRef.current;
+    if (!file || !target || !datasetId) return;
+    setSchematicBusyProc(target.processName);
+    setSchematicActionMsg(null);
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      fd.append("dataset_id", datasetId);
+      fd.append("source_process_name", target.processName);
+      fd.append("process_name", target.processName);
+
+      if (target.kind === "xml" || target.kind === "bpmn") {
+        const res = await apiFetch<any>("/processes/import-xml-file", { method: "POST", body: fd });
+        await refreshSchematicsOnly(datasetId);
+        const msg =
+          res.source_format === "generic_xml_converted"
+            ? `فایل XML برای فرآیند «${target.processName}» به مدل استاندارد BPMN 2.0 (v${res.version_number}) تبدیل و به دیتاست متصل شد.`
+            : `فایل استاندارد BPMN 2.0 برای فرآیند «${target.processName}» (v${res.version_number}) بارگذاری و در استودیو آماده ویرایش شد.`;
+        setSchematicActionMsg({ type: "ok", text: msg, processId: res.process_id });
+        showToast(msg);
+      } else {
+        const res = await apiFetch<any>("/processes/bind-image-overlay", { method: "POST", body: fd });
+        await refreshSchematicsOnly(datasetId);
+        // Also fetch steps for this specific process so hotspot mapper immediately lists discovered steps
+        let stepNames: string[] = [];
+        try {
+          const pAna = await apiFetch<any>(`/process-intelligence/datasets/${datasetId}/analyze`, {
+            method: "POST",
+            body: JSON.stringify({ process_name: target.processName }),
+          });
+          stepNames = (pAna?.bottlenecks || []).map((b: any) => String(b.activity)).filter(Boolean);
+        } catch {
+          stepNames = [];
+        }
+        setImageEditorState({
+          processId: res.process_id,
+          versionId: res.version_id,
+          processName: target.processName,
+          imageUrl: res.image_url,
+          regions: res.image_regions || [],
+          steps: stepNames,
+        });
+        const msg = `تصویر اصلی BPMN برای فرآیند «${target.processName}» (v${res.version_number}) بارگذاری شد. نواحی قابل کلیک را روی تصویر مشخص کنید.`;
+        setSchematicActionMsg({ type: "ok", text: msg, processId: res.process_id });
+        showToast(msg);
+      }
+    } catch (err: any) {
+      const msg = err?.message || "خطا در پردازش فایل نقشه فرآیند";
+      setSchematicActionMsg({ type: "err", text: msg });
+      showToast(msg);
+    } finally {
+      setSchematicBusyProc(null);
+    }
+  };
+
+  const handleOpenImageEditorForExisting = async (procName: string, sch: any) => {
+    if (!sch?.image_url || !sch?.process_id || !sch?.active_version_id || !datasetId) return;
+    let stepNames: string[] = [];
+    try {
+      const pAna = await apiFetch<any>(`/process-intelligence/datasets/${datasetId}/analyze`, {
+        method: "POST",
+        body: JSON.stringify({ process_name: procName }),
+      });
+      stepNames = (pAna?.bottlenecks || []).map((b: any) => String(b.activity)).filter(Boolean);
+    } catch {
+      stepNames = [];
+    }
+    setImageEditorState({
+      processId: sch.process_id,
+      versionId: sch.active_version_id,
+      processName: procName,
+      imageUrl: sch.image_url,
+      regions: sch.image_regions || [],
+      steps: stepNames,
+    });
+  };
+
+  const handleSaveModalImageRegions = async (regions: ImageHotspotRegion[]) => {
+    if (!imageEditorState || !datasetId) return;
+    await apiFetch(`/processes/${imageEditorState.processId}/versions/${imageEditorState.versionId}/image-regions`, {
+      method: "PUT",
+      body: JSON.stringify({ regions }),
+    });
+    await refreshSchematicsOnly(datasetId);
+    showToast(`تعداد ${regions.length} ناحیه تعاملی ذخیره و روی تمام داشبوردهای مرتبط همگام شد.`);
+  };
+
+  const handleActivateProcessSchematicVersion = async (processId: string, versionId: string) => {
+    if (!datasetId || !processId || !versionId) return;
+    try {
+      const res = await apiFetch<any>(`/processes/${processId}/versions/${versionId}/activate`, {
+        method: "POST",
+      });
+      await refreshSchematicsOnly(datasetId);
+      showToast(`نسخه نقشه به v${res.version_number} تغییر یافت (شاخص‌های آماری دست‌نخورده ماندند).`);
+    } catch (err: any) {
+      showToast(err?.message || "خطا در بازگردانی نسخه");
     }
   };
 
@@ -303,8 +516,19 @@ export default function ProcessIntelligencePage() {
           </div>
         </div>
 
-        {/* Mode Switcher: v1.3 BPMN 18-KPI Mining vs Dataset Trace Explorer */}
+        {/* Mode Switcher: Dataset Process Discovery & Map Binding vs v1.3 BPMN 18-KPI Mining */}
         <div className="flex flex-wrap gap-2 border-b pb-2" style={{ borderColor: "var(--bi-border)" }}>
+          <button
+            type="button"
+            onClick={() => setIntelMode("dataset")}
+            className="px-3 py-1.5 rounded-lg text-xs font-semibold"
+            style={{
+              background: intelMode === "dataset" ? "var(--bi-primary)" : "transparent",
+              color: intelMode === "dataset" ? "#fff" : "var(--bi-text)",
+            }}
+          >
+            {isFa ? "فرآیندهای دیتاست، نگاشت و مدیریت نقشه شماتیک" : "Dataset Trace Explorer & Schematics"}
+          </button>
           <button
             type="button"
             onClick={() => setIntelMode("bpmn18")}
@@ -316,18 +540,12 @@ export default function ProcessIntelligencePage() {
           >
             {isFa ? "تحلیل BPMN 2.0 و ۱۸ شاخص KPI + حاشیه‌نویسی غیرمخرب" : "BPMN 2.0 18-KPI Mining & Annotations"}
           </button>
-          <button
-            type="button"
-            onClick={() => setIntelMode("dataset")}
-            className="px-3 py-1.5 rounded-lg text-xs font-semibold"
-            style={{
-              background: intelMode === "dataset" ? "var(--bi-primary)" : "transparent",
-              color: intelMode === "dataset" ? "#fff" : "var(--bi-text)",
-            }}
-          >
-            {isFa ? "کاوشگر سریع دیتاست رویداد (Trace Explorer)" : "Dataset Trace Explorer"}
-          </button>
         </div>
+
+        {/* Hidden upload inputs shared across per-process 4 actions */}
+        <input ref={xmlUploadRef} type="file" accept=".xml" onChange={handlePerProcessFileSelected} className="hidden" />
+        <input ref={bpmnUploadRef} type="file" accept=".bpmn,.bpmn2" onChange={handlePerProcessFileSelected} className="hidden" />
+        <input ref={imageUploadRef} type="file" accept=".png,.jpg,.jpeg,.webp,.svg,.tif,.tiff,.pdf" onChange={handlePerProcessFileSelected} className="hidden" />
 
         {intelMode === "bpmn18" ? (
           <BpmnMining18Panel />
@@ -364,49 +582,177 @@ export default function ProcessIntelligencePage() {
           </div>
         )}
 
-        {/* Multi-Process Switcher Bar */}
-        {processList.length > 0 && (
-          <div className="bi-card p-3 flex flex-wrap items-center gap-2 text-xs">
-            <span className="font-bold flex items-center gap-1.5" style={{ color: "var(--bi-muted)" }}>
-              <GitBranch className="w-4 h-4 text-violet-500" />
-              {isFa ? `فرآیندهای سازمان (${processList.length}):` : `Processes (${processList.length}):`}
-            </span>
-            <button
-              type="button"
-              onClick={() => handleSelectProcess("")}
-              className={`px-2.5 py-1 rounded-lg font-semibold border transition ${
-                !selectedProcess ? "text-white" : "hover:opacity-80"
-              }`}
-              style={!selectedProcess ? { background: "var(--bi-primary)", borderColor: "var(--bi-primary)" } : { borderColor: "var(--bi-border)" }}
-            >
-              {isFa ? "همه فرآیندها" : "All Processes"}
-            </button>
-            {processList.slice(0, 14).map((p) => (
-              <button
-                key={p.process_name}
-                type="button"
-                onClick={() => handleSelectProcess(p.process_name)}
-                className={`px-2.5 py-1 rounded-lg font-semibold border transition ${
-                  selectedProcess === p.process_name ? "text-white" : "hover:opacity-80"
+        {/* Per-Process Schematic Map Management (4 Independent Actions Beside Every Discovered Process) */}
+        {(processList.length > 0 || datasetId) && (
+          <div className="bi-card p-4 space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-bold text-sm flex items-center gap-2">
+                <GitBranch className="w-4 h-4 text-violet-500" />
+                <span>مدیریت نقشه شماتیک فرآیندهای کشف‌شده (متصل به دیتاست و همگام در تمام داشبوردها)</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => handleSelectProcess("")}
+                  className={`px-2.5 py-1 rounded-lg font-semibold border transition ${
+                    !selectedProcess ? "text-white" : "hover:opacity-80"
+                  }`}
+                  style={!selectedProcess ? { background: "var(--bi-primary)", borderColor: "var(--bi-primary)" } : { borderColor: "var(--bi-border)" }}
+                >
+                  همه فرآیندها ({processList.length || 1})
+                </button>
+              </div>
+            </div>
+
+            {schematicActionMsg && (
+              <div
+                className={`p-2.5 rounded-lg border flex flex-wrap items-center justify-between gap-2 ${
+                  schematicActionMsg.type === "ok"
+                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                    : "border-red-500/40 bg-red-500/10 text-red-600"
                 }`}
-                style={
-                  selectedProcess === p.process_name
-                    ? { background: "var(--bi-primary)", borderColor: "var(--bi-primary)" }
-                    : { borderColor: "var(--bi-border)" }
-                }
               >
-                {p.process_name}{" "}
-                <span className="opacity-75">({Number(p.total_count).toLocaleString(isFa ? "fa-IR" : "en-US")})</span>
-              </button>
-            ))}
+                <span>{schematicActionMsg.text}</span>
+                {schematicActionMsg.processId && (
+                  <button
+                    type="button"
+                    onClick={() => router.push(`/process-studio?processId=${encodeURIComponent(schematicActionMsg.processId!)}`)}
+                    className="px-2.5 py-1 rounded bg-emerald-600 text-white font-semibold"
+                  >
+                    مشاهده / ویرایش در استودیو
+                  </button>
+                )}
+              </div>
+            )}
+
+            <div className="space-y-2">
+              {(processList.length > 0
+                ? processList
+                : [{ process_name: datasets.find((d) => d.id === datasetId)?.name || "فرآیند پیش‌فرض دیتاست", total_count: summary?.total_events_analyzed || 0 }]
+              ).map((p) => {
+                const sch = findSchematicForProcess(p.process_name);
+                const isSel = selectedProcess === p.process_name;
+                const isBusy = schematicBusyProc === p.process_name;
+                const modeLabel = !sch
+                  ? "بدون نقشه"
+                  : sch.schematic_mode === "image_overlay"
+                  ? "تصویر تعاملی BPMN"
+                  : sch.schematic_mode === "xml_imported"
+                  ? "XML تبدیل‌شده به BPMN"
+                  : "مدل استودیو BPMN";
+                const modeCls = !sch
+                  ? "bg-slate-500/15 text-slate-600 dark:text-slate-300"
+                  : sch.schematic_mode === "image_overlay"
+                  ? "bg-violet-500/15 text-violet-600 dark:text-violet-300"
+                  : "bg-emerald-500/15 text-emerald-600 dark:text-emerald-300";
+
+                return (
+                  <div
+                    key={p.process_name}
+                    className={`p-3 rounded-xl border flex flex-wrap items-center justify-between gap-3 transition ${
+                      isSel ? "border-blue-600 bg-blue-500/5" : ""
+                    }`}
+                    style={isSel ? undefined : { borderColor: "var(--bi-border)" }}
+                  >
+                    <div className="flex flex-wrap items-center gap-2.5 min-w-[220px]">
+                      <button
+                        type="button"
+                        onClick={() => handleSelectProcess(isSel ? "" : p.process_name)}
+                        className="font-bold text-sm hover:underline text-start"
+                      >
+                        {p.process_name}
+                      </button>
+                      <span className="px-2 py-0.5 rounded bg-slate-500/10 text-[11px]">
+                        {Number(p.total_count || 0).toLocaleString("fa-IR")} رویداد
+                      </span>
+                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${modeCls}`}>
+                        {modeLabel} {sch?.active_version_number ? `(v${sch.active_version_number})` : ""}
+                      </span>
+                      {sch?.versions?.length > 1 && (
+                        <div className="flex items-center gap-1 text-[10px]">
+                          <History className="w-3 h-3 opacity-70" />
+                          <select
+                            value={sch.active_version_id || ""}
+                            onChange={(e) => handleActivateProcessSchematicVersion(sch.process_id, e.target.value)}
+                            className="px-1.5 py-0.5 rounded border bg-transparent"
+                            style={{ borderColor: "var(--bi-border)" }}
+                            title="بازگشت یا انتخاب نسخه قبلی نقشه"
+                          >
+                            {sch.versions.map((v: any) => (
+                              <option key={v.id} value={v.id}>
+                                نسخه v{v.version_number} ({v.schematic_mode === "image_overlay" ? "تصویر" : "مدل"})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 4 Independent Per-Process Schematic Actions */}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleOpenInBpmnStudio(p.process_name)}
+                        className="px-2.5 py-1.5 rounded-lg border font-semibold flex items-center gap-1 hover:bg-blue-500/10 disabled:opacity-50"
+                        style={{ borderColor: "var(--bi-primary)", color: "var(--bi-primary)" }}
+                      >
+                        <PenTool className="w-3.5 h-3.5" />
+                        طراحی در استودیو BPMN
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => triggerProcessFileUpload(p.process_name, "xml")}
+                        className="px-2.5 py-1.5 rounded-lg border font-semibold flex items-center gap-1 hover:bg-sky-500/10 disabled:opacity-50"
+                        style={{ borderColor: "var(--bi-border)" }}
+                      >
+                        <FileCode2 className="w-3.5 h-3.5 text-sky-500" />
+                        بارگذاری XML
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => triggerProcessFileUpload(p.process_name, "bpmn")}
+                        className="px-2.5 py-1.5 rounded-lg border font-semibold flex items-center gap-1 hover:bg-emerald-500/10 disabled:opacity-50"
+                        style={{ borderColor: "var(--bi-border)" }}
+                      >
+                        <FileUp className="w-3.5 h-3.5 text-emerald-500" />
+                        بارگذاری BPMN
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => triggerProcessFileUpload(p.process_name, "image")}
+                        className="px-2.5 py-1.5 rounded-lg border font-semibold flex items-center gap-1 hover:bg-violet-500/10 disabled:opacity-50"
+                        style={{ borderColor: "var(--bi-border)" }}
+                      >
+                        <FileImage className="w-3.5 h-3.5 text-violet-500" />
+                        بارگذاری تصویر BPMN
+                      </button>
+                      {sch?.schematic_mode === "image_overlay" && sch?.image_url && (
+                        <button
+                          type="button"
+                          onClick={() => handleOpenImageEditorForExisting(p.process_name, sch)}
+                          className="px-2.5 py-1.5 rounded-lg bg-violet-600 text-white font-semibold flex items-center gap-1"
+                        >
+                          <MapPin className="w-3.5 h-3.5" />
+                          ویرایش نواحی تصویر ({(sch.image_regions || []).length})
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </div>
         )}
 
-        {/* Column Mapping & Confirmation Banner */}
+        {/* Column Mapping & Independent Save Banner */}
         {mappingInfo && (
           <div className="bi-card p-4 space-y-3 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 font-bold text-sm">
+              <div className="flex flex-wrap items-center gap-2 font-bold text-sm">
                 <Sliders className="w-4 h-4 text-sky-500" />
                 <span>{isFa ? "نگاشت ستون‌های Event Log" : "Event Log Column Mapping"}</span>
                 {mappingInfo.user_confirmed ? (
@@ -418,18 +764,58 @@ export default function ProcessIntelligencePage() {
                     ⚠ نیازمند بررسی و تأیید
                   </span>
                 ) : null}
+                {mappingDirty && (
+                  <span className="px-2 py-0.5 rounded bg-blue-500/15 text-blue-600 text-[10px]">
+                    تغییرات ذخیره‌نشده
+                  </span>
+                )}
               </div>
-              <button
-                type="button"
-                onClick={handleSaveMapping}
-                disabled={savingMap}
-                className="px-3 py-1.5 rounded-lg text-white font-semibold text-xs flex items-center gap-1.5"
-                style={{ background: "var(--bi-primary)" }}
-              >
-                {savingMap ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
-                {isFa ? "تأیید و اجرای کاوش فرآیند" : "Confirm & Run Mining"}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                {mappingInfo.mapping_updated_at && (
+                  <span className="text-[10px] flex items-center gap-1" style={{ color: "var(--bi-muted)" }}>
+                    <Clock className="w-3 h-3" />
+                    آخرین ذخیره: {new Date(mappingInfo.mapping_updated_at).toLocaleString("fa-IR")}
+                    {mappingInfo.dataset_name ? ` · ${mappingInfo.dataset_name}` : ""}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => handleSaveMapping(false)}
+                  disabled={savingMap}
+                  className="px-3 py-1.5 rounded-lg border font-semibold text-xs flex items-center gap-1.5 hover:bg-emerald-500/10"
+                  style={{ borderColor: "var(--bi-primary)", color: "var(--bi-primary)" }}
+                >
+                  {savingMap ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                  ذخیره مستقل نگاشت
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSaveMapping(true)}
+                  disabled={savingMap}
+                  className="px-3 py-1.5 rounded-lg text-white font-semibold text-xs flex items-center gap-1.5"
+                  style={{ background: "var(--bi-primary)" }}
+                >
+                  {savingMap ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+                  {isFa ? "ذخیره و اجرای کاوش فرآیند" : "Confirm & Run Mining"}
+                </button>
+              </div>
             </div>
+
+            {mapSaveMsg && (
+              <div
+                className={`p-2 rounded-lg border text-[11px] flex items-center justify-between ${
+                  mapSaveMsg.type === "ok"
+                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                    : "border-red-500/40 bg-red-500/10 text-red-600"
+                }`}
+              >
+                <span>{mapSaveMsg.text}</span>
+                <button type="button" onClick={() => setMapSaveMsg(null)} className="underline">
+                  بستن
+                </button>
+              </div>
+            )}
+
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
               {MAPPING_ROLES.map((r) => (
                 <div key={r.key}>
@@ -441,11 +827,15 @@ export default function ProcessIntelligencePage() {
                   </label>
                   <select
                     value={mappingEdits[r.key] || ""}
-                    onChange={(e) => setMappingEdits((prev) => ({ ...prev, [r.key]: e.target.value }))}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setMappingDirty(true);
+                      setMappingEdits((prev) => ({ ...prev, [r.key]: val }));
+                    }}
                     className="w-full px-2 py-1.5 rounded border text-[11px] bg-transparent"
                     style={{ borderColor: "var(--bi-border)" }}
                   >
-                    <option value="">— ندارد —</option>
+                    <option value="">— بدون نگاشت —</option>
                     {(mappingInfo.available_columns || []).map((c: any) => (
                       <option key={c.field_name} value={c.field_name}>
                         {c.display_name} ({c.field_name})
@@ -463,7 +853,10 @@ export default function ProcessIntelligencePage() {
               </label>
               <input
                 value={refSequenceText}
-                onChange={(e) => setRefSequenceText(e.target.value)}
+                onChange={(e) => {
+                  setMappingDirty(true);
+                  setRefSequenceText(e.target.value);
+                }}
                 placeholder="مثال: ثبت درخواست، بررسی فنی، تایید مالی، صدور"
                 className="w-full px-3 py-1.5 rounded border text-xs bg-transparent"
                 style={{ borderColor: "var(--bi-border)" }}
@@ -997,6 +1390,36 @@ export default function ProcessIntelligencePage() {
       )}
           </>
         )}
+
+      {/* Interactive Image Hotspot Overlay Modal */}
+      {imageEditorState && (
+        <div className="fixed inset-0 z-50 bg-black/65 flex items-center justify-center p-4">
+          <div className="bi-card w-full max-w-6xl max-h-[92vh] flex flex-col p-4 space-y-3 overflow-y-auto">
+            <div className="flex items-center justify-between border-b pb-2" style={{ borderColor: "var(--bi-border)" }}>
+              <div className="font-bold text-sm flex items-center gap-2">
+                <FileImage className="w-4 h-4 text-violet-500" />
+                <span>تنظیم نواحی تعاملی تصویر BPMN — فرآیند «{imageEditorState.processName}»</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setImageEditorState(null)}
+                className="px-2.5 py-1 rounded border text-xs flex items-center gap-1 hover:bg-slate-500/10"
+                style={{ borderColor: "var(--bi-border)" }}
+              >
+                <X className="w-3.5 h-3.5" />
+                بستن
+              </button>
+            </div>
+            <ImageHotspotEditor
+              imageUrl={imageEditorState.imageUrl}
+              initialRegions={imageEditorState.regions}
+              discoveredSteps={imageEditorState.steps}
+              onSaveRegions={handleSaveModalImageRegions}
+              isFa={isFa}
+            />
+          </div>
+        </div>
+      )}
       </div>
       </PermissionGuard>
     </AppShell>

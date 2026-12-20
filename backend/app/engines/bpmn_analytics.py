@@ -6,16 +6,21 @@ RBAC, RLS, CLS column hiding, and dynamic data masking (including search-oracle 
 """
 from __future__ import annotations
 
+import datetime as _dt
+import re
 import time
 from typing import Any, Optional
 
 from sqlalchemy.orm import Session
 
 from app.core.rls_cls import DataSecurityContext, apply_cls_and_masking, is_safe_column_ident
+from app.core.validation import gregorian_to_jalali, normalize_digits
 from app.engines.bottleneck_rules import load_active_bottleneck_rule, score_steps_with_rule
+from app.engines.bpmn_manager import get_dataset_schematics_payload
 from app.engines.process_contract import (
     DATA_DICTIONARY_VERSION,
     KPI_FORMULA_VERSION,
+    _detect_jalali_flags,
     classify_status,
     compute_event_object_trace_analytics,
     norm_py_text,
@@ -31,7 +36,7 @@ from app.engines.query_engine import build_visual_query_sql
 from app.engines.warehouse import warehouse
 from app.models.data import Dataset, DatasetField
 from app.models.identity import User
-from app.models.intelligence import BpmnLayoutConfig
+from app.models.intelligence import BpmnLayoutConfig, ProcessDatasetMapping
 
 
 def _enrich_cols_meta(db: Session, dataset_id: str, cols_meta: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -80,12 +85,54 @@ def _overdue_case_expr(wait_expr: str, sla_expr: Optional[str], status_col: Opti
     return f"CASE WHEN ({' OR '.join(conds)}) THEN 1 ELSE 0 END"
 
 
+def _saved_dataset_mapping_to_bpmn_cfg(db: Session, organization_id: str, dataset_id: str) -> dict[str, Any]:
+    """Reads dataset-level ProcessDatasetMapping so Process Intelligence mappings seed dashboards cleanly."""
+    saved = (
+        db.query(ProcessDatasetMapping)
+        .filter(
+            ProcessDatasetMapping.organization_id == organization_id,
+            ProcessDatasetMapping.dataset_id == dataset_id,
+        )
+        .first()
+    )
+    if not saved or not isinstance(saved.mapping_json, dict):
+        return {}
+    raw = dict(saved.mapping_json)
+    role_to_cfg = {
+        "process_name": "process_field",
+        "activity": "step_field",
+        "case_id": "request_id_field",
+        "row_id": "row_id_field",
+        "actor": "assignee_field",
+        "org_post": "org_post_field",
+        "department": "office_field",
+        "deputy_name": "deputy_field",
+        "start_time": "entered_at_field",
+        "timestamp": "entered_at_field",
+        "end_time": "exited_at_field",
+        "wait_hours": "wait_field",
+        "sla_hours": "standard_time_field",
+        "status": "status_field",
+    }
+    out: dict[str, Any] = {}
+    for rk, ck in role_to_cfg.items():
+        if rk in raw:
+            val = raw[rk]
+            if ck not in out or val is not None:
+                out[ck] = val
+    for opt_k in ("wait_unit", "standard_unit", "display_unit", "finished_status_values", "pending_status_values"):
+        if opt_k in raw:
+            out[opt_k] = raw[opt_k]
+    return out
+
+
 def resolve_effective_bpmn_config(
     visual_spec: dict[str, Any],
     viz_config: dict[str, Any] | None,
     avail_cols: list[str],
     cols_meta: list[dict[str, Any]] | None = None,
     field_overrides: dict[str, Any] | None = None,
+    dataset_mapping: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     avail_set = set(avail_cols)
     cols_info = [{"name": c, "label": c} for c in avail_cols]
@@ -96,12 +143,25 @@ def resolve_effective_bpmn_config(
             for c in avail_cols
         ]
 
+    ds_bpmn = dict(dataset_mapping or {})
     viz_bpmn = dict((viz_config or {}).get("bpmn_config") or {})
     spec_bpmn = dict((visual_spec or {}).get("bpmn_config") or {})
     overrides = dict(field_overrides or {})
 
+    # Track explicit clears ("", None, "__NONE__") from user-saved configs or live overrides so they NEVER snap back
+    explicitly_cleared: set[str] = set()
+    for src in (ds_bpmn, viz_bpmn, spec_bpmn, overrides):
+        for k, v in src.items():
+            if v in ("", None, "__NONE__"):
+                explicitly_cleared.add(k)
+            elif v:
+                explicitly_cleared.discard(k)
+
     # Sync legacy/canonical aliases before suggestion
-    pre_merged = {**viz_bpmn, **spec_bpmn, **{k: v for k, v in overrides.items() if v is not None}}
+    pre_merged = {**ds_bpmn, **viz_bpmn, **spec_bpmn, **overrides}
+    for k, v in list(pre_merged.items()):
+        if v in ("", "__NONE__"):
+            pre_merged[k] = None
     if not pre_merged.get("standard_time_field") and pre_merged.get("sla_field"):
         pre_merged["standard_time_field"] = pre_merged["sla_field"]
     if not pre_merged.get("sla_field") and pre_merged.get("standard_time_field"):
@@ -122,11 +182,7 @@ def resolve_effective_bpmn_config(
     )
     inferred = suggestion["mapping"]
 
-    merged: dict[str, Any] = {**inferred, **viz_bpmn, **spec_bpmn}
-    for k, v in overrides.items():
-        if v is None:
-            continue
-        merged[k] = v
+    merged: dict[str, Any] = {**inferred, **ds_bpmn, **viz_bpmn, **spec_bpmn, **overrides}
 
     field_keys = (
         "process_field",
@@ -147,12 +203,21 @@ def resolve_effective_bpmn_config(
         "office_field",
         "department_field",
         "deputy_field",
+        "usage_date_col",
+        "usage_month_col",
+        "usage_year_col",
     )
     for fk in field_keys:
         val = merged.get(fk)
+        if fk in explicitly_cleared and val in ("", None, "__NONE__"):
+            merged[fk] = None
+            continue
         if not val or val not in avail_set or not is_safe_column_ident(str(val)):
-            inf_val = inferred.get(fk)
-            merged[fk] = inf_val if (inf_val and inf_val in avail_set) else None
+            if fk in explicitly_cleared or pre_merged.get("user_confirmed"):
+                merged[fk] = None
+            else:
+                inf_val = inferred.get(fk)
+                merged[fk] = inf_val if (inf_val and inf_val in avail_set) else None
 
     # Keep canonical & legacy aliases aligned after validation
     std_eff = merged.get("standard_time_field") or merged.get("sla_field")
@@ -167,8 +232,8 @@ def resolve_effective_bpmn_config(
     merged["office_field"] = off_eff
     merged["department_field"] = off_eff
 
-    # Auto-heal legacy saved widgets where process_field or step_field collided with assignee_field
-    if not (field_overrides and field_overrides.get("assignee_field")):
+    # Auto-heal legacy saved widgets where process_field or step_field collided with assignee_field (unless explicitly set)
+    if not (field_overrides and field_overrides.get("assignee_field")) and "assignee_field" not in spec_bpmn:
         if merged.get("assignee_field") and merged.get("assignee_field") in (
             merged.get("process_field"),
             merged.get("step_field"),
@@ -176,14 +241,14 @@ def resolve_effective_bpmn_config(
             inf_assg = inferred.get("assignee_field")
             merged["assignee_field"] = inf_assg if (inf_assg and inf_assg in avail_set) else None
 
-    if not merged.get("step_field"):
+    if not merged.get("step_field") and "step_field" not in explicitly_cleared:
         xf = visual_spec.get("x_field") or visual_spec.get("dimension")
         if xf and xf in avail_set and is_safe_column_ident(str(xf)):
             merged["step_field"] = xf
         elif avail_cols:
             merged["step_field"] = avail_cols[0]
 
-    if not merged.get("wait_field"):
+    if not merged.get("wait_field") and "wait_field" not in explicitly_cleared:
         yf = visual_spec.get("y_field") or visual_spec.get("measure")
         if yf and yf != "*" and yf in avail_set and is_safe_column_ident(str(yf)) and yf != merged.get("step_field"):
             merged["wait_field"] = yf
@@ -193,14 +258,95 @@ def resolve_effective_bpmn_config(
     merged.setdefault("display_unit", "hours")
     merged.setdefault("heatmap_enabled", True)
     merged.setdefault("heatmap_metric", "avg_wait" if merged.get("wait_field") else "pending_count")
+    if merged.get("primary_display_level") not in ("processes_overview", "process_map"):
+        merged["primary_display_level"] = "processes_overview"
+    merged.setdefault("usage_mode", "date_column")
+    merged.setdefault("usage_calendar", "auto")
     merged["mapping_diagnostics"] = {
         "version": suggestion["version"],
         "warnings": suggestion["warnings"],
         "conflicts": suggestion["conflicts"],
         "requires_confirmation": suggestion["requires_confirmation"],
-        "is_confirmed": suggestion["is_confirmed"],
+        "is_confirmed": bool(pre_merged.get("user_confirmed") or suggestion["is_confirmed"]),
     }
     return merged
+
+
+def validate_bpmn_mapping_for_widget(
+    avail_cols: list[str],
+    cols_meta: list[dict[str, Any]],
+    candidate: dict[str, Any],
+) -> dict[str, Any]:
+    """Validates column existence, CLS visibility, and semantic data-type compatibility for BPMN widget mappings."""
+    avail_set = set(avail_cols)
+    type_map = {str(m.get("column_name")): str(m.get("column_type") or "").upper() for m in cols_meta if m.get("column_name")}
+
+    role_labels = {
+        "process_field": "ستون نام فرآیند",
+        "step_field": "ستون نام گام",
+        "request_id_field": "ستون شناسه پرونده / شیء",
+        "row_id_field": "ستون ترتیب رویداد / ردیف",
+        "entered_at_field": "ستون تاریخ / زمان ورود",
+        "exited_at_field": "ستون تاریخ / زمان خروج",
+        "wait_field": "ستون مدت انتظار واقعی",
+        "standard_time_field": "ستون زمان استاندارد / SLA",
+        "sla_field": "ستون زمان استاندارد / SLA",
+        "status_field": "ستون وضعیت",
+        "assignee_field": "ستون اقدام‌کننده / کارشناس",
+        "org_post_field": "ستون سمت / پست سازمانی",
+        "office_field": "ستون دفتر / واحد سازمانی",
+        "deputy_field": "ستون معاونت",
+        "usage_date_col": "ستون تاریخ نمودار ماهانه",
+        "usage_month_col": "ستون ماه نمودار ماهانه",
+        "usage_year_col": "ستون سال نمودار ماهانه",
+    }
+
+    cleaned: dict[str, Any] = {}
+    for rk, val in candidate.items():
+        if rk in role_labels:
+            if val in (None, "", "__NONE__"):
+                cleaned[rk] = None
+            else:
+                sval = str(val).strip()
+                if sval not in avail_set or not is_safe_column_ident(sval):
+                    raise ValueError(f"ستون انتخاب‌شده «{sval}» برای «{role_labels[rk]}» در منبع داده موجود یا قابل دسترس نیست.")
+                ctype = type_map.get(sval, "")
+                if rk in ("wait_field", "standard_time_field", "sla_field"):
+                    if any(bt in ctype for bt in ("BOOL", "DATE", "TIMESTAMP", "BLOB")):
+                        raise ValueError(
+                            f"ستون «{sval}» (نوع {ctype}) با فیلد عددی «{role_labels[rk]}» سازگار نیست؛ لطفاً ستون عددی انتخاب کنید."
+                        )
+                if rk in ("entered_at_field", "exited_at_field", "usage_date_col"):
+                    if any(nt in ctype for nt in ("BOOL", "DOUBLE", "FLOAT", "DECIMAL")):
+                        raise ValueError(
+                            f"ستون «{sval}» (نوع {ctype}) برای «{role_labels[rk]}» معتبر نیست؛ ستون تاریخ یا متن تاریخ‌دار انتخاب کنید."
+                        )
+                cleaned[rk] = sval
+        else:
+            cleaned[rk] = val
+
+    if not cleaned.get("step_field"):
+        raise ValueError("انتخاب «ستون نام گام» الزامی است و نمی‌تواند خالی باشد.")
+    if cleaned.get("process_field") and cleaned.get("step_field") == cleaned.get("process_field"):
+        raise ValueError("ستون «نام فرآیند» و «نام گام» نمی‌توانند یکسان باشند.")
+    if cleaned.get("request_id_field") and cleaned.get("step_field") == cleaned.get("request_id_field"):
+        raise ValueError("ستون «نام گام» و «شناسه پرونده» نمی‌توانند یکسان باشند.")
+
+    # Align aliases cleanly
+    if "standard_time_field" in cleaned or "sla_field" in cleaned:
+        std_v = cleaned.get("standard_time_field") if "standard_time_field" in cleaned else cleaned.get("sla_field")
+        cleaned["standard_time_field"] = std_v
+        cleaned["sla_field"] = std_v
+    if "org_post_field" in cleaned or "assignee_role_field" in cleaned:
+        pv = cleaned.get("org_post_field") if "org_post_field" in cleaned else cleaned.get("assignee_role_field")
+        cleaned["org_post_field"] = pv
+        cleaned["assignee_role_field"] = pv
+    if "office_field" in cleaned or "department_field" in cleaned:
+        ov = cleaned.get("office_field") if "office_field" in cleaned else cleaned.get("department_field")
+        cleaned["office_field"] = ov
+        cleaned["department_field"] = ov
+
+    return cleaned
 
 
 def _build_process_filtered_ctes(
@@ -291,8 +437,23 @@ def execute_bpmn_widget_sql(
     )
     denied_cols = set(eff_ctx.hidden_columns or set())
 
-    raw_cfg = resolve_effective_bpmn_config(visual_spec, viz_config, avail_cols, cols_meta, field_overrides)
+    ds_mapping = _saved_dataset_mapping_to_bpmn_cfg(db, ds.organization_id, ds.id)
+    raw_cfg = resolve_effective_bpmn_config(
+        visual_spec, viz_config, avail_cols, cols_meta, field_overrides, dataset_mapping=ds_mapping
+    )
     cfg = _sanitize_cfg_for_cls(raw_cfg, denied_cols)
+
+    schematics = get_dataset_schematics_payload(
+        db,
+        organization_id=ds.organization_id,
+        dataset_id=ds.id,
+    )
+    schem_by_norm_name: dict[str, dict[str, Any]] = {}
+    for sch in schematics:
+        for nm in (sch.get("source_process_name"), sch.get("name")):
+            k = _norm_py_text(nm)
+            if k and k not in schem_by_norm_name:
+                schem_by_norm_name[k] = sch
 
     proc_col: Optional[str] = cfg.get("process_field")
     step_col: Optional[str] = cfg.get("step_field")
@@ -322,8 +483,13 @@ def execute_bpmn_widget_sql(
     )
     total_source_rows = _safe_int(total_cnt_res["rows"][0]["total_rows"]) if total_cnt_res["rows"] else 0
 
-    # 2) Multi-process discovery over 100% of rows
+    # 2) Multi-process discovery & step preview aggregation over 100% of rows
     processes: list[dict[str, Any]] = []
+    obj_count_sql = (
+        f"COUNT(DISTINCT NULLIF(TRIM(CAST(\"{req_col}\" AS VARCHAR)), ''))"
+        if (req_col and req_col not in denied_cols)
+        else "0"
+    )
     if proc_col and step_col:
         norm_proc_col_sql = _sql_norm_col(proc_col)
         norm_step_col_sql = _sql_norm_col(step_col)
@@ -331,9 +497,13 @@ def execute_bpmn_widget_sql(
             f"WITH {base_ctes} "
             f"SELECT {norm_proc_col_sql} AS process_name, "
             f"COUNT(*) AS total_count, "
+            f"{obj_count_sql} AS object_count, "
             f"SUM({pending_expr}) AS pending_count, "
+            f"(COUNT(*) - SUM({pending_expr})) AS completed_count, "
             f"COUNT(DISTINCT {norm_step_col_sql}) AS step_count, "
-            f"ROUND(AVG({wait_expr}), 1) AS avg_wait_hours "
+            f"ROUND(AVG({wait_expr}), 1) AS avg_wait_hours, "
+            f"SUM({overdue_expr}) AS overdue_count, "
+            f"COUNT(*) FILTER (WHERE {wait_expr} IS NOT NULL AND {sla_expr} > 0) AS sla_eval_count "
             f"FROM _base "
             f"WHERE {norm_proc_col_sql} != '' "
             f"GROUP BY 1 "
@@ -341,19 +511,129 @@ def execute_bpmn_widget_sql(
             f"LIMIT 200"
         )
         proc_res = warehouse.execute_query(proc_sql, base_params)
+
+        # Single fast GROUP BY (process_name, step_name) for Level 1 tooltips & bottleneck counts
+        proc_step_sql = (
+            f"WITH {base_ctes} "
+            f"SELECT {norm_proc_col_sql} AS process_name, "
+            f"{norm_step_col_sql} AS step_name, "
+            f"COUNT(*) AS total_count, "
+            f"SUM({pending_expr}) AS pending_count, "
+            f"(COUNT(*) - SUM({pending_expr})) AS completed_count, "
+            f"ROUND(AVG({wait_expr}), 1) AS avg_wait_hours, "
+            f"SUM({overdue_expr}) AS overdue_count "
+            f"FROM _base "
+            f"WHERE {norm_proc_col_sql} != '' AND {norm_step_col_sql} != '' "
+            f"GROUP BY 1, 2 "
+            f"ORDER BY 1 ASC, total_count DESC "
+            f"LIMIT 2500"
+        )
+        ps_res = warehouse.execute_query(proc_step_sql, base_params)
+        steps_by_proc: dict[str, list[dict[str, Any]]] = {}
+        for sr in ps_res["rows"]:
+            pn = str(sr.get("process_name") or "").strip()
+            sn = str(sr.get("step_name") or "").strip()
+            if pn and sn:
+                steps_by_proc.setdefault(pn, []).append(
+                    {
+                        "step_name": sn,
+                        "total_count": _safe_int(sr.get("total_count")),
+                        "pending_count": _safe_int(sr.get("pending_count")),
+                        "completed_count": _safe_int(sr.get("completed_count")),
+                        "avg_wait_hours": _safe_float(sr.get("avg_wait_hours"), default=0.0) or 0.0,
+                        "overdue_count": _safe_int(sr.get("overdue_count")),
+                    }
+                )
+
         for pr in proc_res["rows"]:
             pname = str(pr.get("process_name") or "").strip()
             if not pname:
                 continue
+            sch = schem_by_norm_name.get(_norm_py_text(pname))
+            act_desc_map: dict[str, str] = {}
+            if sch:
+                for act in sch.get("activities") or []:
+                    dtxt = str(act.get("description") or "").strip()
+                    if dtxt:
+                        for key_n in (act.get("mapped_data_step"), act.get("name")):
+                            if key_n:
+                                act_desc_map[_norm_py_text(key_n)] = dtxt
+            p_avg_w = _safe_float(pr.get("avg_wait_hours"), default=0.0) or 0.0
+            raw_steps = steps_by_proc.get(pname, [])
+            b_cnt = 0
+            enriched_steps: list[dict[str, Any]] = []
+            for st in raw_steps:
+                is_bn = bool(st["overdue_count"] > 0 or (p_avg_w > 0 and st["avg_wait_hours"] > p_avg_w * 1.35))
+                if is_bn:
+                    b_cnt += 1
+                enriched_steps.append(
+                    {
+                        **st,
+                        "description": act_desc_map.get(_norm_py_text(st["step_name"]), ""),
+                        "is_bottleneck": is_bn,
+                    }
+                )
+            s_eval = _safe_int(pr.get("sla_eval_count"))
+            o_cnt = _safe_int(pr.get("overdue_count"))
             processes.append(
                 {
                     "process_name": pname,
+                    "process_id": sch.get("process_id") if sch else None,
+                    "description": (sch.get("description") if sch else "") or "",
+                    "has_schematic": bool(sch),
+                    "schematic_mode": sch.get("schematic_mode") if sch else None,
                     "total_count": _safe_int(pr.get("total_count")),
+                    "object_count": _safe_int(pr.get("object_count")),
                     "pending_count": _safe_int(pr.get("pending_count")),
+                    "completed_count": _safe_int(pr.get("completed_count")),
                     "step_count": _safe_int(pr.get("step_count")),
-                    "avg_wait_hours": _safe_float(pr.get("avg_wait_hours"), default=0.0) or 0.0,
+                    "avg_wait_hours": p_avg_w,
+                    "overdue_count": o_cnt,
+                    "sla_breach_pct": round((o_cnt / s_eval) * 100.0, 1) if s_eval > 0 else None,
+                    "bottleneck_count": b_cnt,
+                    "steps_preview": enriched_steps[:20],
                 }
             )
+    elif step_col and total_source_rows > 0:
+        # Single-process fallback so Level 1 Overview stays rich even without process_field
+        norm_step_col_sql = _sql_norm_col(step_col)
+        single_res = warehouse.execute_query(
+            f"WITH {base_ctes} "
+            f"SELECT COUNT(*) AS total_count, "
+            f"{obj_count_sql} AS object_count, "
+            f"SUM({pending_expr}) AS pending_count, "
+            f"(COUNT(*) - SUM({pending_expr})) AS completed_count, "
+            f"COUNT(DISTINCT {norm_step_col_sql}) AS step_count, "
+            f"ROUND(AVG({wait_expr}), 1) AS avg_wait_hours, "
+            f"SUM({overdue_expr}) AS overdue_count, "
+            f"COUNT(*) FILTER (WHERE {wait_expr} IS NOT NULL AND {sla_expr} > 0) AS sla_eval_count "
+            f"FROM _base",
+            base_params,
+        )
+        pr = single_res["rows"][0] if single_res["rows"] else {}
+        sch = schematics[0] if schematics else None
+        pname = (sch.get("source_process_name") or sch.get("name")) if sch else ds.name
+        s_eval = _safe_int(pr.get("sla_eval_count"))
+        o_cnt = _safe_int(pr.get("overdue_count"))
+        processes.append(
+            {
+                "process_name": pname,
+                "process_id": sch.get("process_id") if sch else None,
+                "description": (sch.get("description") if sch else "") or "",
+                "has_schematic": bool(sch),
+                "schematic_mode": sch.get("schematic_mode") if sch else None,
+                "total_count": _safe_int(pr.get("total_count")),
+                "object_count": _safe_int(pr.get("object_count")),
+                "pending_count": _safe_int(pr.get("pending_count")),
+                "completed_count": _safe_int(pr.get("completed_count")),
+                "step_count": _safe_int(pr.get("step_count")),
+                "avg_wait_hours": _safe_float(pr.get("avg_wait_hours"), default=0.0) or 0.0,
+                "overdue_count": o_cnt,
+                "sla_breach_pct": round((o_cnt / s_eval) * 100.0, 1) if s_eval > 0 else None,
+                "bottleneck_count": 0,
+                "steps_preview": [],
+            }
+        )
 
     # Determine active process scope:
     has_active_proc_filter = bool(
@@ -585,6 +865,33 @@ def execute_bpmn_widget_sql(
     exec_ms = round((time.perf_counter() - t0) * 1000, 3)
     mode = "raw_plus_sql" if active_source_rows <= raw_row_threshold else "sql_aggregated"
 
+    # When single-process dataset has no process_field, enrich its synthetic steps_preview & bottleneck_count now
+    if not proc_col and processes and step_summary:
+        b_cnt = sum(1 for st in step_summary if str(st.get("bottleneck_level") or "") in ("critical", "warning"))
+        processes[0]["bottleneck_count"] = b_cnt
+        processes[0]["steps_preview"] = [
+            {
+                "step_name": st["step_name"],
+                "total_count": st["total_count"],
+                "pending_count": st["pending_count"],
+                "completed_count": st["completed_count"],
+                "avg_wait_hours": st["avg_wait_hours"],
+                "overdue_count": st["overdue_count"],
+                "description": "",
+                "is_bottleneck": str(st.get("bottleneck_level") or "") in ("critical", "warning"),
+            }
+            for st in step_summary[:20]
+        ]
+
+    available_columns_meta = [
+        {
+            "name": c,
+            "label": str(next((m.get("display_name") for m in cols_meta if m.get("column_name") == c), c)),
+            "type": str(col_t_map.get(c, "")),
+        }
+        for c in vis_cols
+    ]
+
     return {
         "columns": vis_cols,
         "rows": masked_rows,
@@ -597,13 +904,16 @@ def execute_bpmn_widget_sql(
             "data_dictionary_version": DATA_DICTIONARY_VERSION,
             "kpi_formula_version": KPI_FORMULA_VERSION,
             "mode": mode,
+            "primary_display_level": cfg.get("primary_display_level", "processes_overview"),
             "total_source_rows": total_source_rows,
             "active_source_rows": active_source_rows,
             "sampled_raw_rows": len(masked_rows),
             "processes": processes,
             "active_process": active_process,
+            "schematics": schematics,
             "mapping": cfg,
             "available_columns": vis_cols,
+            "available_columns_meta": available_columns_meta,
             "step_summary": step_summary,
             "transitions": transitions,
             "assignees_by_step": assignees_by_step,
@@ -653,6 +963,11 @@ def execute_bpmn_step_drill(
     limit: int = 100,
     offset: int = 0,
     field_overrides: dict[str, Any] | None = None,
+    usage_mode: Optional[str] = None,
+    usage_date_col: Optional[str] = None,
+    usage_month_col: Optional[str] = None,
+    usage_year_col: Optional[str] = None,
+    usage_calendar: Optional[str] = None,
     user: Optional[User] = None,
     public_mode: bool = False,
     enforce_join_rbac: bool = True,
@@ -683,7 +998,10 @@ def execute_bpmn_step_drill(
     denied_cols = set(eff_ctx.hidden_columns or set())
     masked_cols = set((eff_ctx.masked_columns or {}).keys())
 
-    raw_cfg = resolve_effective_bpmn_config(visual_spec, viz_config, avail_cols, cols_meta, field_overrides)
+    ds_mapping = _saved_dataset_mapping_to_bpmn_cfg(db, ds.organization_id, ds.id)
+    raw_cfg = resolve_effective_bpmn_config(
+        visual_spec, viz_config, avail_cols, cols_meta, field_overrides, dataset_mapping=ds_mapping
+    )
     cfg = _sanitize_cfg_for_cls(raw_cfg, denied_cols)
 
     proc_col: Optional[str] = cfg.get("process_field")
@@ -818,36 +1136,289 @@ def execute_bpmn_step_drill(
         "sla_breach_pct": round((max(ov_s, tot_ov_s) / sla_eval) * 100.0, 1) if sla_eval > 0 else None,
     }
 
-    # 1b) SQL-aggregated Timeline buckets (supports ISO, TIMESTAMPTZ, and Jalali strings via sql_timestamp_expr!)
-    timeline: list[dict[str, Any]] = []
-    if entered_col:
+    # 1b) Dual-Mode Monthly Usage Engine preserving Year+Month separation across Jalali & Gregorian calendars
+    JALALI_MONTHS_FA = (
+        "", "فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور",
+        "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند",
+    )
+    GREG_MONTHS_FA = (
+        "", "ژانویه", "فوریه", "مارس", "آوریل", "مه", "ژوئن",
+        "ژوئیه", "اوت", "سپتامبر", "اکتبر", "نوامبر", "دسامبر",
+    )
+    MONTH_NAME_MAP: dict[str, int] = {
+        "فروردین": 1, "اردیبهشت": 2, "خرداد": 3, "تیر": 4, "مرداد": 5, "شهریور": 6,
+        "مهر": 7, "آبان": 8, "آذر": 9, "دی": 10, "بهمن": 11, "اسفند": 12,
+        "farvardin": 1, "ordibehesht": 2, "khordad": 3, "tir": 4, "mordad": 5, "shahrivar": 6,
+        "mehr": 7, "aban": 8, "azar": 9, "dey": 10, "bahman": 11, "esfand": 12,
+        "january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3, "april": 4, "apr": 4,
+        "may": 5, "june": 6, "jun": 6, "july": 7, "jul": 7, "august": 8, "aug": 8,
+        "september": 9, "sep": 9, "october": 10, "oct": 10, "november": 11, "nov": 11, "december": 12, "dec": 12,
+    }
+
+    cand_date_cols = [
+        c for c in avail_cols
+        if c not in denied_cols and (
+            any(k in col_t_map.get(c, "").upper() for k in ("DATE", "TIME"))
+            or any(tok in _norm_py_text(c).lower() for tok in ("تاریخ", "زمان", "date", "time", "entered", "created", "occurred"))
+        )
+    ]
+    cand_month_cols = [
+        c for c in avail_cols
+        if c not in denied_cols
+        and any(tok in _norm_py_text(c).lower() for tok in ("ماه", "month", "period", "دوره", "سال و ماه", "سال_ماه"))
+    ]
+    cand_year_cols = [
+        c for c in avail_cols
+        if c not in denied_cols
+        and any(tok in _norm_py_text(c).lower() for tok in ("سال", "year"))
+        and c not in cand_month_cols
+    ]
+
+    eff_usage_date_col = (
+        usage_date_col if (usage_date_col and usage_date_col in avail_cols and usage_date_col not in denied_cols)
+        else (cfg.get("usage_date_col") if (cfg.get("usage_date_col") in avail_cols and cfg.get("usage_date_col") not in denied_cols)
+              else (entered_col or (cand_date_cols[0] if cand_date_cols else None)))
+    )
+    eff_usage_month_col = (
+        usage_month_col if (usage_month_col and usage_month_col in avail_cols and usage_month_col not in denied_cols)
+        else (cfg.get("usage_month_col") if (cfg.get("usage_month_col") in avail_cols and cfg.get("usage_month_col") not in denied_cols)
+              else (cand_month_cols[0] if cand_month_cols else None))
+    )
+    eff_usage_year_col = (
+        usage_year_col if (usage_year_col and usage_year_col in avail_cols and usage_year_col not in denied_cols)
+        else (cfg.get("usage_year_col") if (cfg.get("usage_year_col") in avail_cols and cfg.get("usage_year_col") not in denied_cols)
+              else (cand_year_cols[0] if cand_year_cols else None))
+    )
+    eff_usage_mode = usage_mode or cfg.get("usage_mode") or ("date_column" if eff_usage_date_col else ("month_column" if eff_usage_month_col else "date_column"))
+    if eff_usage_mode not in ("date_column", "month_column"):
+        eff_usage_mode = "date_column"
+    eff_calendar = usage_calendar or cfg.get("usage_calendar") or "auto"
+    if eff_calendar not in ("auto", "jalali", "gregorian"):
+        eff_calendar = "auto"
+
+    monthly_buckets: list[dict[str, Any]] = []
+    year_month_separated = True
+
+    if eff_usage_mode == "month_column" and eff_usage_month_col:
         try:
-            tl_res = warehouse.execute_query(
+            year_sql_expr = "NULL::VARCHAR"
+            has_sep_year = False
+            if eff_usage_year_col:
+                year_sql_expr = f'TRIM(COALESCE(CAST("{eff_usage_year_col}" AS VARCHAR), \'\'))'
+                has_sep_year = True
+            elif eff_usage_date_col:
+                d_ts_expr = sql_timestamp_expr(eff_usage_date_col, col_t_map.get(eff_usage_date_col))
+                year_sql_expr = f"CAST(CAST({d_ts_expr} AS DATE) AS VARCHAR)"
+                has_sep_year = True
+
+            m_sql = (
                 f"WITH {step_cte} "
-                f"SELECT STRFTIME(DATE_TRUNC('month', {ent_ts_expr}), '%Y-%m') AS period, "
+                f'SELECT TRIM(COALESCE(CAST("{eff_usage_month_col}" AS VARCHAR), \'\')) AS m_raw, '
+                f"{year_sql_expr} AS y_raw, "
                 f"COUNT(*) AS total_count, "
                 f"SUM({pending_expr}) AS pending_count, "
-                f"ROUND(AVG({wait_expr}), 1) AS avg_wait_hours, "
+                f"(COUNT(*) - SUM({pending_expr})) AS completed_count, "
+                f"COALESCE(SUM({wait_expr}), 0.0) AS sum_wait, "
+                f"COUNT({wait_expr}) AS wait_cnt, "
                 f"SUM({overdue_expr}) AS overdue_count "
                 f"FROM _step_rows "
-                f"WHERE {ent_ts_expr} IS NOT NULL "
-                f"GROUP BY 1 ORDER BY 1 ASC LIMIT 60",
-                step_params,
-                limit=60,
+                f'WHERE TRIM(COALESCE(CAST("{eff_usage_month_col}" AS VARCHAR), \'\')) != \'\' '
+                f"GROUP BY 1, 2 "
+                f"LIMIT 2000"
             )
-            for tr in tl_res["rows"]:
-                if tr.get("period"):
-                    timeline.append(
-                        {
-                            "period": str(tr["period"]),
-                            "total_count": _safe_int(tr.get("total_count")),
-                            "pending_count": _safe_int(tr.get("pending_count")),
-                            "avg_wait_hours": _safe_float(tr.get("avg_wait_hours"), default=0.0) or 0.0,
-                            "overdue_count": _safe_int(tr.get("overdue_count")),
-                        }
-                    )
+            m_res = warehouse.execute_query(m_sql, step_params, limit=2000)
+            agg_m: dict[tuple[int, int, str], dict[str, Any]] = {}
+            any_year_seen = False
+
+            for mr in m_res["rows"]:
+                m_raw = normalize_digits(mr.get("m_raw") or "")
+                y_raw = normalize_digits(mr.get("y_raw") or "")
+                low_m = _norm_py_text(m_raw).lower()
+
+                yr_num: Optional[int] = None
+                mo_num: Optional[int] = None
+                # 1) Embedded YYYY/MM, YYYY-MM, or YYYYMM inside Month column itself
+                ym_match = re.search(r"\b(1[34]\d\d|19\d\d|20\d\d)\s*[/\-_\s]?\s*(1[0-2]|0?[1-9])\b", low_m)
+                if ym_match:
+                    yr_num = int(ym_match.group(1))
+                    mo_num = int(ym_match.group(2))
+                else:
+                    y_only_in_m = re.search(r"\b(1[34]\d\d|19\d\d|20\d\d)\b", low_m)
+                    if y_only_in_m:
+                        yr_num = int(y_only_in_m.group(1))
+                    for m_tok, m_idx in MONTH_NAME_MAP.items():
+                        if m_tok in low_m:
+                            mo_num = m_idx
+                            break
+                    if mo_num is None:
+                        digits_only = re.sub(r"\b(1[34]\d\d|19\d\d|20\d\d)\b", "", low_m).strip()
+                        d_m = re.search(r"\b(1[0-2]|0?[1-9])\b", digits_only)
+                        if d_m:
+                            mo_num = int(d_m.group(1))
+
+                if yr_num is None and y_raw:
+                    # Could be YYYY-MM-DD from date column OR pure YYYY from year column
+                    iso_d = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", y_raw)
+                    if iso_d:
+                        gy, gm, gd = int(iso_d.group(1)), int(iso_d.group(2)), int(iso_d.group(3))
+                        if eff_calendar == "gregorian":
+                            yr_num = gy
+                        else:
+                            jy, _, _ = gregorian_to_jalali(gy, gm, gd)
+                            yr_num = jy
+                    else:
+                        ym2 = re.search(r"\b(1[34]\d\d|19\d\d|20\d\d)\b", y_raw)
+                        if ym2:
+                            yr_num = int(ym2.group(1))
+
+                if yr_num is not None:
+                    any_year_seen = True
+                sort_y = yr_num if yr_num is not None else 0
+                sort_m = mo_num if (mo_num is not None and 1 <= mo_num <= 12) else 99
+                pkey = f"{yr_num:04d}-{mo_num:02d}" if (yr_num is not None and mo_num is not None and 1 <= mo_num <= 12) else (f"{yr_num:04d}-{low_m}" if yr_num is not None else low_m)
+                if mo_num and 1 <= mo_num <= 12:
+                    is_greg_yr = (yr_num is not None and yr_num >= 1900) or eff_calendar == "gregorian"
+                    mname = GREG_MONTHS_FA[mo_num] if is_greg_yr else JALALI_MONTHS_FA[mo_num]
+                    plabel = f"{mname} {yr_num}" if yr_num is not None else mname
+                else:
+                    mname = m_raw
+                    plabel = f"{m_raw} {yr_num}" if yr_num is not None else m_raw
+
+                bk = (sort_y, sort_m, pkey)
+                cur = agg_m.setdefault(
+                    bk,
+                    {
+                        "period_key": pkey,
+                        "period_label": plabel,
+                        "year": yr_num,
+                        "month": mo_num,
+                        "month_name_fa": mname,
+                        "total_count": 0,
+                        "pending_count": 0,
+                        "completed_count": 0,
+                        "overdue_count": 0,
+                        "_sum_wait": 0.0,
+                        "_wait_cnt": 0,
+                    },
+                )
+                cur["total_count"] += _safe_int(mr.get("total_count"))
+                cur["pending_count"] += _safe_int(mr.get("pending_count"))
+                cur["completed_count"] += _safe_int(mr.get("completed_count"))
+                cur["overdue_count"] += _safe_int(mr.get("overdue_count"))
+                cur["_sum_wait"] += float(mr.get("sum_wait") or 0.0)
+                cur["_wait_cnt"] += _safe_int(mr.get("wait_cnt"))
+
+            year_month_separated = bool(any_year_seen or has_sep_year)
+            for bk in sorted(agg_m.keys()):
+                item = agg_m[bk]
+                wc = item.pop("_wait_cnt")
+                sw = item.pop("_sum_wait")
+                item["avg_wait_hours"] = round(sw / wc, 1) if wc > 0 else 0.0
+                monthly_buckets.append(item)
         except Exception:
-            timeline = []
+            monthly_buckets = []
+    elif eff_usage_date_col:
+        try:
+            d_ts_expr = sql_timestamp_expr(eff_usage_date_col, col_t_map.get(eff_usage_date_col))
+            day_sql = (
+                f"WITH {step_cte} "
+                f"SELECT CAST({d_ts_expr} AS DATE) AS d_day, "
+                f"COUNT(*) AS total_count, "
+                f"SUM({pending_expr}) AS pending_count, "
+                f"(COUNT(*) - SUM({pending_expr})) AS completed_count, "
+                f"COALESCE(SUM({wait_expr}), 0.0) AS sum_wait, "
+                f"COUNT({wait_expr}) AS wait_cnt, "
+                f"SUM({overdue_expr}) AS overdue_count "
+                f"FROM _step_rows "
+                f"WHERE {d_ts_expr} IS NOT NULL "
+                f"GROUP BY 1 ORDER BY 1 ASC LIMIT 4500"
+            )
+            d_res = warehouse.execute_query(day_sql, step_params, limit=4500)
+            if eff_calendar == "auto":
+                jf_map = _detect_jalali_flags(step_cte, step_params, [eff_usage_date_col], col_t_map)
+                use_jalali = bool(jf_map.get(eff_usage_date_col, False))
+            else:
+                use_jalali = eff_calendar == "jalali"
+            agg_d: dict[tuple[int, int], dict[str, Any]] = {}
+            for dr in d_res["rows"]:
+                raw_day = dr.get("d_day")
+                if raw_day is None:
+                    continue
+                if isinstance(raw_day, _dt.datetime):
+                    gdate = raw_day.date()
+                elif isinstance(raw_day, _dt.date):
+                    gdate = raw_day
+                else:
+                    gdate = _dt.date.fromisoformat(str(raw_day)[:10])
+
+                if use_jalali:
+                    yr, mo, _ = gregorian_to_jalali(gdate.year, gdate.month, gdate.day)
+                    mname = JALALI_MONTHS_FA[mo]
+                else:
+                    yr, mo = gdate.year, gdate.month
+                    mname = GREG_MONTHS_FA[mo]
+
+                bk = (yr, mo)
+                cur = agg_d.setdefault(
+                    bk,
+                    {
+                        "period_key": f"{yr:04d}-{mo:02d}",
+                        "period_label": f"{mname} {yr}",
+                        "year": yr,
+                        "month": mo,
+                        "month_name_fa": mname,
+                        "total_count": 0,
+                        "pending_count": 0,
+                        "completed_count": 0,
+                        "overdue_count": 0,
+                        "_sum_wait": 0.0,
+                        "_wait_cnt": 0,
+                    },
+                )
+                cur["total_count"] += _safe_int(dr.get("total_count"))
+                cur["pending_count"] += _safe_int(dr.get("pending_count"))
+                cur["completed_count"] += _safe_int(dr.get("completed_count"))
+                cur["overdue_count"] += _safe_int(dr.get("overdue_count"))
+                cur["_sum_wait"] += float(dr.get("sum_wait") or 0.0)
+                cur["_wait_cnt"] += _safe_int(dr.get("wait_cnt"))
+
+            for bk in sorted(agg_d.keys()):
+                item = agg_d[bk]
+                wc = item.pop("_wait_cnt")
+                sw = item.pop("_sum_wait")
+                item["avg_wait_hours"] = round(sw / wc, 1) if wc > 0 else 0.0
+                monthly_buckets.append(item)
+        except Exception:
+            monthly_buckets = []
+
+    timeline: list[dict[str, Any]] = [
+        {
+            "period": b["period_key"],
+            "period_label": b["period_label"],
+            "total_count": b["total_count"],
+            "pending_count": b["pending_count"],
+            "completed_count": b["completed_count"],
+            "avg_wait_hours": b["avg_wait_hours"],
+            "overdue_count": b["overdue_count"],
+        }
+        for b in monthly_buckets
+    ]
+    step_monthly_usage = {
+        "mode": eff_usage_mode,
+        "date_column": eff_usage_date_col,
+        "month_column": eff_usage_month_col,
+        "year_column": eff_usage_year_col,
+        "calendar": (
+            eff_calendar
+            if eff_calendar in ("jalali", "gregorian")
+            else ("jalali" if (monthly_buckets and (monthly_buckets[0].get("year") or 0) < 1900) else "gregorian")
+        ),
+        "year_month_separated": year_month_separated,
+        "buckets": monthly_buckets,
+        "candidate_date_columns": cand_date_cols,
+        "candidate_month_columns": cand_month_cols,
+        "candidate_year_columns": cand_year_cols,
+    }
 
     # 2) Full cartable assignees list across 100% of matching rows (strictly CLS-checked!)
     assignees: list[dict[str, Any]] = []
@@ -1017,6 +1588,7 @@ def execute_bpmn_step_drill(
         "available_columns": vis_cols,
         "step_summary": step_summary,
         "timeline": timeline,
+        "step_monthly_usage": step_monthly_usage,
         "assignees": assignees,
         "items": items,
         "object_trace": items if object_id else [],

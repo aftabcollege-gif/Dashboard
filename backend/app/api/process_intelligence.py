@@ -28,6 +28,7 @@ class ProcessMappingUpdate(BaseModel):
     mapping: dict[str, Any] = Field(default_factory=dict)
     reference_sequence: Optional[list[str]] = None
     confirmed: bool = True
+    replace_all: bool = False
 
 
 class ProcessAnalyzeRequest(BaseModel):
@@ -76,7 +77,7 @@ def update_process_mapping(
     enforce_permission(db, user, "process_intel", "*", "manage_mapping", ip_address=get_client_ip(request))
     try:
         res = save_event_log_mapping(
-            db, ds, user, body.mapping, reference_sequence=body.reference_sequence, confirmed=body.confirmed
+            db, ds, user, body.mapping, reference_sequence=body.reference_sequence, confirmed=body.confirmed, replace_all=body.replace_all
         )
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))

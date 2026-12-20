@@ -13,6 +13,8 @@ from app.core.audit import record_audit
 from app.models.common import gen_uuid
 from app.models.process_bpm import (
     ProcessActivity,
+    ProcessActivityMapping,
+    ProcessDatasetLink,
     ProcessDefinition,
     ProcessDiagram,
     ProcessFlow,
@@ -94,6 +96,7 @@ def build_bpmn_xml_from_graph(
                 "type": ntype,
                 "name": str(n.get("name") or n.get("label") or eid),
                 "stable_step_id": stable_id,
+                "description": str(n.get("description") or n.get("documentation") or ""),
                 "lane_key": str(n.get("lane_key") or n.get("role_or_lane") or ""),
                 "sla_hours": n.get("sla_hours"),
                 "x": x,
@@ -175,6 +178,8 @@ def build_bpmn_xml_from_graph(
         if n.get("sla_hours") is not None:
             extra += f' nexus:slaHours="{float(n["sla_hours"])}"'
         lines.append(f'    <bpmn:{n["type"]} id="{n["id"]}" name="{nm}"{extra}>')
+        if n.get("description"):
+            lines.append(f'      <bpmn:documentation>{html.escape(str(n["description"]))}</bpmn:documentation>')
         for fl in normalized_flows:
             if fl["target"] == n["id"]:
                 lines.append(f'      <bpmn:incoming>{fl["id"]}</bpmn:incoming>')
@@ -307,10 +312,14 @@ def parse_and_validate_bpmn_xml(bpmn_xml: str) -> dict[str, Any]:
                 if _strip_ns(child.tag) == "flowNodeRef" and child.text:
                     node_lane_map[child.text.strip()] = lid[:96]
 
-    # Collect bounds if available
+    # Collect bounds & edge waypoints if available
     bounds_map: dict[str, dict[str, float]] = {}
+    waypoints_map: dict[str, list[dict[str, float]]] = {}
+    artifacts: list[dict[str, Any]] = []
+    default_flow_by_gateway: dict[str, str] = {}
     for el in root.iter():
-        if _strip_ns(el.tag) == "BPMNShape":
+        tag = _strip_ns(el.tag)
+        if tag == "BPMNShape":
             be = el.attrib.get("bpmnElement")
             for child in el:
                 if _strip_ns(child.tag) == "Bounds":
@@ -323,8 +332,19 @@ def parse_and_validate_bpmn_xml(bpmn_xml: str) -> dict[str, Any]:
                         }
                     except Exception:
                         pass
+        elif tag == "BPMNEdge":
+            be = el.attrib.get("bpmnElement")
+            pts: list[dict[str, float]] = []
+            for child in el:
+                if _strip_ns(child.tag) == "waypoint":
+                    try:
+                        pts.append({"x": float(child.attrib.get("x", 0)), "y": float(child.attrib.get("y", 0))})
+                    except Exception:
+                        pass
+            if be and pts:
+                waypoints_map[be] = pts
 
-    # Collect activities, events, gateways, and sequence flows
+    # Collect activities, events, gateways, artifacts, and sequence/message/association flows
     for el in root.iter():
         tag = _strip_ns(el.tag)
         if tag in SUPPORTED_ACTIVITY_TAGS:
@@ -341,6 +361,12 @@ def parse_and_validate_bpmn_xml(bpmn_xml: str) -> dict[str, Any]:
                     sla_val = float(sla_raw)
                 except Exception:
                     sla_val = None
+            doc_texts: list[str] = []
+            for child in el:
+                if _strip_ns(child.tag) == "documentation" and child.text:
+                    doc_texts.append(child.text.strip())
+            if "Gateway" in tag and el.attrib.get("default"):
+                default_flow_by_gateway[eid] = str(el.attrib.get("default"))[:96]
             activities.append(
                 {
                     "bpmn_element_id": eid,
@@ -350,10 +376,28 @@ def parse_and_validate_bpmn_xml(bpmn_xml: str) -> dict[str, Any]:
                     "lane_key": node_lane_map.get(eid),
                     "sla_hours": sla_val,
                     "order_index": len(activities),
-                    "metadata_json": {"bounds": bounds_map.get(eid) or {}},
+                    "metadata_json": {
+                        "bounds": bounds_map.get(eid) or {},
+                        "description": " ".join(doc_texts).strip(),
+                        "default_flow_id": default_flow_by_gateway.get(eid),
+                    },
                 }
             )
-        elif tag in ("sequenceFlow", "messageFlow"):
+        elif tag in ("textAnnotation", "group"):
+            aid = (el.attrib.get("id") or f"{tag}_{len(artifacts) + 1}")[:96]
+            text_val = el.attrib.get("name") or ""
+            for child in el:
+                if _strip_ns(child.tag) == "text" and child.text:
+                    text_val = child.text.strip()
+            artifacts.append(
+                {
+                    "id": aid,
+                    "type": tag,
+                    "text": text_val[:500],
+                    "bounds": bounds_map.get(aid) or {},
+                }
+            )
+        elif tag in ("sequenceFlow", "messageFlow", "association"):
             fid = (el.attrib.get("id") or f"{tag}_{len(flows) + 1}")[:96]
             src = (el.attrib.get("sourceRef") or "")[:96]
             tgt = (el.attrib.get("targetRef") or "")[:96]
@@ -369,6 +413,8 @@ def parse_and_validate_bpmn_xml(bpmn_xml: str) -> dict[str, Any]:
                     "target_element_id": tgt,
                     "label": (el.attrib.get("name") or "")[:240],
                     "condition_expression": cond_text,
+                    "is_default": default_flow_by_gateway.get(src) == fid,
+                    "waypoints": waypoints_map.get(fid) or [],
                     "order_index": len(flows),
                 }
             )
@@ -379,9 +425,16 @@ def parse_and_validate_bpmn_xml(bpmn_xml: str) -> dict[str, Any]:
     issues: list[dict[str, Any]] = []
     act_map = {a["bpmn_element_id"]: a for a in activities}
     act_ids = set(act_map.keys())
+    artifact_ids = {ar["id"] for ar in artifacts}
+    participant_ids = {
+        (el.attrib.get("id") or "")
+        for el in root.iter()
+        if _strip_ns(el.tag) == "participant" and el.attrib.get("id")
+    }
+    valid_ext_ids = act_ids | artifact_ids | participant_ids
     start_nodes = [a["bpmn_element_id"] for a in activities if a["activity_type"] == "startEvent"]
     end_nodes = [a["bpmn_element_id"] for a in activities if a["activity_type"] == "endEvent"]
-    task_cnt = sum(1 for a in activities if "Task" in a["activity_type"] or a["activity_type"] == "task")
+    task_cnt = sum(1 for a in activities if "Task" in a["activity_type"] or a["activity_type"] == "task" or a["activity_type"] == "subProcess")
 
     def _add_issue(sev: str, code: str, elem_id: str, elem_name: str, msg_fa: str, *, blocking_publish: bool = False) -> None:
         issues.append(
@@ -430,12 +483,21 @@ def parse_and_validate_bpmn_xml(bpmn_xml: str) -> dict[str, Any]:
     rev_adj: dict[str, list[str]] = {aid: [] for aid in act_ids}
     in_deg: dict[str, int] = {aid: 0 for aid in act_ids}
     out_deg: dict[str, int] = {aid: 0 for aid in act_ids}
+    outgoing_flows: dict[str, list[dict[str, Any]]] = {aid: [] for aid in act_ids}
     seen_flow_sigs: dict[tuple[str, str, str], str] = {}
 
     for fl in flows:
         src = fl["source_element_id"]
         tgt = fl["target_element_id"]
         fid = fl["bpmn_element_id"]
+        ftype = fl.get("flow_type") or "sequenceFlow"
+        if ftype in ("association", "messageFlow"):
+            if not src or src not in valid_ext_ids:
+                _add_issue("warning", "invalid_ext_source", fid, fl.get("label") or fid, f"خط ارتباطی «{fid}» مبدأ معتبر ندارد.")
+            if not tgt or tgt not in valid_ext_ids:
+                _add_issue("warning", "invalid_ext_target", fid, fl.get("label") or fid, f"خط ارتباطی «{fid}» مقصد معتبر ندارد.")
+            continue
+
         if not src or src not in act_ids:
             _add_issue("error", "invalid_flow_source", fid, fl.get("label") or fid, f"مسیر «{fid}» مبدأ نامعتبر دارد.")
         if not tgt or tgt not in act_ids:
@@ -447,6 +509,7 @@ def parse_and_validate_bpmn_xml(bpmn_xml: str) -> dict[str, Any]:
             rev_adj[tgt].append(src)
             in_deg[tgt] += 1
             out_deg[src] += 1
+            outgoing_flows[src].append(fl)
             sig = (src, tgt, (fl.get("condition_expression") or "").strip())
             if sig in seen_flow_sigs:
                 s_name = act_map[src]["name"] or src
@@ -524,7 +587,7 @@ def parse_and_validate_bpmn_xml(bpmn_xml: str) -> dict[str, Any]:
                     blocking_publish=True,
                 )
 
-    # Gateway structural completeness
+    # Gateway structural completeness & branching conditions
     for a in activities:
         atype = a["activity_type"]
         aid = a["bpmn_element_id"]
@@ -549,6 +612,22 @@ def parse_and_validate_bpmn_xml(bpmn_xml: str) -> dict[str, Any]:
                     f"گیت‌وی «{aname}» باید حداقل ۲ خروجی (انشعاب) یا ۲ ورودی (ادغام) داشته باشد.",
                     blocking_publish=True,
                 )
+            elif outd >= 2 and atype in ("exclusiveGateway", "inclusiveGateway"):
+                outs = outgoing_flows.get(aid, [])
+                missing_cond = [
+                    f for f in outs
+                    if not f.get("is_default")
+                    and not (f.get("condition_expression") or "").strip()
+                    and not (f.get("label") or "").strip()
+                ]
+                if missing_cond:
+                    _add_issue(
+                        "warning",
+                        "gateway_missing_condition",
+                        aid,
+                        aname,
+                        f"دروازه تصمیم‌گیری «{aname}» دارای {len(missing_cond)} مسیر خروجی بدون شرط یا بدون علامت پیش‌فرض است.",
+                    )
 
     unnamed_tasks = [a for a in activities if ("Task" in a["activity_type"] or a["activity_type"] == "task") and (not a["name"] or a["name"] == a["bpmn_element_id"])]
     for ut in unnamed_tasks[:10]:
@@ -570,6 +649,7 @@ def parse_and_validate_bpmn_xml(bpmn_xml: str) -> dict[str, Any]:
         "lanes": lanes,
         "activities": activities,
         "flows": flows,
+        "artifacts": artifacts,
     }
 
 
@@ -609,6 +689,7 @@ def sync_process_version_graph(
             "warnings": parsed["warnings"],
             "structural_errors": parsed.get("structural_errors") or [],
             "issues": parsed.get("issues") or [],
+            "artifacts": parsed.get("artifacts") or [],
         }
 
     # Preserve previously mapped stable_step_id if element_id existed on this version
@@ -663,6 +744,7 @@ def sync_process_version_graph(
                 target_element_id=fl["target_element_id"],
                 label=fl["label"],
                 condition_expression=fl["condition_expression"],
+                is_default=bool(fl.get("is_default")),
                 order_index=fl["order_index"],
             )
         )
@@ -909,3 +991,588 @@ def import_process_from_graph_payload(
         source_type=source_type,
         linked_dataset_id=linked_dataset_id,
     )
+
+
+def convert_generic_xml_to_bpmn_xml(raw_xml: str, fallback_process_name: str = "فرآیند واردشده از XML") -> dict[str, Any]:
+    """Safely parses either a standard BPMN 2.0 (.bpmn/.bpmn2/.xml) OR a generic XML process definition
+    and converts it into an editable BPMN 2.0 XML model with full BPMNDI coordinates.
+    """
+    xml_text = (raw_xml or "").strip()
+    if not xml_text:
+        raise ValueError("فایل XML ارسالی خالی است.")
+    if len(xml_text) > 5_000_000:
+        raise ValueError("حجم فایل XML نباید بیش از ۵ مگابایت باشد.")
+    upper_head = xml_text[:2048].upper()
+    if "<!DOCTYPE" in upper_head or "<!ENTITY" in upper_head:
+        raise ValueError("اعلان‌های امنیتی غیرمجاز (DOCTYPE / ENTITY) در XML یافت شد.")
+
+    try:
+        root = SafeET.fromstring(xml_text)
+    except Exception as exc:
+        raise ValueError(f"ساختار XML معتبر نیست (خطای نحوی): {exc}") from exc
+
+    all_tags = {_strip_ns(el.tag) for el in root.iter()}
+    is_bpmn2 = "definitions" in all_tags or bool(all_tags & SUPPORTED_ACTIVITY_TAGS)
+
+    if is_bpmn2:
+        has_bpmndi = "BPMNShape" in all_tags or "BPMNDiagram" in all_tags
+        parsed = parse_and_validate_bpmn_xml(xml_text)
+        if not parsed["activities"]:
+            raise ValueError("فایل BPMN فاقد هرگونه گام یا رویداد معتبر است.")
+        proc_name = fallback_process_name
+        for el in root.iter():
+            if _strip_ns(el.tag) == "process" and el.attrib.get("name"):
+                proc_name = el.attrib["name"].strip()
+                break
+        if has_bpmndi:
+            return {
+                "bpmn_xml": xml_text,
+                "source_format": "bpmn2",
+                "process_name": proc_name,
+                "validation": parsed,
+            }
+        # Synthesize BPMNDI coordinates for valid diagram-less BPMN 2.0 files so bpmn-js renders & edits cleanly
+        nodes_payload = []
+        for idx, a in enumerate(parsed["activities"]):
+            nodes_payload.append(
+                {
+                    "bpmn_element_id": a["bpmn_element_id"],
+                    "stable_step_id": a["stable_step_id"],
+                    "activity_type": a["activity_type"],
+                    "name": a["name"],
+                    "description": (a.get("metadata_json") or {}).get("description", ""),
+                    "lane_key": a.get("lane_key") or "",
+                    "sla_hours": a.get("sla_hours"),
+                    "x": 140 + idx * 195,
+                    "y": 150,
+                }
+            )
+        rebuilt = build_bpmn_xml_from_graph(
+            process_id=gen_uuid()[:12],
+            process_name=proc_name,
+            nodes=nodes_payload,
+            flows=parsed["flows"],
+            lanes=parsed["lanes"],
+        )
+        return {
+            "bpmn_xml": rebuilt,
+            "source_format": "bpmn2_autolayout",
+            "process_name": proc_name,
+            "validation": parse_and_validate_bpmn_xml(rebuilt),
+        }
+
+    # Generic XML process extraction (<process>/<workflow>/<steps>/<nodes>/<transitions>...)
+    proc_name = (
+        root.attrib.get("name")
+        or root.attrib.get("title")
+        or root.attrib.get("label")
+        or fallback_process_name
+    )
+    node_tags = {"step", "node", "activity", "task", "stage", "state", "gateway", "event", "subprocess"}
+    edge_tags = {"transition", "edge", "flow", "sequence", "connection", "link", "branch", "arrow"}
+
+    extracted_nodes: list[dict[str, Any]] = []
+    extracted_edges: list[dict[str, Any]] = []
+    seen_node_ids: set[str] = set()
+
+    def _child_text(el, names: tuple[str, ...]) -> str:
+        for ch in el:
+            if _strip_ns(ch.tag).lower() in names and ch.text:
+                return ch.text.strip()
+        return ""
+
+    for el in root.iter():
+        tlow = _strip_ns(el.tag).lower()
+        if tlow in node_tags:
+            raw_id = el.attrib.get("id") or el.attrib.get("key") or el.attrib.get("code") or _child_text(el, ("id", "key", "code"))
+            raw_name = (
+                el.attrib.get("name")
+                or el.attrib.get("title")
+                or el.attrib.get("label")
+                or _child_text(el, ("name", "title", "label"))
+                or raw_id
+                or f"Step_{len(extracted_nodes) + 1}"
+            )
+            nid = _safe_xml_id(raw_id or raw_name, f"Step_{len(extracted_nodes) + 1}")
+            if nid in seen_node_ids:
+                nid = f"{nid}_{len(extracted_nodes) + 1}"
+            seen_node_ids.add(nid)
+            raw_type = (el.attrib.get("type") or tlow).lower()
+            if "start" in raw_type:
+                btype = "startEvent"
+            elif "end" in raw_type or "finish" in raw_type:
+                btype = "endEvent"
+            elif "parallel" in raw_type or "and" == raw_type:
+                btype = "parallelGateway"
+            elif "inclusive" in raw_type or "or" == raw_type:
+                btype = "inclusiveGateway"
+            elif "gateway" in raw_type or "decision" in raw_type or "xor" in raw_type:
+                btype = "exclusiveGateway"
+            elif "sub" in raw_type:
+                btype = "subProcess"
+            elif "service" in raw_type:
+                btype = "serviceTask"
+            elif "manual" in raw_type:
+                btype = "manualTask"
+            elif "rule" in raw_type:
+                btype = "businessRuleTask"
+            else:
+                btype = "userTask"
+            desc = el.attrib.get("description") or _child_text(el, ("description", "documentation", "desc"))
+            sla_raw = el.attrib.get("sla") or el.attrib.get("sla_hours") or _child_text(el, ("sla", "sla_hours", "standard_time"))
+            sla_val = parse_persian_float(sla_raw) if sla_raw else None
+            row_idx = len(extracted_nodes) // 5
+            col_idx = len(extracted_nodes) % 5
+            extracted_nodes.append(
+                {
+                    "bpmn_element_id": nid,
+                    "stable_step_id": raw_id or nid,
+                    "activity_type": btype,
+                    "name": raw_name[:200],
+                    "description": desc,
+                    "sla_hours": sla_val,
+                    "x": 160 + col_idx * 200,
+                    "y": 140 + row_idx * 140,
+                }
+            )
+        elif tlow in edge_tags:
+            src = (
+                el.attrib.get("from")
+                or el.attrib.get("source")
+                or el.attrib.get("sourceRef")
+                or _child_text(el, ("from", "source", "sourceref"))
+            )
+            tgt = (
+                el.attrib.get("to")
+                or el.attrib.get("target")
+                or el.attrib.get("targetRef")
+                or _child_text(el, ("to", "target", "targetref"))
+            )
+            if src and tgt:
+                cond = (
+                    el.attrib.get("condition")
+                    or _child_text(el, ("condition", "conditionexpression", "rule"))
+                )
+                lbl = el.attrib.get("label") or el.attrib.get("name") or _child_text(el, ("label", "name"))
+                extracted_edges.append(
+                    {
+                        "bpmn_element_id": _safe_xml_id(el.attrib.get("id") or f"Flow_{len(extracted_edges) + 1}", "Flow"),
+                        "source_element_id": _safe_xml_id(src, "Step"),
+                        "target_element_id": _safe_xml_id(tgt, "Step"),
+                        "label": lbl or cond,
+                        "condition_expression": cond,
+                    }
+                )
+
+    if not extracted_nodes:
+        found_preview = ", ".join(sorted(list(all_tags))[:8])
+        raise ValueError(
+            "ساختار فایل XML با استاندارد BPMN یا قالب‌های پشتیبانی‌شده فرآیند (<steps>/<step>, <nodes>/<node>, <transitions>) سازگار نیست. "
+            f"تگ‌های یافت‌شده: [{found_preview}]"
+        )
+
+    # Ensure valid Start & End events wrap generic steps if absent
+    has_start = any(n["activity_type"] == "startEvent" for n in extracted_nodes)
+    has_end = any(n["activity_type"] == "endEvent" for n in extracted_nodes)
+    if not has_start and extracted_nodes:
+        first = extracted_nodes[0]
+        extracted_nodes.insert(
+            0,
+            {"bpmn_element_id": "Start_Auto", "stable_step_id": "Start_Auto", "activity_type": "startEvent", "name": "شروع", "x": 40, "y": first["y"] + 18},
+        )
+        extracted_edges.insert(
+            0,
+            {"bpmn_element_id": "Flow_StartAuto", "source_element_id": "Start_Auto", "target_element_id": first["bpmn_element_id"], "label": ""},
+        )
+    if not has_end and extracted_nodes:
+        last = extracted_nodes[-1]
+        extracted_nodes.append(
+            {"bpmn_element_id": "End_Auto", "stable_step_id": "End_Auto", "activity_type": "endEvent", "name": "پایان", "x": last["x"] + 210, "y": last["y"] + 18},
+        )
+        extracted_edges.append(
+            {"bpmn_element_id": "Flow_EndAuto", "source_element_id": last["bpmn_element_id"], "target_element_id": "End_Auto", "label": ""},
+        )
+
+    rebuilt = build_bpmn_xml_from_graph(
+        process_id=gen_uuid()[:12],
+        process_name=proc_name,
+        nodes=extracted_nodes,
+        flows=extracted_edges,
+    )
+    return {
+        "bpmn_xml": rebuilt,
+        "source_format": "generic_xml_converted",
+        "process_name": proc_name,
+        "validation": parse_and_validate_bpmn_xml(rebuilt),
+    }
+
+
+def _find_dataset_bound_process(
+    db: Session,
+    organization_id: str,
+    dataset_id: str,
+    source_process_name: str,
+) -> Optional[ProcessDefinition]:
+    clean_pname = (source_process_name or "").strip()
+    procs = (
+        db.query(ProcessDefinition)
+        .filter(
+            ProcessDefinition.organization_id == organization_id,
+            ProcessDefinition.linked_dataset_id == dataset_id,
+            ProcessDefinition.is_deleted == False,
+        )
+        .order_by(ProcessDefinition.updated_at.desc())
+        .all()
+    )
+    for p in procs:
+        if (p.source_process_name or "").strip() == clean_pname and clean_pname:
+            return p
+    for p in procs:
+        if (p.name or "").strip() == clean_pname and clean_pname:
+            return p
+    if not clean_pname and procs:
+        return procs[0]
+    return None
+
+
+def bind_schematic_to_dataset_process(
+    db: Session,
+    *,
+    organization_id: str,
+    user_id: str,
+    username: str,
+    dataset_id: str,
+    source_process_name: str,
+    schematic_mode: str,
+    bpmn_xml: Optional[str] = None,
+    source_image_id: Optional[str] = None,
+    image_regions: Optional[list[dict[str, Any]]] = None,
+    changelog: str = "",
+    process_name: Optional[str] = None,
+    source_type: str = "dataset_bound",
+) -> tuple[ProcessDefinition, ProcessVersion]:
+    """Binds a schematic (BPMN XML, imported XML, or interactive image overlay) directly to
+    (dataset_id, source_process_name) — shared across every dashboard using that dataset,
+    preserving full version history without touching statistical KPIs.
+    """
+    clean_src = (source_process_name or "").strip() or (process_name or "فرآیند سازمان").strip()
+    display_name = (process_name or clean_src).strip()
+    proc = _find_dataset_bound_process(db, organization_id, dataset_id, clean_src)
+
+    if not proc:
+        proc = ProcessDefinition(
+            organization_id=organization_id,
+            code=_safe_xml_id(f"DSPROC_{gen_uuid()[:8]}", "PROC").lower(),
+            name=display_name[:220],
+            source_process_name=clean_src[:240],
+            description=f"نقشه شماتیک متصل به منبع داده ({clean_src})",
+            category="عملیاتی",
+            status="draft",
+            owner_id=user_id,
+            linked_dataset_id=dataset_id,
+            created_by=user_id,
+        )
+        db.add(proc)
+        db.flush()
+    else:
+        if not proc.source_process_name:
+            proc.source_process_name = clean_src[:240]
+        if not proc.linked_dataset_id:
+            proc.linked_dataset_id = dataset_id
+
+    max_ver = (
+        db.query(ProcessVersion)
+        .filter(ProcessVersion.process_id == proc.id)
+        .order_by(ProcessVersion.version_number.desc())
+        .first()
+    )
+    next_num = (max_ver.version_number if max_ver else 0) + 1
+    mode = schematic_mode if schematic_mode in ("bpmn_xml", "xml_imported", "image_overlay") else "bpmn_xml"
+
+    xml_val = (bpmn_xml or "").strip()
+    if mode != "image_overlay" and not xml_val:
+        xml_val = build_bpmn_xml_from_graph(
+            process_id=proc.id,
+            process_name=display_name,
+            nodes=[
+                {"bpmn_element_id": "Start_1", "activity_type": "startEvent", "name": "شروع فرآیند", "x": 140, "y": 152},
+                {"bpmn_element_id": "Task_1", "activity_type": "userTask", "name": "ثبت درخواست", "x": 270, "y": 133},
+                {"bpmn_element_id": "End_1", "activity_type": "endEvent", "name": "پایان فرآیند", "x": 470, "y": 152},
+            ],
+            flows=[
+                {"bpmn_element_id": "Flow_1", "source_element_id": "Start_1", "target_element_id": "Task_1"},
+                {"bpmn_element_id": "Flow_2", "source_element_id": "Task_1", "target_element_id": "End_1"},
+            ],
+        )
+
+    ver = ProcessVersion(
+        organization_id=organization_id,
+        process_id=proc.id,
+        version_number=next_num,
+        status="draft",
+        is_immutable=False,
+        changelog=changelog or f"ثبت نقشه ({mode}) نسخه v{next_num}",
+        source_type=source_type,
+        schematic_mode=mode,
+        source_image_id=source_image_id,
+        bpmn_xml=xml_val if mode != "image_overlay" else "",
+        image_regions_json=list(image_regions or []) if mode == "image_overlay" else [],
+        created_by=user_id,
+    )
+    db.add(ver)
+    db.flush()
+    proc.active_version_id = ver.id
+
+    if mode != "image_overlay":
+        sync_process_version_graph(db, version=ver, bpmn_xml=xml_val)
+    else:
+        db.commit()
+
+    # Ensure an active ProcessDatasetLink exists for this dataset & process
+    link = (
+        db.query(ProcessDatasetLink)
+        .filter(
+            ProcessDatasetLink.organization_id == organization_id,
+            ProcessDatasetLink.process_id == proc.id,
+            ProcessDatasetLink.dataset_id == dataset_id,
+        )
+        .first()
+    )
+    if not link:
+        link = ProcessDatasetLink(
+            organization_id=organization_id,
+            process_id=proc.id,
+            process_version_id=ver.id,
+            source_mode="offline_dataset",
+            dataset_id=dataset_id,
+        )
+        db.add(link)
+        db.commit()
+    else:
+        link.process_version_id = ver.id
+        db.commit()
+
+    db.refresh(proc)
+    db.refresh(ver)
+    record_audit(
+        db,
+        organization_id,
+        "process_schematic_bound",
+        "process",
+        resource_id=proc.id,
+        user_id=user_id,
+        username=username,
+        details={"dataset_id": dataset_id, "source_process_name": clean_src, "version_number": ver.version_number, "mode": mode},
+    )
+    return proc, ver
+
+
+def activate_process_version(
+    db: Session,
+    *,
+    process: ProcessDefinition,
+    version: ProcessVersion,
+    user_id: str,
+    username: str,
+) -> ProcessVersion:
+    """Switches the active schematic version (rollback/restore) without touching historical dataset KPIs."""
+    process.active_version_id = version.id
+    db.commit()
+    db.refresh(process)
+    record_audit(
+        db,
+        process.organization_id,
+        "process_version_activated",
+        "process_version",
+        resource_id=version.id,
+        user_id=user_id,
+        username=username,
+        details={"process_id": process.id, "version_number": version.version_number},
+    )
+    return version
+
+
+def update_image_overlay_regions(
+    db: Session,
+    *,
+    process: ProcessDefinition,
+    version: ProcessVersion,
+    regions: list[dict[str, Any]],
+    user_id: str,
+) -> ProcessVersion:
+    """Saves clickable regions and badge/tooltip anchors over a preserved diagram image without touching stats."""
+    if version.is_immutable:
+        # Non-destructive: clone an editable draft version for the updated regions
+        version = clone_version_to_draft(
+            db,
+            process=process,
+            source_version=version,
+            user_id=user_id,
+            changelog="به‌روزرسانی نواحی قابل کلیک تصویر BPMN",
+        )
+        version.schematic_mode = "image_overlay"
+        process.active_version_id = version.id
+
+    cleaned_regions: list[dict[str, Any]] = []
+    for idx, r in enumerate(regions):
+        rid = str(r.get("id") or f"region_{idx + 1}")
+        step_name = str(r.get("step_name") or "").strip()
+        cleaned_regions.append(
+            {
+                "id": rid,
+                "label": str(r.get("label") or step_name or f"ناحیه {idx + 1}"),
+                "description": str(r.get("description") or ""),
+                "step_name": step_name,
+                "stable_step_id": str(r.get("stable_step_id") or step_name or rid),
+                "shape": "circle" if r.get("shape") == "circle" else "rect",
+                "x_pct": max(0.0, min(98.0, float(r.get("x_pct", 10)))),
+                "y_pct": max(0.0, min(98.0, float(r.get("y_pct", 10)))),
+                "w_pct": max(2.0, min(98.0, float(r.get("w_pct", 14)))),
+                "h_pct": max(2.0, min(98.0, float(r.get("h_pct", 10)))),
+                "badge_anchor": {
+                    "x_pct": float((r.get("badge_anchor") or {}).get("x_pct", r.get("x_pct", 10))),
+                    "y_pct": float((r.get("badge_anchor") or {}).get("y_pct", max(0.0, float(r.get("y_pct", 10)) - 2))),
+                },
+                "tooltip_anchor": {
+                    "x_pct": float((r.get("tooltip_anchor") or {}).get("x_pct", float(r.get("x_pct", 10)) + float(r.get("w_pct", 14)) / 2)),
+                    "y_pct": float((r.get("tooltip_anchor") or {}).get("y_pct", float(r.get("y_pct", 10)) + float(r.get("h_pct", 10)))),
+                },
+            }
+        )
+    version.schematic_mode = "image_overlay"
+    version.image_regions_json = cleaned_regions
+    db.commit()
+    db.refresh(version)
+    return version
+
+
+def get_dataset_schematics_payload(
+    db: Session,
+    *,
+    organization_id: str,
+    dataset_id: str,
+) -> list[dict[str, Any]]:
+    """Returns all process schematic models bound to `dataset_id`, reusable identically by every dashboard."""
+    procs = (
+        db.query(ProcessDefinition)
+        .filter(
+            ProcessDefinition.organization_id == organization_id,
+            ProcessDefinition.linked_dataset_id == dataset_id,
+            ProcessDefinition.is_deleted == False,
+        )
+        .order_by(ProcessDefinition.updated_at.desc())
+        .all()
+    )
+    out: list[dict[str, Any]] = []
+    for p in procs:
+        vers = (
+            db.query(ProcessVersion)
+            .filter(ProcessVersion.process_id == p.id)
+            .order_by(ProcessVersion.version_number.desc())
+            .all()
+        )
+        active_v = next((v for v in vers if v.id == p.active_version_id), None) or (vers[0] if vers else None)
+        parsed = None
+        if active_v and active_v.schematic_mode != "image_overlay" and (active_v.bpmn_xml or "").strip():
+            parsed = parse_and_validate_bpmn_xml(active_v.bpmn_xml)
+
+        acts = (
+            db.query(ProcessActivity)
+            .filter(ProcessActivity.process_version_id == active_v.id)
+            .order_by(ProcessActivity.order_index.asc())
+            .all()
+            if active_v
+            else []
+        )
+        flows = (
+            db.query(ProcessFlow)
+            .filter(ProcessFlow.process_version_id == active_v.id)
+            .order_by(ProcessFlow.order_index.asc())
+            .all()
+            if active_v
+            else []
+        )
+        links = (
+            db.query(ProcessDatasetLink)
+            .filter(ProcessDatasetLink.process_id == p.id, ProcessDatasetLink.dataset_id == dataset_id)
+            .all()
+        )
+        link_ids = [lk.id for lk in links]
+        mappings = (
+            db.query(ProcessActivityMapping)
+            .filter(ProcessActivityMapping.link_id.in_(link_ids))
+            .all()
+            if link_ids
+            else []
+        )
+        step_binding_map: dict[str, str] = {}
+        for m in mappings:
+            if m.bpmn_element_id:
+                step_binding_map[m.bpmn_element_id] = m.excel_step_name
+            if m.stable_step_id:
+                step_binding_map[m.stable_step_id] = m.excel_step_name
+            if m.bpmn_step_label:
+                step_binding_map[m.bpmn_step_label] = m.excel_step_name
+
+        out.append(
+            {
+                "process_id": p.id,
+                "name": p.name,
+                "source_process_name": p.source_process_name or p.name,
+                "description": p.description,
+                "active_version_id": active_v.id if active_v else None,
+                "active_version_number": active_v.version_number if active_v else 0,
+                "schematic_mode": active_v.schematic_mode if active_v else "bpmn_xml",
+                "source_image_id": active_v.source_image_id if active_v else None,
+                "image_url": f"/api/v1/processes/images/{active_v.source_image_id}/preview?processed=false"
+                if (active_v and active_v.source_image_id)
+                else None,
+                "image_regions": active_v.image_regions_json if active_v else [],
+                "bpmn_xml": active_v.bpmn_xml if active_v else "",
+                "is_immutable": bool(active_v.is_immutable) if active_v else False,
+                "activities": [
+                    {
+                        "id": a.id,
+                        "stable_step_id": a.stable_step_id,
+                        "bpmn_element_id": a.bpmn_element_id,
+                        "name": a.name,
+                        "activity_type": a.activity_type,
+                        "sla_hours": a.sla_hours,
+                        "description": (a.metadata_json or {}).get("description", ""),
+                        "bounds": (a.metadata_json or {}).get("bounds") or {},
+                        "mapped_data_step": step_binding_map.get(a.bpmn_element_id)
+                        or step_binding_map.get(a.stable_step_id)
+                        or step_binding_map.get(a.name)
+                        or a.name,
+                    }
+                    for a in acts
+                ],
+                "flows": [
+                    {
+                        "bpmn_element_id": f.bpmn_element_id,
+                        "flow_type": f.flow_type,
+                        "source_element_id": f.source_element_id,
+                        "target_element_id": f.target_element_id,
+                        "label": f.label,
+                        "condition_expression": f.condition_expression,
+                        "is_default": bool(f.is_default),
+                    }
+                    for f in flows
+                ],
+                "artifacts": (parsed or {}).get("artifacts", []),
+                "versions": [
+                    {
+                        "id": v.id,
+                        "version_number": v.version_number,
+                        "status": v.status,
+                        "is_immutable": v.is_immutable,
+                        "schematic_mode": v.schematic_mode,
+                        "changelog": v.changelog,
+                        "created_at": v.created_at.isoformat() if v.created_at else None,
+                    }
+                    for v in vers
+                ],
+            }
+        )
+    return out
+

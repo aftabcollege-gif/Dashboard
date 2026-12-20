@@ -13,6 +13,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from defusedxml import ElementTree as SafeET
 import numpy as np
 from PIL import Image, ImageFilter, ImageOps
 import pypdfium2 as pdfium
@@ -39,13 +40,14 @@ from app.models.process_bpm import (
 Image.MAX_IMAGE_PIXELS = 25_000_000
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 
-ALLOWED_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".pdf"}
+ALLOWED_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".pdf", ".svg"}
 ALLOWED_MIMES = {
     "image/png",
     "image/jpeg",
     "image/webp",
     "image/tiff",
     "application/pdf",
+    "image/svg+xml",
 }
 
 
@@ -70,6 +72,10 @@ def _detect_magic_mime(raw: bytes, ext: str) -> Optional[str]:
         return "application/pdf"
     if ext == ".pdf" and b"%PDF-" in raw[:1024]:
         return "application/pdf"
+    if ext == ".svg":
+        head = raw[:4096].lstrip().lower()
+        if head.startswith(b"<?xml") or head.startswith(b"<svg"):
+            return "image/svg+xml"
     return None
 
 
@@ -162,11 +168,20 @@ def save_uploaded_process_source(
 
     ext = Path(filename or "diagram.png").suffix.lower()
     if ext not in ALLOWED_EXTS:
-        raise ValueError("تنها فرمت‌های تصویر PNG, JPG, WEBP, TIFF و سند PDF مجاز هستند.")
+        raise ValueError("تنها فرمت‌های تصویر PNG, JPG, WEBP, SVG, TIFF و سند PDF مجاز هستند.")
 
     mime = _detect_magic_mime(raw_bytes, ext)
     if not mime or mime not in ALLOWED_MIMES:
         raise ValueError("امضای باینری فایل با فرمت تصویر/PDF معتبر مطابقت ندارد.")
+
+    if mime == "image/svg+xml":
+        txt = raw_bytes.decode("utf-8", errors="ignore")
+        if re.search(r"<\s*script\b|on\w+\s*=|javascript:", txt, re.IGNORECASE):
+            raise ValueError("فایل SVG حاوی اسکریپت غیرمجاز است و مسدود شد.")
+        try:
+            SafeET.fromstring(txt)
+        except Exception as exc:
+            raise ValueError(f"ساختار فایل SVG معتبر نیست: {exc}") from exc
 
     sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
     safe_stem = re.sub(r"[^A-Za-z0-9_\-]", "_", Path(filename).stem)[:64] or "diagram"
@@ -179,7 +194,10 @@ def save_uploaded_process_source(
     cfg = dict(preprocess_config or {})
 
     page_count = 1
-    if mime == "application/pdf":
+    if mime == "image/svg+xml":
+        proc_path = orig_path
+        w, h, meta = 1200, 800, {"svg": True}
+    elif mime == "application/pdf":
         raster_png = store_dir / f"{uid}_{safe_stem}_page{selected_page}.png"
         page_count, _, _ = _render_pdf_page_to_png(orig_path, selected_page, raster_png)
         w, h, meta = _preprocess_diagram_image(

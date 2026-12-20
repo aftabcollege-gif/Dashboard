@@ -6,9 +6,12 @@ import {
   ArrowRightLeft,
   CheckCircle2,
   Copy,
+  Database,
   FileImage,
+  FileUp,
   GitBranch,
   GitCompare,
+  History,
   Link2,
   Play,
   Plus,
@@ -21,6 +24,7 @@ import {
 import AppShell from "@/components/layout/AppShell";
 import PermissionGuard from "@/components/common/PermissionGuard";
 import BpmnModelerCanvas from "@/components/bpmn/BpmnModelerCanvas";
+import ImageHotspotEditor, { ImageHotspotRegion } from "@/components/bpmn/ImageHotspotEditor";
 import { apiFetch, getStoredToken } from "@/lib/api";
 import { useBi } from "@/lib/context";
 import { buildAriaProps, parseApiFieldErrors, validateFormulaSyntaxClient } from "@/lib/formValidation";
@@ -39,6 +43,17 @@ export default function ProcessStudioPage() {
   const [versionWarnings, setVersionWarnings] = useState<string[]>([]);
   const [versionErrors, setVersionErrors] = useState<string[]>([]);
   const [versionIssues, setVersionIssues] = useState<any[]>([]);
+  const [versionMode, setVersionMode] = useState<"bpmn_xml" | "xml_imported" | "image_overlay">("bpmn_xml");
+  const [versionImageUrl, setVersionImageUrl] = useState<string>("");
+  const [versionImageRegions, setVersionImageRegions] = useState<ImageHotspotRegion[]>([]);
+  const [discoveredSteps, setDiscoveredSteps] = useState<string[]>([]);
+  const [studioDirty, setStudioDirty] = useState(false);
+  const [boundDatasetId, setBoundDatasetId] = useState<string>("");
+  const [boundProcessName, setBoundProcessName] = useState<string>("");
+  const [xmlUploadBusy, setXmlUploadBusy] = useState(false);
+  const [xmlUploadErr, setXmlUploadErr] = useState<string | null>(null);
+  const xmlInputRef = React.useRef<HTMLInputElement | null>(null);
+  const imgOverlayInputRef = React.useRef<HTMLInputElement | null>(null);
   const [diffResult, setDiffResult] = useState<any | null>(null);
   const [diffTargetVerId, setDiffTargetVerId] = useState<string>("");
 
@@ -131,12 +146,32 @@ export default function ProcessStudioPage() {
         setSelectedVersionId(d.active_version.id);
         setVersionXml(d.active_version.bpmn_xml || "");
         setVersionEditable(!d.active_version.is_immutable);
+        setVersionMode((d.active_version.schematic_mode as any) || "bpmn_xml");
+        setVersionImageUrl(d.active_version.image_url || "");
+        setVersionImageRegions(d.active_version.image_regions || []);
         setVersionWarnings(d.active_version.validation?.warnings || []);
         setVersionErrors([
           ...(d.active_version.validation?.errors || []),
           ...(d.active_version.validation?.structural_errors || []),
         ]);
         setVersionIssues(d.active_version.validation?.issues || []);
+      }
+      setStudioDirty(false);
+      if (d.process?.linked_dataset_id) {
+        setBoundDatasetId(d.process.linked_dataset_id);
+        setBoundProcessName(d.process.source_process_name || d.process.name || "");
+        // Load discovered step names from the dataset so ImageHotspotEditor offers dropdown options
+        apiFetch<any>(`/process-intelligence/datasets/${d.process.linked_dataset_id}/analyze`, {
+          method: "POST",
+          body: JSON.stringify(
+            d.process.source_process_name ? { process_name: d.process.source_process_name } : {}
+          ),
+        })
+          .then((ana) => {
+            const names = (ana?.bottlenecks || []).map((b: any) => String(b.activity)).filter(Boolean);
+            setDiscoveredSteps(names);
+          })
+          .catch(() => {});
       }
       if (d.versions?.length >= 2) {
         setDiffTargetVerId(d.versions[1].id);
@@ -177,30 +212,188 @@ export default function ProcessStudioPage() {
   useEffect(() => {
     const sp = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
     const preferProcId = sp?.get("processId") || undefined;
-    loadProcesses(preferProcId);
-    loadDatasets();
+    const dsParam = sp?.get("datasetId") || "";
+    const pNameParam = sp?.get("processName") || "";
+    if (dsParam) setBoundDatasetId(dsParam);
+    if (pNameParam) setBoundProcessName(pNameParam);
+
+    async function bootstrap() {
+      await loadDatasets();
+      if (preferProcId) {
+        await loadProcesses(preferProcId);
+      } else if (dsParam && pNameParam) {
+        try {
+          const dsSch = await apiFetch<any>(`/processes/by-dataset/${encodeURIComponent(dsParam)}`);
+          const found = (dsSch?.schematics || []).find(
+            (s: any) =>
+              String(s.source_process_name || "").trim() === pNameParam.trim() ||
+              String(s.name || "").trim() === pNameParam.trim()
+          );
+          if (found?.process_id) {
+            await loadProcesses(found.process_id);
+            return;
+          }
+          // Auto-create bound schematic draft for (dataset, process_name)
+          const created = await apiFetch<any>("/processes/bind-schematic", {
+            method: "POST",
+            body: JSON.stringify({
+              dataset_id: dsParam,
+              source_process_name: pNameParam,
+              process_name: pNameParam,
+              schematic_mode: "bpmn_xml",
+              changelog: `شروع طراحی BPMN برای فرآیند «${pNameParam}»`,
+            }),
+          });
+          await loadProcesses(created.process.id);
+          return;
+        } catch {
+          await loadProcesses();
+        }
+      } else {
+        await loadProcesses();
+      }
+    }
+    bootstrap();
   }, []);
+
+  useEffect(() => {
+    if (!studioDirty) return;
+    const handler = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handler);
+    return () => window.removeEventListener("beforeunload", handler);
+  }, [studioDirty]);
 
   useEffect(() => {
     if (selectedId) loadDetail(selectedId);
   }, [selectedId]);
 
+  const handleSelectProcessGuarded = (nextId: string) => {
+    if (studioDirty && !window.confirm("تغییرات ذخیره‌نشده وجود دارد. آیا از جابه‌جایی مطمئن هستید؟")) {
+      return;
+    }
+    setSelectedId(nextId);
+  };
+
   const handleSelectVersion = async (verId: string) => {
     if (!selectedId || !verId) return;
+    if (studioDirty && !window.confirm("تغییرات ذخیره‌نشده وجود دارد. نسخه تغییر یابد؟")) {
+      return;
+    }
     setSelectedVersionId(verId);
     try {
       const v = await apiFetch<any>(`/processes/${selectedId}/versions/${verId}`);
       setVersionXml(v.bpmn_xml || "");
       setVersionEditable(!v.is_immutable);
+      setVersionMode((v.schematic_mode as any) || "bpmn_xml");
+      setVersionImageUrl(v.image_url || "");
+      setVersionImageRegions(v.image_regions || []);
       setVersionWarnings(v.validation?.warnings || []);
       setVersionErrors([
         ...(v.validation?.errors || []),
         ...(v.validation?.structural_errors || []),
       ]);
       setVersionIssues(v.validation?.issues || []);
+      setStudioDirty(false);
     } catch (err: any) {
       showToast(err.message);
     }
+  };
+
+  const handleActivateVersion = async (verId: string) => {
+    if (!selectedId || !verId) return;
+    try {
+      const res = await apiFetch<any>(`/processes/${selectedId}/versions/${verId}/activate`, {
+        method: "POST",
+      });
+      showToast(
+        isFa
+          ? `نسخه v${res.version_number} به‌عنوان نسخه فعال تنظیم شد (داده‌های آماری حفظ شدند).`
+          : `Version v${res.version_number} activated.`
+      );
+      await loadDetail(selectedId);
+    } catch (err: any) {
+      showToast(err.message || "خطا در تغییر نسخه فعال");
+    }
+  };
+
+  const handleUploadXmlOrBpmn = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    const dsId = detail?.process?.linked_dataset_id || boundDatasetId || linkDatasetId;
+    const pName = detail?.process?.source_process_name || detail?.process?.name || boundProcessName || file.name.replace(/\.[^.]+$/, "");
+    if (!dsId) {
+      showToast("برای بارگذاری فایل به منبع داده متصل، ابتدا یک دیتاست انتخاب کنید.");
+      return;
+    }
+    setXmlUploadBusy(true);
+    setXmlUploadErr(null);
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      fd.append("dataset_id", dsId);
+      fd.append("source_process_name", pName);
+      fd.append("process_name", detail?.process?.name || pName);
+      const res = await apiFetch<any>("/processes/import-xml-file", {
+        method: "POST",
+        body: fd,
+      });
+      showToast(
+        res.source_format === "generic_xml_converted"
+          ? `فایل XML به مدل استاندارد BPMN 2.0 (نسخه v${res.version_number}) تبدیل و آماده ویرایش شد.`
+          : `فایل BPMN 2.0 (نسخه v${res.version_number}) بارگذاری شد.`
+      );
+      await loadProcesses(res.process_id);
+      await loadDetail(res.process_id);
+    } catch (err: any) {
+      const msg = err?.message || "خطا در پردازش یا تبدیل فایل XML/BPMN";
+      setXmlUploadErr(msg);
+      showToast(msg);
+    } finally {
+      setXmlUploadBusy(false);
+    }
+  };
+
+  const handleUploadImageOverlay = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    const dsId = detail?.process?.linked_dataset_id || boundDatasetId || linkDatasetId;
+    const pName = detail?.process?.source_process_name || detail?.process?.name || boundProcessName || file.name.replace(/\.[^.]+$/, "");
+    if (!dsId) {
+      showToast("ابتدا منبع داده متصل را مشخص کنید.");
+      return;
+    }
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      fd.append("dataset_id", dsId);
+      fd.append("source_process_name", pName);
+      fd.append("process_name", detail?.process?.name || pName);
+      const res = await apiFetch<any>("/processes/bind-image-overlay", {
+        method: "POST",
+        body: fd,
+      });
+      showToast(`تصویر اصلی BPMN (نسخه v${res.version_number}) ذخیره شد؛ اکنون نواحی قابل کلیک را مشخص کنید.`);
+      await loadProcesses(res.process_id);
+      await loadDetail(res.process_id);
+    } catch (err: any) {
+      showToast(err?.message || "خطا در بارگذاری تصویر BPMN");
+    }
+  };
+
+  const handleSaveImageRegions = async (regions: ImageHotspotRegion[]) => {
+    if (!selectedId || !selectedVersionId) return;
+    const res = await apiFetch<any>(`/processes/${selectedId}/versions/${selectedVersionId}/image-regions`, {
+      method: "PUT",
+      body: JSON.stringify({ regions }),
+    });
+    setVersionImageRegions(res.image_regions || regions);
+    showToast(`تعداد ${regions.length} ناحیه تعاملی ذخیره و روی تمام داشبوردها همگام شد.`);
+    await loadDetail(selectedId);
   };
 
   const handleCreateProcess = async (e: React.FormEvent) => {
@@ -576,7 +769,7 @@ export default function ProcessStudioPage() {
           <div className="flex flex-wrap items-center gap-2">
             <select
               value={selectedId}
-              onChange={(e) => setSelectedId(e.target.value)}
+              onChange={(e) => handleSelectProcessGuarded(e.target.value)}
               className="px-3 py-1.5 rounded-lg border text-xs bg-transparent min-w-[220px]"
               style={{ borderColor: "var(--bi-border)" }}
             >
@@ -586,6 +779,39 @@ export default function ProcessStudioPage() {
                 </option>
               ))}
             </select>
+            <input
+              ref={xmlInputRef}
+              type="file"
+              accept=".xml,.bpmn,.bpmn2"
+              onChange={handleUploadXmlOrBpmn}
+              className="hidden"
+            />
+            <input
+              ref={imgOverlayInputRef}
+              type="file"
+              accept=".png,.jpg,.jpeg,.webp,.svg,.tif,.tiff,.pdf"
+              onChange={handleUploadImageOverlay}
+              className="hidden"
+            />
+            <button
+              type="button"
+              disabled={xmlUploadBusy}
+              onClick={() => xmlInputRef.current?.click()}
+              className="px-3 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 hover:bg-sky-500/10"
+              style={{ borderColor: "var(--bi-border)" }}
+            >
+              <FileUp className="w-3.5 h-3.5 text-sky-500" />
+              {xmlUploadBusy ? "در حال تبدیل..." : "بارگذاری XML / BPMN"}
+            </button>
+            <button
+              type="button"
+              onClick={() => imgOverlayInputRef.current?.click()}
+              className="px-3 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 hover:bg-violet-500/10"
+              style={{ borderColor: "var(--bi-border)" }}
+            >
+              <FileImage className="w-3.5 h-3.5 text-violet-500" />
+              بارگذاری تصویر BPMN
+            </button>
             <button
               type="button"
               onClick={() => setShowNewModal(true)}
@@ -597,6 +823,41 @@ export default function ProcessStudioPage() {
             </button>
           </div>
         </div>
+
+        {(detail?.process?.linked_dataset_id || boundDatasetId) && (
+          <div
+            className="px-3 py-2 rounded-xl border border-emerald-500/30 bg-emerald-500/5 text-xs flex flex-wrap items-center justify-between gap-2"
+          >
+            <div className="flex items-center gap-2">
+              <Database className="w-4 h-4 text-emerald-600" />
+              <span>
+                متصل به دیتاست{" "}
+                <b>
+                  {datasets.find((d) => d.id === (detail?.process?.linked_dataset_id || boundDatasetId))?.name ||
+                    detail?.process?.linked_dataset_id ||
+                    boundDatasetId}
+                </b>
+                {(detail?.process?.source_process_name || boundProcessName) && (
+                  <>
+                    {" "}· فرآیند داده: <b>«{detail?.process?.source_process_name || boundProcessName}»</b>
+                  </>
+                )}
+              </span>
+            </div>
+            <span className="text-[11px] text-emerald-700 dark:text-emerald-300 font-semibold">
+              هر ویرایش به صورت خودکار در تمام داشبوردهای متصل همگام می‌شود (بدون تغییر داده‌های آماری)
+            </span>
+          </div>
+        )}
+
+        {xmlUploadErr && (
+          <div className="p-3 rounded-lg border border-red-500/50 bg-red-500/10 text-xs flex items-center justify-between gap-2 text-red-600">
+            <span>خطا در تبدیل فایل XML / BPMN: {xmlUploadErr}</span>
+            <button type="button" onClick={() => setXmlUploadErr(null)} className="underline">
+              بستن
+            </button>
+          </div>
+        )}
 
         {/* Navigation Tabs */}
         <div className="flex flex-wrap gap-2 border-b pb-2" style={{ borderColor: "var(--bi-border)" }}>
@@ -639,12 +900,23 @@ export default function ProcessStudioPage() {
                 >
                   {(detail.versions || []).map((v: any) => (
                     <option key={v.id} value={v.id}>
-                      v{v.version_number} — {v.status} {v.is_immutable ? "🔒" : "✏️"}
+                      v{v.version_number} — {v.schematic_mode === "image_overlay" ? "تصویر تعاملی" : v.schematic_mode === "xml_imported" ? "XML واردشده" : "مدل BPMN"} ({v.status}) {v.is_immutable ? "🔒" : "✏️"}
                     </option>
                   ))}
                 </select>
 
-                {versionEditable ? (
+                {selectedVersionId && detail.process?.active_version_id !== selectedVersionId && (
+                  <button
+                    type="button"
+                    onClick={() => handleActivateVersion(selectedVersionId)}
+                    className="px-2.5 py-1 rounded-lg border border-sky-500 text-sky-600 font-semibold flex items-center gap-1 hover:bg-sky-500/10"
+                  >
+                    <History className="w-3.5 h-3.5" />
+                    فعال‌سازی این نسخه (Rollback)
+                  </button>
+                )}
+
+                {versionMode !== "image_overlay" && (versionEditable ? (
                   <button
                     type="button"
                     onClick={handlePublishVersion}
@@ -663,7 +935,7 @@ export default function ProcessStudioPage() {
                     <Copy className="w-3.5 h-3.5" />
                     {isFa ? "ساخت پیش‌نویس جدید از این نسخه" : "Clone to New Draft"}
                   </button>
-                )}
+                ))}
               </div>
 
               {(detail.versions || []).length >= 2 && (
@@ -754,14 +1026,26 @@ export default function ProcessStudioPage() {
               </div>
             )}
 
-            <BpmnModelerCanvas
-              bpmnXml={versionXml}
-              editable={versionEditable}
-              height={540}
-              validationIssues={versionIssues}
-              onSaveXml={handleSaveDraftXml}
-              isFa={isFa}
-            />
+            {versionMode === "image_overlay" && versionImageUrl ? (
+              <ImageHotspotEditor
+                imageUrl={versionImageUrl}
+                initialRegions={versionImageRegions}
+                discoveredSteps={discoveredSteps}
+                onSaveRegions={handleSaveImageRegions}
+                readOnly={!versionEditable}
+                isFa={isFa}
+              />
+            ) : (
+              <BpmnModelerCanvas
+                bpmnXml={versionXml}
+                editable={versionEditable}
+                height={560}
+                validationIssues={versionIssues}
+                onSaveXml={handleSaveDraftXml}
+                onDirtyChange={setStudioDirty}
+                isFa={isFa}
+              />
+            )}
           </div>
         )}
 

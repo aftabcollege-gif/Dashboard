@@ -24,6 +24,7 @@ class ProcessDefinition(Base, TimestampMixin):
     __table_args__ = (
         UniqueConstraint("organization_id", "code", name="uq_proc_def_org_code"),
         Index("ix_proc_def_org_status", "organization_id", "status", "is_deleted"),
+        Index("ix_proc_def_org_ds_proc", "organization_id", "linked_dataset_id", "source_process_name", "is_deleted"),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=gen_uuid)
@@ -32,6 +33,7 @@ class ProcessDefinition(Base, TimestampMixin):
     )
     code: Mapped[str] = mapped_column(String(96), nullable=False)
     name: Mapped[str] = mapped_column(String(220), nullable=False)
+    source_process_name: Mapped[Optional[str]] = mapped_column(String(240), nullable=True)
     description: Mapped[str] = mapped_column(Text, default="", nullable=False)
     category: Mapped[str] = mapped_column(String(96), default="عملیاتی", nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="draft", nullable=False)
@@ -105,10 +107,12 @@ class ProcessVersion(Base, TimestampMixin):
     is_immutable: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     changelog: Mapped[str] = mapped_column(Text, default="", nullable=False)
     source_type: Mapped[str] = mapped_column(String(32), default="manual", nullable=False)
+    schematic_mode: Mapped[str] = mapped_column(String(32), default="bpmn_xml", nullable=False)
     source_image_id: Mapped[Optional[str]] = mapped_column(
         String(64), ForeignKey("process_source_images.id", ondelete="SET NULL"), nullable=True
     )
     bpmn_xml: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    image_regions_json: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     created_by: Mapped[Optional[str]] = mapped_column(
         String(64), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )

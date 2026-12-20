@@ -99,6 +99,29 @@ export default function PropertiesPanel({ widget, datasets, pages, onClose, onUp
           drill_through_page_id: drillThroughPage || null,
         }),
       });
+      if ((widget.chart_type === "bpmn" || visualSpec.bpmn_config) && visualSpec.bpmn_config) {
+        const bc = visualSpec.bpmn_config;
+        await apiFetch(`/dashboards/widgets/${widget.id}/bpmn-mapping`, {
+          method: "PUT",
+          body: JSON.stringify({
+            process_field: bc.process_field || null,
+            step_field: bc.step_field || null,
+            wait_field: bc.wait_field || null,
+            entered_at_field: bc.entered_at_field || null,
+            exited_at_field: bc.exited_at_field || null,
+            request_id_field: bc.request_id_field || null,
+            status_field: bc.status_field || null,
+            sla_field: bc.sla_field || null,
+            assignee_field: bc.assignee_field || null,
+            heatmap_enabled: bc.heatmap_enabled ?? true,
+            heatmap_metric: bc.heatmap_metric || "avg_wait",
+            usage_mode: bc.usage_mode || "date_column",
+            usage_date_col: bc.usage_date_col || null,
+            usage_month_col: bc.usage_month_col || null,
+            usage_year_col: bc.usage_year_col || null,
+          }),
+        });
+      }
       if (typeof window !== "undefined" && authStatus?.environment === "vercel-preview-demo") {
         saveDemoWidgetEdit(widget.dashboard_id, widget.id, {
           title,
@@ -336,7 +359,7 @@ export default function PropertiesPanel({ widget, datasets, pages, onClose, onUp
                 {(widget.chart_type === "bpmn" || visualSpec.bpmn_config) && (
                   <div className="p-2.5 rounded-lg border space-y-2 bg-blue-500/5" style={{ borderColor: "var(--bi-border)" }}>
                     <div className="font-bold text-[11px]">
-                      {isFa ? "تنظیمات BPMN و نقشه حرارتی" : "BPMN Process & Heatmap Settings"}
+                      {isFa ? "تنظیمات و نگاشت دائمی ویجت BPMN" : "BPMN Process Mapping & Heatmap"}
                     </div>
                     <label className="flex items-center gap-2 cursor-pointer">
                       <input
@@ -352,40 +375,38 @@ export default function PropertiesPanel({ widget, datasets, pages, onClose, onUp
                       <span>{isFa ? "نمایش نقشه حرارتی زمان انتظار" : "Show Wait-Time Heatmap"}</span>
                     </label>
                     <div className="grid grid-cols-2 gap-1.5">
-                      <div>
-                        <label className="block text-[10px] font-semibold">{isFa ? "ستون مسئول کارتابل" : "Assignee Field"}</label>
-                        <select
-                          value={visualSpec.bpmn_config?.assignee_field || ""}
-                          onChange={(e) =>
-                            setVisualSpec({
-                              ...visualSpec,
-                              bpmn_config: { ...(visualSpec.bpmn_config || {}), assignee_field: e.target.value || undefined },
-                            })
-                          }
-                          className="w-full px-1.5 py-1 rounded border bg-transparent text-[11px]"
-                          style={{ borderColor: "var(--bi-border)" }}
-                        >
-                          <option value="">{isFa ? "خودکار" : "Auto"}</option>
-                          {dsFields.map((f) => <option key={f.field_name} value={f.field_name}>{f.field_name}</option>)}
-                        </select>
-                      </div>
-                      <div>
-                        <label className="block text-[10px] font-semibold">{isFa ? "ستون وضعیت" : "Status Field"}</label>
-                        <select
-                          value={visualSpec.bpmn_config?.status_field || ""}
-                          onChange={(e) =>
-                            setVisualSpec({
-                              ...visualSpec,
-                              bpmn_config: { ...(visualSpec.bpmn_config || {}), status_field: e.target.value || undefined },
-                            })
-                          }
-                          className="w-full px-1.5 py-1 rounded border bg-transparent text-[11px]"
-                          style={{ borderColor: "var(--bi-border)" }}
-                        >
-                          <option value="">{isFa ? "خودکار" : "Auto"}</option>
-                          {dsFields.map((f) => <option key={f.field_name} value={f.field_name}>{f.field_name}</option>)}
-                        </select>
-                      </div>
+                      {[
+                        { k: "process_field", fa: "نام فرآیند" },
+                        { k: "step_field", fa: "گام / فعالیت" },
+                        { k: "request_id_field", fa: "شناسه شیء / پرونده" },
+                        { k: "wait_field", fa: "زمان انتظار" },
+                        { k: "entered_at_field", fa: "تاریخ ورود" },
+                        { k: "sla_field", fa: "سقف استاندارد SLA" },
+                        { k: "assignee_field", fa: "مسئول کارتابل" },
+                        { k: "status_field", fa: "وضعیت" },
+                      ].map((role) => (
+                        <div key={role.k}>
+                          <label className="block text-[10px] font-semibold">{isFa ? role.fa : role.k}</label>
+                          <select
+                            value={visualSpec.bpmn_config?.[role.k] || ""}
+                            onChange={(e) =>
+                              setVisualSpec({
+                                ...visualSpec,
+                                bpmn_config: { ...(visualSpec.bpmn_config || {}), [role.k]: e.target.value || undefined },
+                              })
+                            }
+                            className="w-full px-1.5 py-1 rounded border bg-transparent text-[11px]"
+                            style={{ borderColor: "var(--bi-border)" }}
+                          >
+                            <option value="">{isFa ? "خودکار / بدون نگاشت" : "Auto / None"}</option>
+                            {dsFields.map((f) => (
+                              <option key={f.field_name} value={f.field_name}>
+                                {f.display_name ? `${f.display_name} (${f.field_name})` : f.field_name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      ))}
                     </div>
                     <div>
                       <label className="block text-[10px] font-semibold mb-1">

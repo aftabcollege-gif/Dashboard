@@ -5,7 +5,7 @@ import time
 from typing import Any, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 from app.api.deps import enforce_permission, enforce_scoped_rate_limit, get_client_ip, get_current_user
@@ -33,13 +33,20 @@ from app.core.tenant import (
     list_org_allowed_dataset_tables,
 )
 from app.database import get_db
-from app.engines.bpmn_analytics import execute_bpmn_step_drill, execute_bpmn_widget_sql
+from app.engines.bpmn_analytics import (
+    _saved_dataset_mapping_to_bpmn_cfg,
+    execute_bpmn_step_drill,
+    execute_bpmn_widget_sql,
+    resolve_effective_bpmn_config,
+    validate_bpmn_mapping_for_widget,
+)
 from app.engines.bottleneck_rules import load_active_bottleneck_rule
 from app.engines.drill_engine import resolve_drill_state
 from app.engines.export_engine import export_to_excel_bytes
 from app.engines.query_engine import build_visual_query_sql, execute_dataset_sql
 from app.engines.warehouse import warehouse
 from app.models.intelligence import BpmnLayoutConfig, ProcessDatasetMapping
+from app.models.process_bpm import ProcessDefinition, ProcessVersion
 from app.models.dashboard import (
     Dashboard,
     DashboardComment,
@@ -226,6 +233,17 @@ class BpmnDrillRequest(BaseModel):
     active_filters: list[dict[str, Any]] = []
     cross_filters: list[dict[str, Any]] = []
     field_overrides: Optional[dict[str, Any]] = None
+    usage_mode: Optional[str] = None
+    usage_date_col: Optional[str] = None
+    usage_month_col: Optional[str] = None
+    usage_year_col: Optional[str] = None
+    usage_calendar: Optional[str] = None
+
+
+class PutWidgetBpmnMappingRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    mapping: dict[str, Any] = {}
+    replace_all: bool = False
 
 
 class BatchExecuteRequest(BaseModel):
@@ -2005,11 +2023,30 @@ def _execute_single_widget(
                 )
                 .all()
             )
+            b_procs = (
+                db.query(ProcessDefinition)
+                .filter(
+                    ProcessDefinition.organization_id == user.organization_id,
+                    ProcessDefinition.linked_dataset_id == ds.id,
+                    ProcessDefinition.is_deleted == False,
+                )
+                .all()
+            )
+            b_proc_ids = [bp.id for bp in b_procs]
+            b_vers = (
+                db.query(ProcessVersion)
+                .filter(ProcessVersion.process_id.in_(b_proc_ids))
+                .all()
+                if b_proc_ids
+                else []
+            )
             bpmn_meta_tokens = {
                 "viz": wcfg.visualization_json if wcfg else None,
                 "rule": f"{b_rule.id}:{b_rule.updated_at}" if b_rule else None,
                 "mapping": f"{b_map.id}:{b_map.updated_at}" if b_map else None,
                 "layouts": sorted(f"{bl.id}:{bl.updated_at}" for bl in b_layouts),
+                "schematics": sorted(f"{bp.id}:{bp.active_version_id}:{bp.updated_at}" for bp in b_procs),
+                "schematic_vers": sorted(f"{bv.id}:{bv.updated_at}" for bv in b_vers),
             }
         q_hash = cache_manager.hash_dict({
             "spec": visual_spec, "dim": drill_info["effective_dimension"],
@@ -2256,6 +2293,131 @@ def get_widget_drill_details(
     }
 
 
+@router.put("/widgets/{widget_id}/bpmn-mapping")
+def save_widget_bpmn_mapping(
+    widget_id: str,
+    body: PutWidgetBpmnMappingRequest,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Persists manual BPMN widget column mapping & display settings to WidgetQuery + WidgetConfig cleanly."""
+    w, dash = get_widget_for_org(db, widget_id, user.organization_id)
+    parent_chain = [("dashboard", dash.id), ("dashboard_page", w.page_id)]
+    ip = get_client_ip(request)
+    enforce_permission(db, user, "widget", w.id, "edit", parent_chain=parent_chain, ip_address=ip)
+
+    wq = db.query(WidgetQuery).filter(WidgetQuery.widget_id == w.id).first()
+    wcfg = db.query(WidgetConfig).filter(WidgetConfig.widget_id == w.id).first()
+    target_ds_id = wq.dataset_id if wq and wq.dataset_id else w.dataset_id
+    ds = (
+        db.query(Dataset)
+        .filter(Dataset.id == target_ds_id, Dataset.organization_id == user.organization_id)
+        .first()
+        if target_ds_id
+        else None
+    )
+    if not ds:
+        raise HTTPException(status_code=400, detail="ویجت به منبع داده متصل نیست.")
+
+    sec_ctx = build_data_security_context(db, user, ds.id)
+    cols_meta_raw = warehouse.describe_table(ds.warehouse_table)
+    ds_fields = {f.field_name: (f.display_name or f.field_name) for f in db.query(DatasetField).filter(DatasetField.dataset_id == ds.id).all()}
+    avail_cols = [c["column_name"] for c in cols_meta_raw if c.get("column_name") and c["column_name"] not in sec_ctx.hidden_columns]
+    cols_meta = [
+        {**c, "display_name": ds_fields.get(c["column_name"], c["column_name"])}
+        for c in cols_meta_raw
+        if c.get("column_name") in avail_cols
+    ]
+
+    existing_spec = dict(wq.visual_spec_json or {}) if wq else {}
+    existing_viz = dict(wcfg.visualization_json or {}) if wcfg else {}
+    prev_bpmn = {} if body.replace_all else {**dict(existing_viz.get("bpmn_config") or {}), **dict(existing_spec.get("bpmn_config") or {})}
+
+    # Accept both {"mapping": {...}} and flat top-level keys seamlessly
+    input_mapping: dict[str, Any] = {**(body.model_extra or {}), **(body.mapping or {})}
+
+    # Resolve current effective defaults first unless replace_all, then apply user edits cleanly without wiping untouched fields
+    ds_map = _saved_dataset_mapping_to_bpmn_cfg(db, user.organization_id, ds.id)
+    merged_candidate = {} if body.replace_all else {**ds_map, **prev_bpmn}
+    for k, v in input_mapping.items():
+        merged_candidate[k] = None if v in ("", "__NONE__") else v
+
+    # Keep alias pairs strictly synchronized with explicit user edits (including explicit None clears!)
+    alias_pairs = (
+        ("sla_field", "standard_time_field"),
+        ("assignee_role_field", "org_post_field"),
+        ("department_field", "office_field"),
+    )
+    for leg_k, can_k in alias_pairs:
+        if leg_k in input_mapping and can_k not in input_mapping:
+            merged_candidate[can_k] = merged_candidate[leg_k]
+        elif can_k in input_mapping and leg_k not in input_mapping:
+            merged_candidate[leg_k] = merged_candidate[can_k]
+
+    if not merged_candidate.get("step_field") and not body.replace_all:
+        # Check whether user explicitly passed step_field=None vs omitted it
+        if "step_field" not in input_mapping:
+            eff_cur = resolve_effective_bpmn_config(existing_spec, existing_viz, avail_cols, cols_meta, dataset_mapping=ds_map)
+            if eff_cur.get("step_field"):
+                merged_candidate["step_field"] = eff_cur["step_field"]
+
+    try:
+        validated = validate_bpmn_mapping_for_widget(avail_cols, cols_meta, merged_candidate)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    validated["user_confirmed"] = True
+    validated["mapping_updated_at"] = now_iso
+    validated["updated_by"] = user.username
+
+    if wq:
+        new_spec = dict(wq.visual_spec_json or {})
+        new_spec["bpmn_config"] = validated
+        if validated.get("step_field"):
+            new_spec["x_field"] = validated["step_field"]
+            new_spec["dimension"] = validated["step_field"]
+        if validated.get("wait_field"):
+            new_spec["y_field"] = validated["wait_field"]
+            new_spec["measure"] = validated["wait_field"]
+        wq.visual_spec_json = new_spec
+
+    if wcfg:
+        new_viz = dict(wcfg.visualization_json or {})
+        new_viz["bpmn_config"] = validated
+        wcfg.visualization_json = new_viz
+
+    cache_manager.invalidate_dashboard(dash.id)
+    db.commit()
+
+    record_audit(
+        db,
+        user.organization_id,
+        "widget_bpmn_mapping_saved",
+        "widget",
+        resource_id=w.id,
+        user_id=user.id,
+        username=user.username,
+        ip_address=ip,
+        details={"dataset_id": ds.id, "step_field": validated.get("step_field"), "process_field": validated.get("process_field")},
+    )
+    resolved = resolve_effective_bpmn_config(
+        dict(wq.visual_spec_json or {}) if wq else existing_spec,
+        dict(wcfg.visualization_json or {}) if wcfg else existing_viz,
+        avail_cols,
+        cols_meta,
+        dataset_mapping=ds_map,
+    )
+    return {
+        "widget_id": w.id,
+        "dataset_id": ds.id,
+        "mapping": resolved,
+        "mapping_updated_at": now_iso,
+        "updated_by": user.username,
+    }
+
+
 @router.post("/widgets/{widget_id}/bpmn-drill")
 def get_widget_bpmn_step_drill(
     widget_id: str,
@@ -2350,6 +2512,11 @@ def get_widget_bpmn_step_drill(
             limit=body.limit,
             offset=body.offset,
             field_overrides=body.field_overrides,
+            usage_mode=body.usage_mode,
+            usage_date_col=body.usage_date_col,
+            usage_month_col=body.usage_month_col,
+            usage_year_col=body.usage_year_col,
+            usage_calendar=body.usage_calendar,
             user=user,
             enforce_join_rbac=True,
         )

@@ -1,19 +1,26 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import * as echarts from "echarts";
 import {
   AlertTriangle,
   ArrowRight,
+  BarChart3,
+  Calendar,
+  CheckCircle2,
   Clock,
   Database,
   Download,
+  FileImage,
   Filter,
   Flame,
   GitBranch,
   Inbox,
+  Layers,
   Loader2,
   Maximize2,
   Move,
+  PenTool,
   RotateCcw,
   Save,
   Search,
@@ -43,7 +50,12 @@ import {
   normalizeBpmnText,
 } from "@/lib/bpmnParser";
 import { useBi } from "@/lib/context";
-import type { BpmnAnalyticsPayload } from "@/types/bi";
+import type {
+  BpmnAnalyticsPayload,
+  BpmnProcessSchematicRegion,
+  BpmnProcessSchematicSummary,
+  BpmnProcessSummary,
+} from "@/types/bi";
 
 interface Props {
   columns: string[];
@@ -60,6 +72,26 @@ interface Props {
   bpmnAnalytics?: BpmnAnalyticsPayload;
   onProcessSelect?: (processName: string) => void;
   onFieldMappingOverride?: (overrides: Record<string, string | null>) => void;
+  onBpmnMappingSaved?: (savedConfig: Record<string, any>) => void;
+}
+
+interface MonthlyUsagePoint {
+  period: string;
+  label: string;
+  total_count: number;
+  pending_count: number;
+  completed_count: number;
+  avg_wait_hours: number;
+  overdue_count: number;
+}
+
+interface MonthlyUsageMeta {
+  mode: "date_column" | "month_column";
+  date_col: string | null;
+  month_col: string | null;
+  year_col: string | null;
+  calendar: string;
+  detected_calendar: string;
 }
 
 interface ServerDrillPayload {
@@ -74,6 +106,8 @@ interface ServerDrillPayload {
     avg_wait_hours: number;
     overdue_count: number;
   }[];
+  step_monthly_usage?: MonthlyUsagePoint[];
+  step_monthly_usage_meta?: MonthlyUsageMeta;
   assignees: {
     assigneeName: string;
     assigneeRole: string;
@@ -196,6 +230,127 @@ function getEdgePath(src: BpmnNode, dst: BpmnNode): { path: string; midX: number
   };
 }
 
+function StepMonthlyUsageChart({
+  data,
+  isFa,
+  isDark,
+  tokens,
+}: {
+  data: MonthlyUsagePoint[];
+  isFa: boolean;
+  isDark: boolean;
+  tokens: any;
+}) {
+  const chartDivRef = useRef<HTMLDivElement | null>(null);
+  const instRef = useRef<echarts.ECharts | null>(null);
+
+  useEffect(() => {
+    const el = chartDivRef.current;
+    if (!el) return;
+    if (!instRef.current) {
+      instRef.current = echarts.init(el);
+    }
+    const ch = instRef.current;
+
+    const labels = data.map((d) => d.label || d.period);
+    const totalVals = data.map((d) => d.total_count);
+    const pendingVals = data.map((d) => d.pending_count);
+    const waitVals = data.map((d) => d.avg_wait_hours);
+
+    ch.setOption({
+      backgroundColor: "transparent",
+      tooltip: {
+        trigger: "axis",
+        backgroundColor: tokens.card_bg,
+        borderColor: tokens.border,
+        textStyle: { color: tokens.text, fontFamily: "Vazirmatn, Inter, sans-serif", fontSize: 11 },
+      },
+      legend: {
+        top: 0,
+        textStyle: { color: tokens.muted_text, fontFamily: "Vazirmatn, Inter, sans-serif", fontSize: 10 },
+        data: isFa
+          ? ["تعداد کل استفاده", "مانده در گردش", "میانگین انتظار (ساعت)"]
+          : ["Total Usage", "Pending", "Avg Wait (hrs)"],
+      },
+      grid: { top: 28, right: 42, bottom: 26, left: 42 },
+      xAxis: {
+        type: "category",
+        data: labels,
+        axisLabel: {
+          color: tokens.muted_text,
+          fontSize: 10,
+          fontFamily: "Vazirmatn, Inter, sans-serif",
+          rotate: labels.length > 8 ? 22 : 0,
+        },
+        axisLine: { lineStyle: { color: tokens.border } },
+      },
+      yAxis: [
+        {
+          type: "value",
+          name: isFa ? "تعداد" : "Count",
+          nameTextStyle: { color: tokens.muted_text, fontSize: 9 },
+          axisLabel: { color: tokens.muted_text, fontSize: 10 },
+          splitLine: { lineStyle: { color: tokens.border, opacity: 0.45 } },
+        },
+        {
+          type: "value",
+          name: isFa ? "ساعت" : "Hrs",
+          nameTextStyle: { color: "#f59e0b", fontSize: 9 },
+          axisLabel: { color: "#f59e0b", fontSize: 10 },
+          splitLine: { show: false },
+        },
+      ],
+      series: [
+        {
+          name: isFa ? "تعداد کل استفاده" : "Total Usage",
+          type: "bar",
+          barMaxWidth: 26,
+          itemStyle: { color: tokens.primary || "#2563eb", borderRadius: [4, 4, 0, 0] },
+          data: totalVals,
+        },
+        {
+          name: isFa ? "مانده در گردش" : "Pending",
+          type: "bar",
+          barMaxWidth: 16,
+          itemStyle: { color: "#10b981", borderRadius: [4, 4, 0, 0] },
+          data: pendingVals,
+        },
+        {
+          name: isFa ? "میانگین انتظار (ساعت)" : "Avg Wait (hrs)",
+          type: "line",
+          yAxisIndex: 1,
+          smooth: true,
+          symbolSize: 6,
+          itemStyle: { color: "#f59e0b" },
+          lineStyle: { width: 2.2, color: "#f59e0b" },
+          data: waitVals,
+        },
+      ],
+    });
+
+    const ro = new ResizeObserver(() => {
+      try {
+        instRef.current?.resize();
+      } catch {
+        // ignore
+      }
+    });
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+    };
+  }, [data, isFa, isDark, tokens]);
+
+  useEffect(() => {
+    return () => {
+      instRef.current?.dispose();
+      instRef.current = null;
+    };
+  }, []);
+
+  return <div ref={chartDivRef} className="w-full h-44" />;
+}
+
 export default function BpmnProcessViewer({
   columns,
   rows,
@@ -211,12 +366,15 @@ export default function BpmnProcessViewer({
   bpmnAnalytics,
   onProcessSelect,
   onFieldMappingOverride,
+  onBpmnMappingSaved,
 }: Props) {
   const { locale, activeThemeMode, activeThemeTokens, showToast } = useBi();
   const isFa = locale === "fa";
   const isDark = activeThemeMode === "dark";
 
   const [localFieldOverrides, setLocalFieldOverrides] = useState<Record<string, string | null>>({});
+  const [savingWidgetMapping, setSavingWidgetMapping] = useState<boolean>(false);
+  const [mappingSaveFeedback, setMappingSaveFeedback] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const [showMapper, setShowMapper] = useState<boolean>(false);
   const [showFormulaPanel, setShowFormulaPanel] = useState<boolean>(false);
   const [dragMode, setDragMode] = useState<boolean>(false);
@@ -231,6 +389,27 @@ export default function BpmnProcessViewer({
   const [loadingObjectPath, setLoadingObjectPath] = useState<boolean>(false);
   const [selectedTransition, setSelectedTransition] = useState<BpmnEdge | null>(null);
 
+  // Explicit Level 1 vs Level 2 toggle for single-process datasets too
+  const [forceOverviewLevel, setForceOverviewLevel] = useState<boolean>(false);
+
+  // Element-local hover tooltip anchors (Level 1 process card, Level 2 BPMN node or image hotspot)
+  const level1ContainerRef = useRef<HTMLDivElement | null>(null);
+  const [hoveredProcessCard, setHoveredProcessCard] = useState<{
+    proc: BpmnProcessSummary;
+    x: number;
+    y: number;
+  } | null>(null);
+
+  const canvasContainerRef = useRef<HTMLDivElement | null>(null);
+  const [hoveredAnchor, setHoveredAnchor] = useState<{
+    stepId: string;
+    clientX: number;
+    clientY: number;
+  } | null>(null);
+
+  // Authenticated blob URL cache for preserved image overlay diagrams
+  const [overlayImageBlobUrl, setOverlayImageBlobUrl] = useState<string>("");
+
   // Bottleneck formula editor state
   const [ruleName, setRuleName] = useState<string>("فرمول سفارشی گلوگاه");
   const [ruleThreshold, setRuleThreshold] = useState<number>(60);
@@ -244,7 +423,7 @@ export default function BpmnProcessViewer({
   });
   const [savingRule, setSavingRule] = useState<boolean>(false);
 
-  const dragStateRef = React.useRef<{
+  const dragStateRef = useRef<{
     nodeId: string;
     startClientX: number;
     startClientY: number;
@@ -252,20 +431,75 @@ export default function BpmnProcessViewer({
     origY: number;
     moved: boolean;
   } | null>(null);
-  const suppressClickRef = React.useRef<boolean>(false);
-  const svgRef = React.useRef<SVGSVGElement | null>(null);
+  const suppressClickRef = useRef<boolean>(false);
+  const svgRef = useRef<SVGSVGElement | null>(null);
 
-  const bpmnConfig: BpmnWidgetConfig = useMemo(() => {
-    const base = {
+  const rawSavedBpmnConfig: BpmnWidgetConfig = useMemo(
+    () => ({
       ...(visualSpec?.bpmn_config || {}),
       ...(vizConfig?.bpmn_config || {}),
       ...(styleConfig?.bpmn_config || {}),
-    };
+    }),
+    [visualSpec, vizConfig, styleConfig]
+  );
+
+  // Level 3 Monthly Usage Chart interactive selector state (initializes from saved widget config)
+  const [usageMode, setUsageMode] = useState<"date_column" | "month_column">(
+    rawSavedBpmnConfig.usage_mode === "month_column" ? "month_column" : "date_column"
+  );
+  const [usageDateCol, setUsageDateCol] = useState<string>(rawSavedBpmnConfig.usage_date_col || "");
+  const [usageMonthCol, setUsageMonthCol] = useState<string>(rawSavedBpmnConfig.usage_month_col || "");
+  const [usageYearCol, setUsageYearCol] = useState<string>(rawSavedBpmnConfig.usage_year_col || "");
+  const [usageCalendar, setUsageCalendar] = useState<"auto" | "jalali" | "gregorian">(
+    (rawSavedBpmnConfig.usage_calendar as any) || "auto"
+  );
+
+  const processes = bpmnAnalytics?.processes || [];
+  const activeProcess = bpmnAnalytics?.active_process || null;
+
+  // Determine active schematic for Level 2 from shared dataset bindings
+  const activeSchematic: BpmnProcessSchematicSummary | null = useMemo(() => {
+    const cleanProc = normalizeBpmnText(activeProcess || "");
+    if (cleanProc) {
+      const fromProc = processes.find((p) => normalizeBpmnText(p.process_name) === cleanProc)?.schematic;
+      if (fromProc) return fromProc;
+      const fromList = (bpmnAnalytics?.schematics || []).find(
+        (s) =>
+          normalizeBpmnText(s.source_process_name || "") === cleanProc ||
+          normalizeBpmnText(s.name || "") === cleanProc
+      );
+      if (fromList) return fromList;
+    }
+    if (processes.length === 1 && processes[0]?.schematic) {
+      return processes[0].schematic;
+    }
+    if ((bpmnAnalytics?.schematics || []).length === 1 && !activeProcess) {
+      return bpmnAnalytics!.schematics![0];
+    }
+    return null;
+  }, [activeProcess, processes, bpmnAnalytics?.schematics]);
+
+  // Effective merged config: respects saved/override field mappings AND shared schematic BPMN XML when active
+  const bpmnConfig: BpmnWidgetConfig = useMemo(() => {
+    const base: BpmnWidgetConfig = { ...rawSavedBpmnConfig };
+    if (
+      activeSchematic &&
+      activeSchematic.schematic_mode !== "image_overlay" &&
+      activeSchematic.bpmn_xml
+    ) {
+      base.bpmn_xml = activeSchematic.bpmn_xml;
+      delete base.nodes;
+      delete base.edges;
+    }
     for (const [k, v] of Object.entries(localFieldOverrides)) {
-      if (v) (base as any)[k] = v;
+      if (v === "__NONE__" || v === "" || v === null) {
+        (base as any)[k] = undefined;
+      } else if (v) {
+        (base as any)[k] = v;
+      }
     }
     return base;
-  }, [visualSpec, vizConfig, styleConfig, localFieldOverrides]);
+  }, [rawSavedBpmnConfig, activeSchematic, localFieldOverrides]);
 
   const [heatmapEnabled, setHeatmapEnabled] = useState<boolean>(
     bpmnConfig.heatmap_enabled ?? vizConfig.heatmap_enabled ?? true
@@ -294,6 +528,36 @@ export default function BpmnProcessViewer({
   const { graph: rawGraph, stepMap, minMetricValue, maxMetricValue, totalPendingRequests, overallAvgWaitHours, bottleneckStep, mapping } =
     analytics;
 
+  // Fetch authenticated blob URL whenever activeSchematic is image_overlay
+  useEffect(() => {
+    let active = true;
+    let objUrl = "";
+    if (!activeSchematic || activeSchematic.schematic_mode !== "image_overlay" || !activeSchematic.image_url) {
+      setOverlayImageBlobUrl("");
+      return;
+    }
+    const fetchUrl = activeSchematic.image_url.startsWith("/api/v1")
+      ? activeSchematic.image_url
+      : `/api/v1${activeSchematic.image_url}`;
+    const headers: Record<string, string> = {};
+    const tok = getStoredToken();
+    if (tok) headers["Authorization"] = `Bearer ${tok}`;
+    fetch(fetchUrl, { credentials: "include", headers })
+      .then((res) => (res.ok ? res.blob() : Promise.reject(new Error("Image load failed"))))
+      .then((blob) => {
+        if (!active) return;
+        objUrl = URL.createObjectURL(blob);
+        setOverlayImageBlobUrl(objUrl);
+      })
+      .catch(() => {
+        if (active) setOverlayImageBlobUrl("");
+      });
+    return () => {
+      active = false;
+      if (objUrl) URL.revokeObjectURL(objUrl);
+    };
+  }, [activeSchematic?.image_url, activeSchematic?.schematic_mode, activeSchematic?.updated_at]);
+
   // Hydrate saved drag-and-drop coordinates & active rule from backend payload
   useEffect(() => {
     if (bpmnAnalytics?.saved_layout?.node_positions) {
@@ -313,6 +577,44 @@ export default function BpmnProcessViewer({
     }
   }, [bpmnAnalytics?.saved_layout, bpmnAnalytics?.active_rule, bpmnAnalytics?.active_process]);
 
+  const availableCols = useMemo(
+    () => (bpmnAnalytics?.available_columns?.length ? bpmnAnalytics.available_columns : columns || []),
+    [bpmnAnalytics?.available_columns, columns]
+  );
+
+  const availableColsMeta = useMemo(() => {
+    const meta = bpmnAnalytics?.available_columns_meta;
+    if (meta && meta.length > 0) return meta;
+    return availableCols.map((c) => ({ field_name: c, display_name: c, data_type: "text" }));
+  }, [bpmnAnalytics?.available_columns_meta, availableCols]);
+
+  // Auto-seed Level 3 usage date/month column defaults once when columns become available
+  useEffect(() => {
+    if (!usageDateCol) {
+      const preferred =
+        rawSavedBpmnConfig.usage_date_col ||
+        bpmnAnalytics?.mapping?.entered_at_field ||
+        mapping.entered_at_field ||
+        availableCols.find((c) => /date|time|تاریخ|ورود|created|timestamp/i.test(c)) ||
+        "";
+      if (preferred) setUsageDateCol(preferred);
+    }
+    if (!usageMonthCol) {
+      const mPref =
+        rawSavedBpmnConfig.usage_month_col ||
+        availableCols.find((c) => /\bmonth\b|ماه/i.test(c)) ||
+        "";
+      if (mPref) setUsageMonthCol(mPref);
+    }
+    if (!usageYearCol) {
+      const yPref =
+        rawSavedBpmnConfig.usage_year_col ||
+        availableCols.find((c) => /\byear\b|سال/i.test(c)) ||
+        "";
+      if (yPref) setUsageYearCol(yPref);
+    }
+  }, [availableCols, bpmnAnalytics?.mapping?.entered_at_field, mapping.entered_at_field, rawSavedBpmnConfig]);
+
   const graph = useMemo(() => {
     if (!customPositions || Object.keys(customPositions).length === 0) return rawGraph;
     return {
@@ -324,9 +626,134 @@ export default function BpmnProcessViewer({
     };
   }, [rawGraph, customPositions]);
 
+  // Build normalized step lookup for image overlay regions
+  const stepMetricsByNormKey = useMemo(() => {
+    const m = new Map<string, BpmnStepMetrics>();
+    for (const st of Object.values(stepMap)) {
+      m.set(normalizeBpmnText(st.stepKey), st);
+      m.set(normalizeBpmnText(st.stepLabel), st);
+    }
+    for (const ss of bpmnAnalytics?.step_summary || []) {
+      const nk = normalizeBpmnText(ss.step_name);
+      if (!m.has(nk)) {
+        m.set(nk, {
+          stepKey: ss.step_name,
+          stepLabel: ss.step_name,
+          pendingCount: ss.pending_count,
+          completedCount: ss.completed_count,
+          unknownStatusCount: ss.unknown_status_count ?? 0,
+          totalCount: ss.total_count,
+          objectCount: ss.object_count ?? ss.total_count,
+          avgWaitHours: ss.avg_wait_hours,
+          medianWaitHours: ss.median_wait_hours ?? null,
+          p90WaitHours: ss.p90_wait_hours ?? null,
+          p95WaitHours: ss.p95_wait_hours ?? null,
+          minWaitHours: ss.min_wait_hours ?? 0,
+          maxWaitHours: ss.max_wait_hours,
+          sumWaitHours: ss.sum_wait_hours ?? null,
+          standardAvg: ss.standard_avg ?? null,
+          stdDevPct: ss.std_dev_pct ?? null,
+          slaHours: ss.sla_hours ?? null,
+          overdueCount: ss.overdue_count,
+          slaBreachPct: ss.sla_breach_pct ?? null,
+          reworkCount: ss.rework_count ?? 0,
+          reworkRate: ss.rework_rate ?? 0,
+          revisitCount: ss.revisit_count ?? 0,
+          backtrackCount: ss.backtrack_count ?? 0,
+          selfLoopCount: ss.self_loop_count ?? 0,
+          assigneeCount: ss.assignee_count ?? 0,
+          bottleneckScore: ss.bottleneck_score ?? 0,
+          bottleneckCategories: ss.bottleneck_categories,
+          flowSharePct: ss.flow_share_pct ?? 0,
+          matchedRule: ss.matched_rule,
+          severity: ss.severity,
+          heatRatio: ss.is_bottleneck ? 0.9 : Math.min(1, (ss.bottleneck_score ?? 25) / 100),
+          isBottleneck: Boolean(ss.is_bottleneck),
+          items: [],
+          pendingItems: [],
+          assignees: [],
+        });
+      }
+    }
+    return m;
+  }, [stepMap, bpmnAnalytics?.step_summary]);
+
+  const handleSaveWidgetMapping = async () => {
+    if (!widgetId || publicShareToken) return;
+    setSavingWidgetMapping(true);
+    setMappingSaveFeedback(null);
+    try {
+      const cfgMapping: BpmnWidgetConfig = { ...(mapping as BpmnWidgetConfig), ...(bpmnAnalytics?.mapping || {}) };
+      const payload: Record<string, any> = {
+        process_field: localFieldOverrides.process_field !== undefined ? localFieldOverrides.process_field : cfgMapping.process_field || null,
+        step_field: localFieldOverrides.step_field !== undefined ? localFieldOverrides.step_field : cfgMapping.step_field || null,
+        wait_field: localFieldOverrides.wait_field !== undefined ? localFieldOverrides.wait_field : cfgMapping.wait_field || null,
+        entered_at_field: localFieldOverrides.entered_at_field !== undefined ? localFieldOverrides.entered_at_field : cfgMapping.entered_at_field || null,
+        exited_at_field: localFieldOverrides.exited_at_field !== undefined ? localFieldOverrides.exited_at_field : cfgMapping.exited_at_field || null,
+        request_id_field: localFieldOverrides.request_id_field !== undefined ? localFieldOverrides.request_id_field : cfgMapping.request_id_field || null,
+        row_id_field: localFieldOverrides.row_id_field !== undefined ? localFieldOverrides.row_id_field : cfgMapping.row_id_field || null,
+        request_title_field: localFieldOverrides.request_title_field !== undefined ? localFieldOverrides.request_title_field : cfgMapping.request_title_field || null,
+        status_field: localFieldOverrides.status_field !== undefined ? localFieldOverrides.status_field : cfgMapping.status_field || null,
+        sla_field: localFieldOverrides.sla_field !== undefined ? localFieldOverrides.sla_field : cfgMapping.sla_field || null,
+        assignee_field: localFieldOverrides.assignee_field !== undefined ? localFieldOverrides.assignee_field : cfgMapping.assignee_field || null,
+        assignee_role_field: localFieldOverrides.assignee_role_field !== undefined ? localFieldOverrides.assignee_role_field : cfgMapping.assignee_role_field || null,
+        department_field: localFieldOverrides.department_field !== undefined ? localFieldOverrides.department_field : cfgMapping.department_field || null,
+        deputy_field: localFieldOverrides.deputy_field !== undefined ? localFieldOverrides.deputy_field : cfgMapping.deputy_field || null,
+        heatmap_enabled: heatmapEnabled,
+        heatmap_metric: heatmapMetric,
+        usage_mode: usageMode,
+        usage_date_col: usageDateCol || null,
+        usage_month_col: usageMonthCol || null,
+        usage_year_col: usageYearCol || null,
+        usage_calendar: usageCalendar,
+      };
+      // Convert explicit "__NONE__" sentinel cleanly to null
+      for (const k of Object.keys(payload)) {
+        if (payload[k] === "__NONE__" || payload[k] === "") payload[k] = null;
+      }
+
+      const res = await apiFetch<{ bpmn_config: Record<string, any> }>(`/dashboards/widgets/${widgetId}/bpmn-mapping`, {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      });
+      setMappingSaveFeedback({
+        type: "ok",
+        text: isFa ? "نگاشت ویجت به صورت دائمی ذخیره شد و پس از رفرش صفحه حفظ می‌ماند." : "Widget BPMN mapping saved permanently.",
+      });
+      showToast(isFa ? "نگاشت ویجت با موفقیت ذخیره شد" : "Widget mapping saved");
+      if (onBpmnMappingSaved) onBpmnMappingSaved(res.bpmn_config || payload);
+    } catch (err: any) {
+      const msg = err?.message || (isFa ? "خطا در ذخیره نگاشت ویجت" : "Failed to save widget mapping");
+      setMappingSaveFeedback({ type: "err", text: msg });
+      showToast(msg);
+    } finally {
+      setSavingWidgetMapping(false);
+    }
+  };
+
   const handleOpenInStudio = async () => {
     setOpeningStudio(true);
     try {
+      if (activeSchematic?.process_id && activeSchematic.schematic_mode !== "image_overlay" && datasetId) {
+        window.location.href = `/process-studio?processId=${encodeURIComponent(activeSchematic.process_id)}&datasetId=${encodeURIComponent(datasetId)}&processName=${encodeURIComponent(activeProcess || activeSchematic.source_process_name || "")}`;
+        return;
+      }
+      if (datasetId && (activeProcess || graph.processName)) {
+        const res = await apiFetch<{ process: { id: string } }>("/processes/bind-schematic", {
+          method: "POST",
+          body: JSON.stringify({
+            dataset_id: datasetId,
+            source_process_name: activeProcess || graph.processName,
+            process_name: activeProcess || graph.processName,
+            schematic_mode: "bpmn_xml",
+            bpmn_xml: bpmnConfig.bpmn_xml || undefined,
+          }),
+        });
+        if (res?.process?.id) {
+          window.location.href = `/process-studio?processId=${encodeURIComponent(res.process.id)}&datasetId=${encodeURIComponent(datasetId)}&processName=${encodeURIComponent(activeProcess || graph.processName)}`;
+          return;
+        }
+      }
       const res = await apiFetch<{ process: { id: string } }>("/processes/import-from-graph", {
         method: "POST",
         body: JSON.stringify({
@@ -398,7 +825,7 @@ export default function BpmnProcessViewer({
           return;
         }
       } catch {
-        // fallback to sampled rows if PI permission unavailable
+        // fallback to sampled rows
       } finally {
         setLoadingObjectPath(false);
       }
@@ -519,7 +946,7 @@ export default function BpmnProcessViewer({
           const j = await res.json();
           if (j?.detail) errDetail = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail);
         } catch {
-          // ignore parse error
+          // ignore
         }
         throw new Error(errDetail);
       }
@@ -540,23 +967,18 @@ export default function BpmnProcessViewer({
     }
   };
 
-  const availableCols = useMemo(
-    () => (bpmnAnalytics?.available_columns?.length ? bpmnAnalytics.available_columns : columns || []),
-    [bpmnAnalytics?.available_columns, columns]
-  );
-
   const filtersKey = useMemo(() => JSON.stringify(activeFilters || []), [activeFilters]);
   const crossFiltersKey = useMemo(() => JSON.stringify(crossFilters || []), [crossFilters]);
   const fieldOverridesKey = useMemo(() => JSON.stringify(localFieldOverrides || {}), [localFieldOverrides]);
 
-  // Fetch live SQL cartable drill-down when widgetId is available
+  // Fetch live SQL cartable + dual-mode step_monthly_usage drill-down
   useEffect(() => {
     if (!selectedStepKey || !widgetId) {
       setServerDrill(null);
       setDrillError(null);
       return;
     }
-    const stepMeta = stepMap[selectedStepKey];
+    const stepMeta = stepMetricsByNormKey.get(normalizeBpmnText(selectedStepKey)) || stepMap[selectedStepKey];
     const targetStepName = stepMeta?.stepKey || selectedStepKey;
     const cleanOverrides: Record<string, string> = {};
     for (const [k, v] of Object.entries(localFieldOverrides)) {
@@ -582,6 +1004,11 @@ export default function BpmnProcessViewer({
         active_filters: activeFilters,
         cross_filters: crossFilters,
         field_overrides: Object.keys(cleanOverrides).length > 0 ? cleanOverrides : null,
+        usage_mode: usageMode,
+        usage_date_col: usageDateCol || null,
+        usage_month_col: usageMonthCol || null,
+        usage_year_col: usageYearCol || null,
+        usage_calendar: usageCalendar,
       }),
     })
       .then((res) => {
@@ -598,7 +1025,7 @@ export default function BpmnProcessViewer({
         if (cancelled) return;
         const errMsg =
           err?.message ||
-          (isFa ? "خطا در بارگذاری جزئیات صفحه کارتابل" : "Failed to load cartable page");
+          (isFa ? "خطا در بارگذاری جزئیات گام" : "Failed to load step drill details");
         setDrillError(errMsg);
         if (drillOffset === 0) setServerDrill(null);
       })
@@ -622,6 +1049,11 @@ export default function BpmnProcessViewer({
     crossFiltersKey,
     fieldOverridesKey,
     drillRetryTick,
+    usageMode,
+    usageDateCol,
+    usageMonthCol,
+    usageYearCol,
+    usageCalendar,
   ]);
 
   const bounds = useMemo(() => {
@@ -644,10 +1076,14 @@ export default function BpmnProcessViewer({
     };
   }, [graph.nodes]);
 
-  const activeStepMetrics: BpmnStepMetrics | null = selectedStepKey ? stepMap[selectedStepKey] || null : null;
-  const hoveredStepMetrics: BpmnStepMetrics | null = hoveredStepId ? stepMap[hoveredStepId] || null : null;
+  const activeStepMetrics: BpmnStepMetrics | null = selectedStepKey
+    ? stepMap[selectedStepKey] || stepMetricsByNormKey.get(normalizeBpmnText(selectedStepKey)) || null
+    : null;
+  const hoveredStepMetrics: BpmnStepMetrics | null = hoveredStepId
+    ? stepMap[hoveredStepId] || stepMetricsByNormKey.get(normalizeBpmnText(hoveredStepId)) || null
+    : null;
 
-  const hasAnyData = (rows && rows.length > 0) || (bpmnAnalytics?.step_summary && bpmnAnalytics.step_summary.length > 0);
+  const hasAnyData = (rows && rows.length > 0) || (bpmnAnalytics?.step_summary && bpmnAnalytics.step_summary.length > 0) || processes.length > 0;
   if (!hasAnyData) {
     return (
       <div
@@ -661,6 +1097,44 @@ export default function BpmnProcessViewer({
       </div>
     );
   }
+
+  // Compute clamped element-local tooltip position inside canvasContainerRef
+  const computedCanvasTooltipPos = useMemo(() => {
+    if (!hoveredAnchor || !canvasContainerRef.current) return null;
+    const rect = canvasContainerRef.current.getBoundingClientRect();
+    const tooltipW = 278;
+    const tooltipH = 235;
+    const relX = hoveredAnchor.clientX - rect.left;
+    const relY = hoveredAnchor.clientY - rect.top;
+    // Prefer placing slightly to the right/bottom of cursor, clamped strictly inside the container bounds
+    let left = relX + 14;
+    if (left + tooltipW > rect.width - 8) {
+      left = Math.max(8, relX - tooltipW - 14);
+    }
+    left = Math.max(8, Math.min(left, Math.max(8, rect.width - tooltipW - 8)));
+    let top = relY - 20;
+    if (top + tooltipH > rect.height - 8) {
+      top = Math.max(8, rect.height - tooltipH - 8);
+    }
+    top = Math.max(8, top);
+    return { left, top };
+  }, [hoveredAnchor]);
+
+  const computedLevel1TooltipPos = useMemo(() => {
+    if (!hoveredProcessCard || !level1ContainerRef.current) return null;
+    const rect = level1ContainerRef.current.getBoundingClientRect();
+    const tooltipW = 260;
+    const tooltipH = 185;
+    const relX = hoveredProcessCard.x - rect.left;
+    const relY = hoveredProcessCard.y - rect.top;
+    let left = relX + 14;
+    if (left + tooltipW > rect.width - 8) left = Math.max(8, relX - tooltipW - 14);
+    left = Math.max(8, Math.min(left, Math.max(8, rect.width - tooltipW - 8)));
+    let top = relY + 10;
+    if (top + tooltipH > rect.height - 8) top = Math.max(8, rect.height - tooltipH - 8);
+    top = Math.max(8, top);
+    return { left, top };
+  }, [hoveredProcessCard]);
 
   const renderFieldMapperPanel = () => {
     if (!showMapper) return null;
@@ -681,46 +1155,80 @@ export default function BpmnProcessViewer({
     ];
     return (
       <div
-        className="p-2.5 rounded-lg border grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2 shrink-0"
+        className="p-2.5 rounded-lg border space-y-2 shrink-0"
         style={{ borderColor: activeThemeTokens.border, backgroundColor: activeThemeTokens.surface }}
       >
-        {fields.map((f) => {
-          const val = (localFieldOverrides[f.key] ?? (mapping as any)[f.key] ?? "") as string;
-          return (
-            <label key={f.key} className="block space-y-1 text-[10px]">
-              <span className="font-semibold block" style={{ color: activeThemeTokens.muted_text }}>
-                {isFa ? f.labelFa : f.labelEn}
-              </span>
-              <select
-                value={val}
-                onChange={(e) => {
-                  const nextVal = e.target.value || null;
-                  const next = { ...localFieldOverrides, [f.key]: nextVal };
-                  setLocalFieldOverrides(next);
-                  if (onFieldMappingOverride) onFieldMappingOverride(next);
-                }}
-                className="w-full px-2 py-1 rounded border text-[11px]"
-                style={{
-                  background: activeThemeTokens.card_bg,
-                  color: activeThemeTokens.text,
-                  borderColor: activeThemeTokens.border,
-                }}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="font-bold text-[11px]">
+            {isFa ? "نگاشت ستون‌های این ویجت (مستقل و قابل ذخیره دائمی)" : "Widget BPMN Column Mapping (Persistent)"}
+          </span>
+          <div className="flex items-center gap-1.5">
+            {mappingSaveFeedback && (
+              <span
+                className={`text-[10px] font-semibold ${
+                  mappingSaveFeedback.type === "ok" ? "text-emerald-600 dark:text-emerald-400" : "text-red-500"
+                }`}
               >
-                <option value="">{isFa ? "— خودکار / ندارد —" : "— Auto / None —"}</option>
-                {availableCols.map((c) => (
-                  <option key={c} value={c}>
-                    {c}
-                  </option>
-                ))}
-              </select>
-            </label>
-          );
-        })}
+                {mappingSaveFeedback.text}
+              </span>
+            )}
+            {widgetId && !publicShareToken && (
+              <button
+                type="button"
+                disabled={savingWidgetMapping}
+                onClick={handleSaveWidgetMapping}
+                className="px-2.5 py-1 rounded-md bg-emerald-600 text-white text-[10px] font-bold flex items-center gap-1 hover:bg-emerald-700 disabled:opacity-50"
+              >
+                {savingWidgetMapping ? <Loader2 className="w-3 h-3 animate-spin" /> : <Save className="w-3 h-3" />}
+                {isFa ? "ذخیره دائمی نگاشت این ویجت" : "Save Mapping Permanently"}
+              </button>
+            )}
+          </div>
+        </div>
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+          {fields.map((f) => {
+            const ov = localFieldOverrides[f.key];
+            const srvVal = (bpmnAnalytics?.mapping as any)?.[f.key];
+            const val = ov !== undefined ? (ov === "__NONE__" || ov === null ? "" : ov) : ((srvVal ?? (mapping as any)[f.key] ?? "") as string);
+            return (
+              <label key={f.key} className="block space-y-1 text-[10px]">
+                <span className="font-semibold block" style={{ color: activeThemeTokens.muted_text }}>
+                  {isFa ? f.labelFa : f.labelEn}
+                </span>
+                <select
+                  value={val}
+                  onChange={(e) => {
+                    const nextVal = e.target.value ? e.target.value : "__NONE__";
+                    const next = { ...localFieldOverrides, [f.key]: nextVal };
+                    setLocalFieldOverrides(next);
+                    setMappingSaveFeedback(null);
+                    if (onFieldMappingOverride) onFieldMappingOverride(next);
+                  }}
+                  className="w-full px-2 py-1 rounded border text-[11px]"
+                  style={{
+                    background: activeThemeTokens.card_bg,
+                    color: activeThemeTokens.text,
+                    borderColor: activeThemeTokens.border,
+                  }}
+                >
+                  <option value="">{isFa ? "— بدون نگاشت (حذف) —" : "— None / Clear —"}</option>
+                  {availableColsMeta.map((c) => (
+                    <option key={c.field_name} value={c.field_name}>
+                      {c.display_name !== c.field_name ? `${c.display_name} (${c.field_name})` : c.field_name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            );
+          })}
+        </div>
       </div>
     );
   };
 
-  // ---------------- DRILL-DOWN VIEW FOR SELECTED BPMN STEP ----------------
+  // ================================================================================
+  // LEVEL 3: STEP DETAILS + INTERACTIVE MONTHLY USAGE CHART (DATE / MONTH MODES)
+  // ================================================================================
   if (activeStepMetrics) {
     const serverAssignees: BpmnAssigneeSummary[] =
       serverDrill?.assignees?.map((sa) => ({
@@ -770,9 +1278,12 @@ export default function BpmnProcessViewer({
       overdueCount: serverDrill?.step_summary?.overdue_count ?? activeStepMetrics.overdueCount,
     };
 
+    const monthlySeries = serverDrill?.step_monthly_usage || [];
+    const monthlyMeta = serverDrill?.step_monthly_usage_meta;
+
     return (
-      <div dir={isFa ? "rtl" : "ltr"} className="h-full flex flex-col gap-2.5 overflow-hidden text-xs">
-        {/* Drill-Down Breadcrumb Header */}
+      <div dir={isFa ? "rtl" : "ltr"} className="h-full flex flex-col gap-2 overflow-y-auto text-xs pe-0.5">
+        {/* Level 3 Breadcrumb Header */}
         <div
           className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border shrink-0"
           style={{
@@ -795,17 +1306,38 @@ export default function BpmnProcessViewer({
               style={{ backgroundColor: activeThemeTokens.primary }}
             >
               <ArrowRight className={`w-3.5 h-3.5 ${isFa ? "" : "rotate-180"}`} />
-              {isFa ? "بازگشت به نمودار BPMN" : "Back to BPMN Map"}
+              {isFa ? "بازگشت به نقشه فرآیند" : "Back to Schematic"}
             </button>
-            <div className="flex items-center gap-1.5 font-semibold">
-              <span className="opacity-65">{graph.processName}</span>
-              <span className="opacity-50">/</span>
+            <div className="flex items-center gap-1.5 font-semibold text-[11px]">
+              {processes.length > 1 && onProcessSelect && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedStepKey(null);
+                      onProcessSelect("__ALL__");
+                    }}
+                    className="opacity-75 hover:underline"
+                  >
+                    {isFa ? "همه فرآیندها" : "All Processes"}
+                  </button>
+                  <span className="opacity-45">/</span>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() => setSelectedStepKey(null)}
+                className="opacity-75 hover:underline"
+              >
+                {activeProcess || graph.processName}
+              </button>
+              <span className="opacity-45">/</span>
               <span className="font-bold" style={{ color: activeThemeTokens.primary }}>
                 {activeStepMetrics.stepLabel}
               </span>
               {activeStepMetrics.isBottleneck && (
                 <span className="px-1.5 py-0.5 rounded bg-red-500/15 text-red-500 text-[10px] font-bold">
-                  {isFa ? "گلوگاه فرآیند" : "Bottleneck"}
+                  {isFa ? "گلوگاه" : "Bottleneck"}
                 </span>
               )}
               {drillLoading && <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-500" />}
@@ -832,7 +1364,7 @@ export default function BpmnProcessViewer({
                 style={{ borderColor: activeThemeTokens.border }}
               >
                 <SlidersHorizontal className="w-3 h-3" />
-                {isFa ? "تنظیم ستون کارتابل" : "Columns"}
+                {isFa ? "ستون‌ها" : "Columns"}
               </button>
             )}
             {onPointClick && (
@@ -841,10 +1373,9 @@ export default function BpmnProcessViewer({
                 onClick={() => onPointClick(mapping.step_field, activeStepMetrics.stepKey)}
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-semibold hover:bg-blue-500/10"
                 style={{ borderColor: activeThemeTokens.border }}
-                title={isFa ? "اعمال این گام به سایر نمودارهای داشبورد" : "Cross-filter other dashboard widgets by this step"}
               >
                 <Filter className="w-3 h-3" />
-                {isFa ? "فیلتر سایر ویجت‌ها" : "Cross-Filter Dashboard"}
+                {isFa ? "فیلتر داشبورد" : "Cross-Filter"}
               </button>
             )}
           </div>
@@ -852,7 +1383,7 @@ export default function BpmnProcessViewer({
 
         {renderFieldMapperPanel()}
 
-        {/* Summary KPI Strip for Selected Step */}
+        {/* Step KPI Summary Cards */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 shrink-0">
           <div className="p-2 rounded-lg border" style={{ borderColor: activeThemeTokens.border, backgroundColor: activeThemeTokens.surface }}>
             <div className="text-[10px]" style={{ color: activeThemeTokens.muted_text }}>
@@ -905,43 +1436,130 @@ export default function BpmnProcessViewer({
           </div>
         </div>
 
-        {/* Step Timeline Strip */}
-        {serverDrill?.timeline && serverDrill.timeline.length > 0 && (
-          <div className="p-2 rounded-lg border shrink-0 space-y-1" style={{ borderColor: activeThemeTokens.border, backgroundColor: activeThemeTokens.surface }}>
-            <div className="text-[10px] font-bold flex items-center justify-between" style={{ color: activeThemeTokens.muted_text }}>
-              <span>{isFa ? "خط زمانی و روند ماهانه ورود درخواست به این گام" : "Step Timeline"}</span>
-              <span>{serverDrill.timeline.length} {isFa ? "دوره" : "periods"}</span>
+        {/* Dedicated Monthly Usage Chart with Date Column (Jalali/Gregorian) vs Month Column (+ Year) Selector */}
+        <div className="p-2.5 rounded-lg border shrink-0 space-y-2" style={{ borderColor: activeThemeTokens.border, backgroundColor: activeThemeTokens.surface }}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-bold text-[11px] flex items-center gap-1.5">
+              <BarChart3 className="w-4 h-4 text-blue-500" />
+              <span>{isFa ? `نمودار روند ماهانه استفاده از گام «${activeStepMetrics.stepLabel}»` : `Monthly Step Usage: ${activeStepMetrics.stepLabel}`}</span>
+              {monthlyMeta?.detected_calendar && (
+                <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-600 dark:text-sky-300 text-[9px] font-semibold">
+                  {monthlyMeta.mode === "month_column"
+                    ? isFa ? "ستون ماه" : "Month Column"
+                    : monthlyMeta.detected_calendar === "jalali"
+                    ? isFa ? "تاریخ شمسی (Jalali)" : "Jalali"
+                    : isFa ? "تاریخ میلادی (Gregorian)" : "Gregorian"}
+                </span>
+              )}
             </div>
-            <div className="flex items-end gap-1.5 h-12 overflow-x-auto pb-0.5">
-              {(() => {
-                const maxCnt = Math.max(...serverDrill.timeline!.map((t) => t.total_count || 1), 1);
-                return serverDrill.timeline!.map((pt) => {
-                  const pct = Math.max(12, Math.round((pt.total_count / maxCnt) * 100));
-                  return (
-                    <div key={pt.period} className="flex flex-col items-center min-w-[44px] flex-1" title={`${pt.period}: ${pt.total_count} درخواست، میانگین ${pt.avg_wait_hours}h`}>
-                      <div className="w-full h-8 flex items-end justify-center">
-                        <div
-                          className="w-5 rounded-t"
-                          style={{
-                            height: `${pct}%`,
-                            backgroundColor: pt.overdue_count > 0 ? "#f97316" : activeThemeTokens.primary,
-                          }}
-                        />
-                      </div>
-                      <span className="text-[9px] font-mono opacity-75 truncate">{pt.period.slice(2)}</span>
-                    </div>
-                  );
-                });
-              })()}
+
+            {/* Dual-Mode Controls */}
+            <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+              <div className="flex rounded-md border overflow-hidden" style={{ borderColor: activeThemeTokens.border }}>
+                <button
+                  type="button"
+                  onClick={() => setUsageMode("date_column")}
+                  className="px-2 py-1 font-semibold flex items-center gap-1"
+                  style={{
+                    background: usageMode === "date_column" ? activeThemeTokens.primary : "transparent",
+                    color: usageMode === "date_column" ? "#fff" : activeThemeTokens.text,
+                  }}
+                >
+                  <Calendar className="w-3 h-3" />
+                  {isFa ? "از ستون تاریخ" : "Date Col"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setUsageMode("month_column")}
+                  className="px-2 py-1 font-semibold"
+                  style={{
+                    background: usageMode === "month_column" ? activeThemeTokens.primary : "transparent",
+                    color: usageMode === "month_column" ? "#fff" : activeThemeTokens.text,
+                  }}
+                >
+                  {isFa ? "از ستون ماه" : "Month Col"}
+                </button>
+              </div>
+
+              {usageMode === "date_column" ? (
+                <>
+                  <select
+                    value={usageDateCol}
+                    onChange={(e) => setUsageDateCol(e.target.value)}
+                    className="px-2 py-1 rounded border bg-transparent"
+                    style={{ borderColor: activeThemeTokens.border }}
+                    title={isFa ? "انتخاب ستون تاریخ" : "Select Date Column"}
+                  >
+                    <option value="">{isFa ? "— ستون تاریخ —" : "— Date Column —"}</option>
+                    {availableColsMeta.map((c) => (
+                      <option key={c.field_name} value={c.field_name}>
+                        {c.display_name !== c.field_name ? `${c.display_name} (${c.field_name})` : c.field_name}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={usageCalendar}
+                    onChange={(e) => setUsageCalendar(e.target.value as any)}
+                    className="px-2 py-1 rounded border bg-transparent"
+                    style={{ borderColor: activeThemeTokens.border }}
+                  >
+                    <option value="auto">{isFa ? "تقویم: تشخیص خودکار" : "Cal: Auto"}</option>
+                    <option value="jalali">{isFa ? "شمسی (Jalali)" : "Jalali"}</option>
+                    <option value="gregorian">{isFa ? "میلادی (Gregorian)" : "Gregorian"}</option>
+                  </select>
+                </>
+              ) : (
+                <>
+                  <select
+                    value={usageMonthCol}
+                    onChange={(e) => setUsageMonthCol(e.target.value)}
+                    className="px-2 py-1 rounded border bg-transparent"
+                    style={{ borderColor: activeThemeTokens.border }}
+                    title={isFa ? "انتخاب ستون ماه" : "Select Month Column"}
+                  >
+                    <option value="">{isFa ? "— ستون ماه —" : "— Month Column —"}</option>
+                    {availableColsMeta.map((c) => (
+                      <option key={c.field_name} value={c.field_name}>
+                        {c.display_name !== c.field_name ? `${c.display_name} (${c.field_name})` : c.field_name}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={usageYearCol}
+                    onChange={(e) => setUsageYearCol(e.target.value)}
+                    className="px-2 py-1 rounded border bg-transparent"
+                    style={{ borderColor: activeThemeTokens.border }}
+                    title={isFa ? "ستون سال (اختیاری)" : "Year Column (optional)"}
+                  >
+                    <option value="">{isFa ? "— سال (اختیاری) —" : "— Year (optional) —"}</option>
+                    {availableColsMeta.map((c) => (
+                      <option key={c.field_name} value={c.field_name}>
+                        {c.display_name !== c.field_name ? `${c.display_name} (${c.field_name})` : c.field_name}
+                      </option>
+                    ))}
+                  </select>
+                </>
+              )}
             </div>
           </div>
-        )}
 
-        {/* Assignees Breakdown + Detailed Pending Requests Table */}
-        <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-2.5 overflow-hidden">
-          {/* Left/Top: People Whose Cartable Holds Requests */}
+          {monthlySeries.length > 0 ? (
+            <StepMonthlyUsageChart data={monthlySeries} isFa={isFa} isDark={isDark} tokens={activeThemeTokens} />
+          ) : (
+            <div className="py-5 text-center text-[11px] opacity-75">
+              {drillLoading
+                ? isFa ? "در حال محاسبه نمودار ماهانه از روی SQL..." : "Loading monthly chart..."
+                : isFa
+                ? "مقادیر معتبر تاریخ/ماه در ستون انتخاب‌شده یافت نشد. از بالای کادر، ستون تاریخ یا ستون ماه مناسب را انتخاب کنید."
+                : "No valid date/month values found in selected column. Choose another Date or Month column above."}
+            </div>
+          )}
+        </div>
+
+        {/* Assignees Breakdown + Detailed Requests Table */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-2.5 min-h-[260px]">
           <div
-            className="lg:col-span-5 rounded-lg border p-2.5 flex flex-col min-h-0"
+            className="lg:col-span-5 rounded-lg border p-2.5 flex flex-col max-h-[340px]"
             style={{ borderColor: activeThemeTokens.border, backgroundColor: activeThemeTokens.surface }}
           >
             <div className="flex items-center justify-between mb-2 shrink-0">
@@ -1000,7 +1618,7 @@ export default function BpmnProcessViewer({
                         {(asgn.pendingCount > 0 ? asgn.pendingCount : asgn.totalCount).toLocaleString(isFa ? "fa-IR" : "en-US")}{" "}
                         {isFa ? "درخواست" : "req"}
                       </div>
-                      <div className={`text-[10px] font-semibold ${asgn.avgWaitHours > effSummary.slaHours ? "text-red-500" : "text-amber-500"}`}>
+                      <div className={`text-[10px] font-semibold ${asgn.avgWaitHours > (effSummary.slaHours ?? Infinity) ? "text-red-500" : "text-amber-500"}`}>
                         {isFa ? `میانگین ${asgn.avgWaitHours} س` : `Avg ${asgn.avgWaitHours}h`}
                       </div>
                     </div>
@@ -1010,15 +1628,14 @@ export default function BpmnProcessViewer({
             </div>
           </div>
 
-          {/* Right/Bottom: Request-by-Request Wait Time List in Cartable */}
           <div
-            className="lg:col-span-7 rounded-lg border p-2.5 flex flex-col min-h-0"
+            className="lg:col-span-7 rounded-lg border p-2.5 flex flex-col max-h-[340px]"
             style={{ borderColor: activeThemeTokens.border, backgroundColor: activeThemeTokens.surface }}
           >
             <div className="flex flex-wrap items-center justify-between gap-1.5 mb-2 shrink-0">
               <div className="font-bold text-[11px] flex items-center gap-1.5">
                 <Clock className="w-3.5 h-3.5 text-amber-500" />
-                {isFa ? "جزئیات درخواست‌ها و زمان انتظار در کارتابل" : "Pending Requests & Cartable Wait Time"}
+                {isFa ? "جزئیات درخواست‌ها و زمان انتظار" : "Pending Requests & Wait Time"}
               </div>
               <div className="flex items-center gap-1.5">
                 {effSummary.completedCount > 0 && (
@@ -1077,7 +1694,6 @@ export default function BpmnProcessViewer({
                                 handleHighlightObjectPath(it.requestId);
                               }}
                               className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-600 dark:text-cyan-400 text-[9px] font-semibold hover:bg-cyan-500/25"
-                              title={isFa ? "نمایش مسیر همین پرونده روی نقشه BPMN" : "Highlight this object path on BPMN"}
                             >
                               {isFa ? "مسیر" : "Path"}
                             </button>
@@ -1185,81 +1801,262 @@ export default function BpmnProcessViewer({
     );
   }
 
-  // ---------------- MAIN BPMN DIAGRAM + HEATMAP VIEW ----------------
-  const processes = bpmnAnalytics?.processes || [];
-  const activeProcess = bpmnAnalytics?.active_process || null;
+  // ================================================================================
+  // LEVEL 1: ALL PROCESSES OVERVIEW (MULTI-PROCESS OR USER-REQUESTED OVERVIEW)
+  // ================================================================================
+  const showLevel1Overview =
+    forceOverviewLevel || (processes.length > 1 && !activeProcess);
 
-  return (
-    <div dir={isFa ? "rtl" : "ltr"} className="h-full flex flex-col gap-2 overflow-hidden text-xs">
-      {/* Multi-Process Switcher Bar when organization dataset has multiple processes */}
-      {processes.length > 0 && (
-        <div
-          className="flex flex-wrap items-center gap-1.5 px-2.5 py-1.5 rounded-lg border shrink-0 overflow-x-auto"
-          style={{ borderColor: activeThemeTokens.border, backgroundColor: activeThemeTokens.surface }}
-        >
-          <span className="text-[10px] font-bold flex items-center gap-1 shrink-0" style={{ color: activeThemeTokens.muted_text }}>
-            <GitBranch className="w-3.5 h-3.5 text-blue-500" />
-            {isFa ? `فرآیندهای سازمان (${processes.length}):` : `Processes (${processes.length}):`}
-          </span>
-          {onProcessSelect && (
-            <button
-              type="button"
-              onClick={() => onProcessSelect("__ALL__")}
-              className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border transition shrink-0 ${
-                !activeProcess ? "text-white" : "hover:bg-blue-500/10"
-              }`}
-              style={!activeProcess ? { backgroundColor: activeThemeTokens.primary, borderColor: activeThemeTokens.primary } : { borderColor: activeThemeTokens.border }}
-            >
-              {isFa ? "همه فرآیندها" : "All Processes"}
-            </button>
-          )}
-          {processes.slice(0, 12).map((pr) => {
-            const isSel = activeProcess === pr.process_name;
+  if (showLevel1Overview) {
+    return (
+      <div
+        ref={level1ContainerRef}
+        dir={isFa ? "rtl" : "ltr"}
+        className="h-full flex flex-col gap-2.5 overflow-hidden text-xs relative"
+      >
+        {/* Level 1 Header */}
+        <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-bold text-[12px] flex items-center gap-1.5">
+              <Layers className="w-4 h-4 text-blue-500" />
+              {isFa
+                ? `سطح ۱ — نمای کلی فرآیندهای سازمان (${processes.length.toLocaleString("fa-IR")} فرآیند)`
+                : `Level 1 — All Processes Overview (${processes.length})`}
+            </span>
+            {bpmnAnalytics && bpmnAnalytics.total_source_rows > 0 && (
+              <span className="px-2 py-0.5 rounded-md border text-[10px] font-semibold flex items-center gap-1 text-emerald-600 dark:text-emerald-400 border-emerald-500/30 bg-emerald-500/10">
+                <Database className="w-3 h-3" />
+                {bpmnAnalytics.active_source_rows.toLocaleString(isFa ? "fa-IR" : "en-US")} {isFa ? "رویداد (SQL)" : "events"}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5">
+            {availableCols.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowMapper((s) => !s)}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-semibold ${
+                  showMapper ? "bg-blue-500/15 border-blue-500/50 text-blue-500" : ""
+                }`}
+                style={showMapper ? undefined : { borderColor: activeThemeTokens.border }}
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                {isFa ? "ستون‌ها" : "Columns"}
+              </button>
+            )}
+            {forceOverviewLevel && (
+              <button
+                type="button"
+                onClick={() => setForceOverviewLevel(false)}
+                className="px-2.5 py-1 rounded-md text-white text-[11px] font-semibold"
+                style={{ backgroundColor: activeThemeTokens.primary }}
+              >
+                {isFa ? "بازگشت به نقشه فرآیند" : "Back to Map"}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {renderFieldMapperPanel()}
+
+        {/* Process Cards Grid */}
+        <div className="flex-1 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2.5 pe-0.5 content-start">
+          {processes.map((pr) => {
+            const sch = pr.schematic;
+            const schBadge = !sch
+              ? { label: isFa ? "نقشه خودکار" : "Auto Map", cls: "bg-slate-500/15 text-slate-600 dark:text-slate-300" }
+              : sch.schematic_mode === "image_overlay"
+              ? { label: isFa ? "تصویر تعاملی" : "Image Map", cls: "bg-violet-500/15 text-violet-600 dark:text-violet-300" }
+              : sch.schematic_mode === "xml_imported"
+              ? { label: isFa ? "XML تبدیل‌شده" : "XML BPMN", cls: "bg-sky-500/15 text-sky-600 dark:text-sky-300" }
+              : { label: isFa ? "مدل استودیو" : "Studio BPMN", cls: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-300" };
+
             return (
               <button
                 key={pr.process_name}
                 type="button"
-                onClick={() => onProcessSelect && onProcessSelect(pr.process_name)}
-                className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border transition shrink-0 ${
-                  isSel ? "text-white" : "hover:bg-blue-500/10"
-                }`}
-                style={isSel ? { backgroundColor: activeThemeTokens.primary, borderColor: activeThemeTokens.primary } : { borderColor: activeThemeTokens.border }}
-                title={`${pr.process_name} (${pr.total_count} رکورد، ${pr.step_count} گام)`}
+                onMouseEnter={(e) => setHoveredProcessCard({ proc: pr, x: e.clientX, y: e.clientY })}
+                onMouseMove={(e) => setHoveredProcessCard({ proc: pr, x: e.clientX, y: e.clientY })}
+                onMouseLeave={() => setHoveredProcessCard((cur) => (cur?.proc.process_name === pr.process_name ? null : cur))}
+                onClick={() => {
+                  setHoveredProcessCard(null);
+                  setForceOverviewLevel(false);
+                  if (onProcessSelect) onProcessSelect(pr.process_name);
+                }}
+                className="text-start p-3 rounded-xl border transition hover:border-blue-500 hover:shadow-md flex flex-col justify-between gap-2.5"
+                style={{
+                  borderColor: activeThemeTokens.border,
+                  backgroundColor: activeThemeTokens.surface,
+                }}
               >
-                {pr.process_name} <span className="opacity-75">({pr.total_count.toLocaleString(isFa ? "fa-IR" : "en-US")})</span>
+                <div className="flex items-start justify-between gap-2">
+                  <div className="font-bold text-sm leading-snug line-clamp-2">{pr.process_name}</div>
+                  <span className={`px-2 py-0.5 rounded-full text-[9px] font-bold shrink-0 ${schBadge.cls}`}>
+                    {schBadge.label}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-3 gap-1.5 text-[10px]">
+                  <div className="p-1.5 rounded bg-slate-500/10">
+                    <div className="opacity-70">{isFa ? "پرونده / رویداد" : "Cases / Events"}</div>
+                    <div className="font-bold text-xs mt-0.5">
+                      {(pr.object_count ?? pr.total_count).toLocaleString(isFa ? "fa-IR" : "en-US")} / {pr.total_count.toLocaleString(isFa ? "fa-IR" : "en-US")}
+                    </div>
+                  </div>
+                  <div className="p-1.5 rounded bg-amber-500/10 text-amber-600 dark:text-amber-300">
+                    <div className="opacity-80">{isFa ? "میانگین انتظار" : "Avg Wait"}</div>
+                    <div className="font-bold text-xs mt-0.5">{pr.avg_wait_hours} {isFa ? "س" : "h"}</div>
+                  </div>
+                  <div className="p-1.5 rounded bg-blue-500/10 text-blue-600 dark:text-blue-300">
+                    <div className="opacity-80">{isFa ? "گام / درگردش" : "Steps / Active"}</div>
+                    <div className="font-bold text-xs mt-0.5">
+                      {pr.step_count} · {pr.pending_count.toLocaleString(isFa ? "fa-IR" : "en-US")}
+                    </div>
+                  </div>
+                </div>
+
+                {pr.steps_preview && pr.steps_preview.length > 0 && (
+                  <div className="flex flex-wrap gap-1">
+                    {pr.steps_preview.slice(0, 4).map((sp) => (
+                      <span
+                        key={sp.step_name}
+                        className="px-1.5 py-0.5 rounded border text-[9px] truncate max-w-[140px]"
+                        style={{ borderColor: activeThemeTokens.border }}
+                      >
+                        {sp.step_name} ({sp.avg_wait_hours}h)
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between text-[10px] pt-1 border-t" style={{ borderColor: activeThemeTokens.border }}>
+                  <span style={{ color: activeThemeTokens.muted_text }}>
+                    {pr.sla_breach_pct != null ? `SLA نقض: ${pr.sla_breach_pct}%` : `دوباره‌کاری: ${pr.rework_rate_pct ?? 0}%`}
+                  </span>
+                  <span className="font-bold text-blue-500">
+                    {isFa ? "مشاهده نقشه فرآیند ←" : "Open Schematic →"}
+                  </span>
+                </div>
               </button>
             );
           })}
-          {processes.length > 12 && onProcessSelect && (
-            <select
-              value={activeProcess || "__ALL__"}
-              onChange={(e) => onProcessSelect(e.target.value)}
-              className="px-2 py-0.5 rounded border text-[10px]"
-              style={{
-                background: activeThemeTokens.card_bg,
-                color: activeThemeTokens.text,
-                borderColor: activeThemeTokens.border,
+        </div>
+
+        {/* Viewport-clamped local hover tooltip for Level 1 process card */}
+        {hoveredProcessCard && computedLevel1TooltipPos && (
+          <div
+            className="absolute z-20 p-2.5 rounded-xl border shadow-xl text-[11px] w-[260px] pointer-events-none"
+            style={{
+              left: `${computedLevel1TooltipPos.left}px`,
+              top: `${computedLevel1TooltipPos.top}px`,
+              backgroundColor: activeThemeTokens.card_bg,
+              borderColor: activeThemeTokens.border,
+              color: activeThemeTokens.text,
+            }}
+          >
+            <div className="font-bold border-b pb-1 mb-1.5 truncate" style={{ borderColor: activeThemeTokens.border }}>
+              {hoveredProcessCard.proc.process_name}
+            </div>
+            <div className="grid grid-cols-2 gap-1 text-[10px]">
+              <div>{isFa ? "کل پرونده:" : "Objects:"} <b>{(hoveredProcessCard.proc.object_count ?? hoveredProcessCard.proc.total_count).toLocaleString(isFa ? "fa-IR" : "en-US")}</b></div>
+              <div>{isFa ? "مانده درگردش:" : "Pending:"} <b>{hoveredProcessCard.proc.pending_count.toLocaleString(isFa ? "fa-IR" : "en-US")}</b></div>
+              <div>{isFa ? "میانگین انتظار:" : "Avg Wait:"} <b>{hoveredProcessCard.proc.avg_wait_hours}h</b></div>
+              <div>{isFa ? "حداکثر انتظار:" : "Max Wait:"} <b>{hoveredProcessCard.proc.max_wait_hours ?? "—"}h</b></div>
+              <div>{isFa ? "نرخ دوباره‌کاری:" : "Rework:"} <b>{hoveredProcessCard.proc.rework_rate_pct ?? 0}%</b></div>
+              <div>{isFa ? "نقض SLA:" : "SLA Breach:"} <b>{hoveredProcessCard.proc.sla_breach_pct != null ? `${hoveredProcessCard.proc.sla_breach_pct}%` : "—"}</b></div>
+            </div>
+            <div className="mt-1.5 pt-1 border-t text-[10px] text-blue-500 font-semibold" style={{ borderColor: activeThemeTokens.border }}>
+              {isFa ? "برای ورود به سطح ۲ (نقشه شماتیک این فرآیند) کلیک کنید" : "Click to inspect process schematic (Level 2)"}
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // ================================================================================
+  // LEVEL 2: PROCESS SCHEMATIC (BPMN XML / AUTO-DISCOVERED OR PRESERVED IMAGE OVERLAY)
+  // ================================================================================
+  const isImageOverlayMode = Boolean(
+    activeSchematic && activeSchematic.schematic_mode === "image_overlay" && activeSchematic.image_url
+  );
+  const imageRegions: BpmnProcessSchematicRegion[] = activeSchematic?.image_regions || [];
+
+  return (
+    <div dir={isFa ? "rtl" : "ltr"} className="h-full flex flex-col gap-2 overflow-hidden text-xs">
+      {/* Level 2 Breadcrumb + Process Switcher Strip */}
+      <div
+        className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border shrink-0"
+        style={{ borderColor: activeThemeTokens.border, backgroundColor: activeThemeTokens.surface }}
+      >
+        <div className="flex flex-wrap items-center gap-1.5">
+          {processes.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setForceOverviewLevel(processes.length === 1);
+                if (processes.length > 1 && onProcessSelect) onProcessSelect("__ALL__");
               }}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold text-white"
+              style={{ backgroundColor: activeThemeTokens.primary }}
             >
-              <option value="__ALL__">{isFa ? "همه فرآیندها..." : "All Processes..."}</option>
-              {processes.map((pr) => (
-                <option key={pr.process_name} value={pr.process_name}>
-                  {pr.process_name} ({pr.total_count})
-                </option>
-              ))}
-            </select>
+              <ArrowRight className={`w-3 h-3 ${isFa ? "" : "rotate-180"}`} />
+              {isFa ? "همه فرآیندها (سطح ۱)" : "All Processes"}
+            </button>
+          )}
+          <span className="font-bold text-[11px] flex items-center gap-1">
+            <GitBranch className="w-3.5 h-3.5 text-blue-500" />
+            {activeProcess || graph.processName}
+          </span>
+          {activeSchematic ? (
+            <span className="px-2 py-0.5 rounded-full text-[9px] font-bold bg-emerald-500/15 text-emerald-600 dark:text-emerald-300">
+              {activeSchematic.schematic_mode === "image_overlay"
+                ? isFa ? `تصویر اصلی BPMN (v${activeSchematic.active_version_number || 1})` : `Image Overlay v${activeSchematic.active_version_number || 1}`
+                : activeSchematic.schematic_mode === "xml_imported"
+                ? isFa ? `XML تبدیل‌شده به BPMN (v${activeSchematic.active_version_number || 1})` : `Imported XML v${activeSchematic.active_version_number || 1}`
+                : isFa ? `مدل رسمی استودیو (v${activeSchematic.active_version_number || 1})` : `Studio BPMN v${activeSchematic.active_version_number || 1}`}
+            </span>
+          ) : (
+            <span className="px-2 py-0.5 rounded-full text-[9px] font-bold bg-slate-500/15 opacity-80">
+              {isFa ? "نقشه خودکار از داده‌ها" : "Auto-Discovered Flow"}
+            </span>
           )}
         </div>
-      )}
 
-      {/* Top Interactive Controls & Summary Strip */}
+        {processes.length > 1 && onProcessSelect && (
+          <div className="flex items-center gap-1 overflow-x-auto max-w-full">
+            {processes.slice(0, 8).map((pr) => {
+              const isSel = normalizeBpmnText(activeProcess || "") === normalizeBpmnText(pr.process_name);
+              return (
+                <button
+                  key={pr.process_name}
+                  type="button"
+                  onClick={() => {
+                    setForceOverviewLevel(false);
+                    onProcessSelect(pr.process_name);
+                  }}
+                  className={`px-2 py-0.5 rounded text-[10px] font-semibold border shrink-0 ${
+                    isSel ? "text-white" : "hover:bg-blue-500/10"
+                  }`}
+                  style={
+                    isSel
+                      ? { backgroundColor: activeThemeTokens.primary, borderColor: activeThemeTokens.primary }
+                      : { borderColor: activeThemeTokens.border }
+                  }
+                >
+                  {pr.process_name}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Top Interactive Controls & KPI Summary Strip */}
       <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
           {bpmnAnalytics && bpmnAnalytics.total_source_rows > 0 && (
-            <span
-              className="px-2 py-1 rounded-md border font-semibold flex items-center gap-1 text-emerald-600 dark:text-emerald-400 border-emerald-500/30 bg-emerald-500/10"
-              title={isFa ? "تحلیل ۱۰۰٪ رکوردها مستقیماً در موتور SQL" : "100% of rows analyzed in DuckDB SQL"}
-            >
+            <span className="px-2 py-1 rounded-md border font-semibold flex items-center gap-1 text-emerald-600 dark:text-emerald-400 border-emerald-500/30 bg-emerald-500/10">
               <Database className="w-3.5 h-3.5" />
               {isFa
                 ? `${bpmnAnalytics.active_source_rows.toLocaleString("fa-IR")} از ${bpmnAnalytics.total_source_rows.toLocaleString("fa-IR")} رکورد (SQL)`
@@ -1288,7 +2085,6 @@ export default function BpmnProcessViewer({
                 setDrillOffset(0);
               }}
               className="px-2 py-1 rounded-md border border-red-500/40 bg-red-500/10 text-red-500 font-bold flex items-center gap-1 hover:bg-red-500/20"
-              title={isFa ? "کلیک برای مشاهده کارتابل گلوگاه" : "Click to inspect bottleneck cartable"}
             >
               <AlertTriangle className="w-3.5 h-3.5" />
               {isFa
@@ -1298,7 +2094,6 @@ export default function BpmnProcessViewer({
           )}
         </div>
 
-        {/* Column Mapper + Heatmap Toggle + Metric + Zoom */}
         <div className="flex flex-wrap items-center gap-1.5">
           {availableCols.length > 0 && (
             <button
@@ -1308,7 +2103,6 @@ export default function BpmnProcessViewer({
                 showMapper ? "bg-blue-500/15 border-blue-500/50 text-blue-500" : ""
               }`}
               style={showMapper ? undefined : { borderColor: activeThemeTokens.border }}
-              title={isFa ? "تنظیم ستون‌های فرآیند، گام و نام فرد در کارتابل" : "Map Process/Step/Assignee columns"}
             >
               <SlidersHorizontal className="w-3.5 h-3.5" />
               {isFa ? "ستون‌ها" : "Columns"}
@@ -1349,36 +2143,37 @@ export default function BpmnProcessViewer({
             </select>
           )}
 
-          {/* Object ID Path Highlighting */}
-          <div className="flex items-center gap-1">
-            <input
-              value={highlightedObjectId}
-              onChange={(e) => {
-                setHighlightedObjectId(e.target.value);
-                if (!e.target.value.trim()) setHighlightedPathSteps([]);
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") handleHighlightObjectPath(highlightedObjectId);
-              }}
-              placeholder={isFa ? "ردیابی object_id..." : "Trace object_id..."}
-              className="px-2 py-1 rounded-md border text-[11px] bg-transparent w-28"
-              style={{ borderColor: activeThemeTokens.border }}
-            />
-            {highlightedObjectId && (
-              <button
-                type="button"
-                disabled={loadingObjectPath}
-                onClick={() =>
-                  highlightedPathSteps.length > 0
-                    ? (setHighlightedObjectId(""), setHighlightedPathSteps([]))
-                    : handleHighlightObjectPath(highlightedObjectId)
-                }
-                className="px-2 py-1 rounded-md border border-cyan-500/40 bg-cyan-500/10 text-cyan-600 dark:text-cyan-400 text-[10px] font-semibold"
-              >
-                {loadingObjectPath ? "..." : highlightedPathSteps.length > 0 ? (isFa ? "پاک" : "Clear") : (isFa ? "مسیر" : "Trace")}
-              </button>
-            )}
-          </div>
+          {!isImageOverlayMode && (
+            <div className="flex items-center gap-1">
+              <input
+                value={highlightedObjectId}
+                onChange={(e) => {
+                  setHighlightedObjectId(e.target.value);
+                  if (!e.target.value.trim()) setHighlightedPathSteps([]);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") handleHighlightObjectPath(highlightedObjectId);
+                }}
+                placeholder={isFa ? "ردیابی object_id..." : "Trace object_id..."}
+                className="px-2 py-1 rounded-md border text-[11px] bg-transparent w-28"
+                style={{ borderColor: activeThemeTokens.border }}
+              />
+              {highlightedObjectId && (
+                <button
+                  type="button"
+                  disabled={loadingObjectPath}
+                  onClick={() =>
+                    highlightedPathSteps.length > 0
+                      ? (setHighlightedObjectId(""), setHighlightedPathSteps([]))
+                      : handleHighlightObjectPath(highlightedObjectId)
+                  }
+                  className="px-2 py-1 rounded-md border border-cyan-500/40 bg-cyan-500/10 text-cyan-600 dark:text-cyan-400 text-[10px] font-semibold"
+                >
+                  {loadingObjectPath ? "..." : highlightedPathSteps.length > 0 ? (isFa ? "پاک" : "Clear") : (isFa ? "مسیر" : "Trace")}
+                </button>
+              )}
+            </div>
+          )}
 
           {!publicShareToken && (
             <button
@@ -1386,14 +2181,17 @@ export default function BpmnProcessViewer({
               disabled={openingStudio}
               onClick={handleOpenInStudio}
               className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-blue-500/40 text-blue-600 dark:text-blue-400 text-[11px] font-semibold hover:bg-blue-500/10 disabled:opacity-50"
-              title={isFa ? "ساخت/تکمیل مدل رسمی BPMN 2.0 از همین جریان در استودیو" : "Open & edit this process in BPMN Studio"}
             >
-              <GitBranch className="w-3.5 h-3.5" />
-              {openingStudio ? "..." : isFa ? "ویرایش در استودیو BPMN" : "Open in BPMN Studio"}
+              <PenTool className="w-3.5 h-3.5" />
+              {openingStudio
+                ? "..."
+                : isImageOverlayMode
+                ? isFa ? "ویرایش نواحی در استودیو" : "Edit Hotspots"
+                : isFa ? "ویرایش در استودیو BPMN" : "Open in Studio"}
             </button>
           )}
 
-          {datasetId && !publicShareToken && (
+          {datasetId && !publicShareToken && !isImageOverlayMode && (
             <>
               <button
                 type="button"
@@ -1414,7 +2212,6 @@ export default function BpmnProcessViewer({
                   dragMode ? "bg-emerald-500/15 border-emerald-500/50 text-emerald-500" : ""
                 }`}
                 style={dragMode ? undefined : { borderColor: activeThemeTokens.border }}
-                title={isFa ? "جابه‌جایی و چیدمان دستی گام‌ها روی نمودار" : "Drag & drop BPMN steps"}
               >
                 <Move className="w-3.5 h-3.5" />
                 {isFa ? (dragMode ? "چیدمان فعال" : "جابه‌جایی گام") : "Drag Nodes"}
@@ -1426,7 +2223,6 @@ export default function BpmnProcessViewer({
                   onClick={handleUndoLayout}
                   className="inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-semibold hover:bg-amber-500/10"
                   style={{ borderColor: activeThemeTokens.border }}
-                  title={isFa ? "واگرد آخرین تغییر چیدمان" : "Undo layout move"}
                 >
                   <Undo2 className="w-3 h-3" />
                   {isFa ? "واگرد" : "Undo"}
@@ -1434,20 +2230,15 @@ export default function BpmnProcessViewer({
               )}
 
               {layoutDirty && (
-                <>
-                  <span className="px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-600 dark:text-amber-300 text-[10px] font-bold">
-                    {isFa ? "تغییرات ذخیره نشده" : "Unsaved changes"}
-                  </span>
-                  <button
-                    type="button"
-                    disabled={savingLayout}
-                    onClick={() => handleSaveLayout(false)}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-600 text-white text-[11px] font-semibold hover:bg-emerald-700 disabled:opacity-50"
-                  >
-                    <Save className="w-3 h-3" />
-                    {isFa ? "ذخیره چیدمان" : "Save Layout"}
-                  </button>
-                </>
+                <button
+                  type="button"
+                  disabled={savingLayout}
+                  onClick={() => handleSaveLayout(false)}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-600 text-white text-[11px] font-semibold hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  <Save className="w-3 h-3" />
+                  {isFa ? "ذخیره چیدمان" : "Save Layout"}
+                </button>
               )}
 
               {Object.keys(customPositions).length > 0 && (
@@ -1457,7 +2248,6 @@ export default function BpmnProcessViewer({
                   onClick={() => handleSaveLayout(true)}
                   className="inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-semibold hover:bg-red-500/10"
                   style={{ borderColor: activeThemeTokens.border }}
-                  title={isFa ? "بازنشانی به چیدمان خودکار" : "Reset auto layout"}
                 >
                   <RotateCcw className="w-3 h-3" />
                 </button>
@@ -1472,7 +2262,7 @@ export default function BpmnProcessViewer({
             <button type="button" onClick={() => setZoom(1)} className="px-1.5 text-[10px] font-semibold hover:bg-blue-500/10" title="Fit">
               <Maximize2 className="w-3 h-3" />
             </button>
-            <button type="button" onClick={() => setZoom((z) => Math.min(1.6, Math.round((z + 0.15) * 100) / 100))} className="p-1 hover:bg-blue-500/10" title="Zoom In">
+            <button type="button" onClick={() => setZoom((z) => Math.min(1.8, Math.round((z + 0.15) * 100) / 100))} className="p-1 hover:bg-blue-500/10" title="Zoom In">
               <ZoomIn className="w-3.5 h-3.5" />
             </button>
           </div>
@@ -1480,69 +2270,6 @@ export default function BpmnProcessViewer({
       </div>
 
       {renderFieldMapperPanel()}
-
-      {/* Provenance, Unit, Completion Uncertainty & Object Path Strip */}
-      {(bpmnAnalytics?.overall_metrics || highlightedPathSteps.length > 0 || bpmnAnalytics?.cache_stale) && (
-        <div
-          className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-[10px] shrink-0"
-          style={{ borderColor: activeThemeTokens.border, backgroundColor: activeThemeTokens.surface }}
-        >
-          <div className="flex flex-wrap items-center gap-2">
-            {bpmnAnalytics?.overall_metrics?.object_based && (
-              <span>
-                {isFa ? "اشیاء:" : "Objects:"}{" "}
-                <b>{bpmnAnalytics.overall_metrics.object_based.total_objects.toLocaleString(isFa ? "fa-IR" : "en-US")}</b>
-                {" · "}
-                {isFa ? "درگردش:" : "Active:"}{" "}
-                <b>{bpmnAnalytics.overall_metrics.object_based.in_progress_objects.toLocaleString(isFa ? "fa-IR" : "en-US")}</b>
-                {" · "}
-                {isFa ? "خاتمه:" : "Finished:"}{" "}
-                <b>{bpmnAnalytics.overall_metrics.object_based.finished_objects.toLocaleString(isFa ? "fa-IR" : "en-US")}</b>
-                {bpmnAnalytics.overall_metrics.completion_rule?.finished_objects_is_estimated && (
-                  <span className="text-amber-500 font-semibold ms-1">
-                    ({isFa ? "تخمینی - گام پایانی تایید نشده" : "estimated"})
-                  </span>
-                )}
-              </span>
-            )}
-            {bpmnAnalytics?.overall_metrics?.time_unit && (
-              <span className="px-1.5 py-0.5 rounded bg-slate-500/10">
-                {isFa ? `واحد: ${bpmnAnalytics.overall_metrics.time_unit}` : `Unit: ${bpmnAnalytics.overall_metrics.time_unit}`}
-              </span>
-            )}
-            {bpmnAnalytics?.cache_stale && (
-              <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-600 font-bold">
-                {isFa ? "⚠ کش نیازمند بازمحاسبه (داده تغییر کرده)" : "Cache Stale"}
-              </span>
-            )}
-          </div>
-          {highlightedPathSteps.length > 0 && (
-            <div className="flex items-center gap-1.5 text-cyan-600 dark:text-cyan-400 font-semibold overflow-x-auto max-w-full">
-              <span>{isFa ? `مسیر ${highlightedObjectId}:` : `Path ${highlightedObjectId}:`}</span>
-              <span className="truncate">{highlightedPathSteps.join(" ← ")}</span>
-            </div>
-          )}
-        </div>
-      )}
-
-      {selectedTransition && (
-        <div
-          className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border border-blue-500/40 bg-blue-500/10 text-[11px] shrink-0"
-        >
-          <div>
-            <b>{graph.nodes.find((n) => n.id === selectedTransition.source)?.label}</b>
-            {" → "}
-            <b>{graph.nodes.find((n) => n.id === selectedTransition.target)?.label}</b>
-            {" · "}
-            {isFa ? `تعداد عبور: ${selectedTransition.flowCount ?? 0}` : `Flows: ${selectedTransition.flowCount ?? 0}`}
-            {selectedTransition.sharePct != null && ` (${selectedTransition.sharePct}%)`}
-            {selectedTransition.transitionType && ` · ${selectedTransition.transitionType}`}
-          </div>
-          <button type="button" onClick={() => setSelectedTransition(null)} className="text-[10px] underline">
-            {isFa ? "بستن" : "Close"}
-          </button>
-        </div>
-      )}
 
       {showFormulaPanel && datasetId && (
         <div
@@ -1557,7 +2284,6 @@ export default function BpmnProcessViewer({
               <input
                 value={ruleName}
                 onChange={(e) => setRuleName(e.target.value)}
-                placeholder={isFa ? "نام قاعده" : "Rule Name"}
                 className="px-2 py-1 rounded border bg-transparent text-[11px]"
                 style={{ borderColor: activeThemeTokens.border }}
               />
@@ -1621,8 +2347,9 @@ export default function BpmnProcessViewer({
         </div>
       )}
 
-      {/* Interactive BPMN Canvas */}
+      {/* Interactive Canvas Container (Preserved Image Hotspot Mode OR BPMN SVG Mode) */}
       <div
+        ref={canvasContainerRef}
         className="flex-1 min-h-0 relative rounded-xl border overflow-auto"
         style={{
           borderColor: activeThemeTokens.border,
@@ -1631,347 +2358,509 @@ export default function BpmnProcessViewer({
           backgroundSize: "18px 18px",
         }}
       >
-        <div
-          dir="ltr"
-          className="min-w-full min-h-full flex items-center justify-center p-2"
-          style={{ width: `${Math.round(bounds.width * zoom)}px`, height: `${Math.max(260, Math.round(bounds.height * zoom))}px` }}
-        >
-          <svg
-            ref={svgRef}
-            viewBox={`${bounds.minX} ${bounds.minY} ${bounds.width} ${bounds.height}`}
-            className="w-full h-full select-none"
-            style={{ fontFamily: "Vazirmatn, Inter, sans-serif" }}
-            onPointerMove={(e) => {
-              const d = dragStateRef.current;
-              if (!d || !svgRef.current) return;
-              const rect = svgRef.current.getBoundingClientRect();
-              const scaleX = rect.width > 0 ? bounds.width / rect.width : 1;
-              const scaleY = rect.height > 0 ? bounds.height / rect.height : 1;
-              const dx = (e.clientX - d.startClientX) * scaleX;
-              const dy = (e.clientY - d.startClientY) * scaleY;
-              if (Math.hypot(e.clientX - d.startClientX, e.clientY - d.startClientY) >= 5) {
-                d.moved = true;
-                suppressClickRef.current = true;
-              }
-              if (d.moved) {
-                setCustomPositions((prev) => ({
-                  ...prev,
-                  [d.nodeId]: { x: Math.round(d.origX + dx), y: Math.round(d.origY + dy) },
-                }));
-                setLayoutDirty(true);
-              }
-            }}
-            onPointerUp={() => {
-              dragStateRef.current = null;
-              setTimeout(() => {
-                suppressClickRef.current = false;
-              }, 30);
-            }}
-            onPointerLeave={() => {
-              dragStateRef.current = null;
-            }}
+        {isImageOverlayMode ? (
+          /* ---------------- PRESERVED ORIGINAL IMAGE + INTERACTIVE HOTSPOT OVERLAY ---------------- */
+          <div className="min-w-full min-h-full flex flex-col items-center justify-center p-3 gap-2">
+            {overlayImageBlobUrl ? (
+              <div
+                dir="ltr"
+                className="relative inline-block shadow-md rounded-lg overflow-hidden border"
+                style={{
+                  borderColor: activeThemeTokens.border,
+                  width: `${Math.round(920 * zoom)}px`,
+                  maxWidth: "none",
+                }}
+              >
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={overlayImageBlobUrl}
+                  alt={activeProcess || "BPMN Image Overlay"}
+                  className="w-full h-auto block select-none"
+                  draggable={false}
+                />
+
+                {imageRegions.map((reg) => {
+                  const mappedName = reg.mapped_step_name || reg.label;
+                  const st = stepMetricsByNormKey.get(normalizeBpmnText(mappedName));
+                  const pal = heatmapEnabled && st
+                    ? getHeatPalette(st.heatRatio, isDark)
+                    : {
+                        stroke: "#2563eb",
+                        fill: "rgba(37,99,235,0.12)",
+                        glow: "transparent",
+                        badgeBg: "#2563eb",
+                        badgeText: "#ffffff",
+                      };
+                  const bx = reg.badge_anchor?.x_pct ?? reg.x_pct + reg.w_pct;
+                  const by = reg.badge_anchor?.y_pct ?? reg.y_pct;
+                  const isHov = hoveredStepId === mappedName;
+
+                  return (
+                    <React.Fragment key={reg.id}>
+                      <div
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => {
+                          setHoveredStepId(null);
+                          setHoveredAnchor(null);
+                          setSelectedStepKey(st ? st.stepKey : mappedName);
+                          setDrillOffset(0);
+                        }}
+                        onMouseEnter={(e) => {
+                          setHoveredStepId(mappedName);
+                          setHoveredAnchor({ stepId: mappedName, clientX: e.clientX, clientY: e.clientY });
+                        }}
+                        onMouseMove={(e) => {
+                          setHoveredAnchor({ stepId: mappedName, clientX: e.clientX, clientY: e.clientY });
+                        }}
+                        onMouseLeave={() => {
+                          setHoveredStepId((cur) => (cur === mappedName ? null : cur));
+                          setHoveredAnchor((cur) => (cur?.stepId === mappedName ? null : cur));
+                        }}
+                        style={{
+                          position: "absolute",
+                          left: `${reg.x_pct}%`,
+                          top: `${reg.y_pct}%`,
+                          width: `${reg.w_pct}%`,
+                          height: `${reg.h_pct}%`,
+                          borderRadius: reg.shape === "circle" ? "9999px" : "8px",
+                          border: `${isHov || st?.isBottleneck ? 3 : 2}px solid ${pal.stroke}`,
+                          background: isHov ? pal.fill : "rgba(37, 99, 235, 0.06)",
+                          boxShadow: st?.isBottleneck ? `0 0 12px ${pal.glow}` : undefined,
+                          cursor: "pointer",
+                          transition: "all 0.15s ease",
+                        }}
+                        title={mappedName}
+                      />
+
+                      {/* Live KPI Badge anchored cleanly to hotspot */}
+                      <div
+                        onClick={() => {
+                          setSelectedStepKey(st ? st.stepKey : mappedName);
+                          setDrillOffset(0);
+                        }}
+                        style={{
+                          position: "absolute",
+                          left: `${bx}%`,
+                          top: `${by}%`,
+                          transform: "translate(-50%, -50%)",
+                          backgroundColor: st?.isBottleneck ? "#ef4444" : activeThemeTokens.card_bg,
+                          color: st?.isBottleneck ? "#ffffff" : activeThemeTokens.text,
+                          borderColor: pal.stroke,
+                        }}
+                        className="px-1.5 py-0.5 rounded-md border shadow text-[9.5px] font-bold whitespace-nowrap cursor-pointer z-10 flex items-center gap-1"
+                      >
+                        <span>{(st?.pendingCount ?? 0).toLocaleString(isFa ? "fa-IR" : "en-US")}</span>
+                        <span className="opacity-70">·</span>
+                        <span>{st?.avgWaitHours ?? 0}س</span>
+                      </div>
+                    </React.Fragment>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="p-6 text-center opacity-70 flex items-center gap-2">
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>{isFa ? "در حال بارگذاری تصویر اصلی BPMN..." : "Loading preserved BPMN image..."}</span>
+              </div>
+            )}
+
+            {imageRegions.length === 0 && (
+              <div className="p-3 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[11px] flex flex-wrap items-center gap-2">
+                <span>
+                  {isFa
+                    ? "هنوز ناحیه قابل کلیکی روی این تصویر تعریف نشده است. برای کلیک‌پذیر کردن گام‌ها روی تصویر:"
+                    : "No hotspot regions defined yet:"}
+                </span>
+                {!publicShareToken && (
+                  <button
+                    type="button"
+                    onClick={handleOpenInStudio}
+                    className="px-2 py-0.5 rounded bg-violet-600 text-white font-semibold"
+                  >
+                    {isFa ? "تنظیم نواحی در استودیو" : "Define Regions in Studio"}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        ) : (
+          /* ---------------- AUTHORITATIVE / AUTO BPMN SVG CANVAS ---------------- */
+          <div
+            dir="ltr"
+            className="min-w-full min-h-full flex items-center justify-center p-2"
+            style={{ width: `${Math.round(bounds.width * zoom)}px`, height: `${Math.max(260, Math.round(bounds.height * zoom))}px` }}
           >
-            <defs>
-              <filter id="bpmnHeatGlow" x="-40%" y="-40%" width="180%" height="180%">
-                <feGaussianBlur stdDeviation="11" result="blur" />
-                <feMerge>
-                  <feMergeNode in="blur" />
-                  <feMergeNode in="SourceGraphic" />
-                </feMerge>
-              </filter>
-              <marker id="bpmnArrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto">
-                <path d="M 0 1 L 8 4.5 L 0 8 z" fill={isDark ? "#94a3b8" : "#64748b"} />
-              </marker>
-              <marker id="bpmnArrowHot" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto">
-                <path d="M 0 1 L 8 4.5 L 0 8 z" fill="#ef4444" />
-              </marker>
-              <marker id="bpmnArrowWarm" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto">
-                <path d="M 0 1 L 8 4.5 L 0 8 z" fill="#f97316" />
-              </marker>
-            </defs>
+            <svg
+              ref={svgRef}
+              viewBox={`${bounds.minX} ${bounds.minY} ${bounds.width} ${bounds.height}`}
+              className="w-full h-full select-none"
+              style={{ fontFamily: "Vazirmatn, Inter, sans-serif" }}
+              onPointerMove={(e) => {
+                const d = dragStateRef.current;
+                if (!d || !svgRef.current) return;
+                const rect = svgRef.current.getBoundingClientRect();
+                const scaleX = rect.width > 0 ? bounds.width / rect.width : 1;
+                const scaleY = rect.height > 0 ? bounds.height / rect.height : 1;
+                const dx = (e.clientX - d.startClientX) * scaleX;
+                const dy = (e.clientY - d.startClientY) * scaleY;
+                if (Math.hypot(e.clientX - d.startClientX, e.clientY - d.startClientY) >= 5) {
+                  d.moved = true;
+                  suppressClickRef.current = true;
+                }
+                if (d.moved) {
+                  setCustomPositions((prev) => ({
+                    ...prev,
+                    [d.nodeId]: { x: Math.round(d.origX + dx), y: Math.round(d.origY + dy) },
+                  }));
+                  setLayoutDirty(true);
+                }
+              }}
+              onPointerUp={() => {
+                dragStateRef.current = null;
+                setTimeout(() => {
+                  suppressClickRef.current = false;
+                }, 30);
+              }}
+              onPointerLeave={() => {
+                dragStateRef.current = null;
+              }}
+            >
+              <defs>
+                <filter id="bpmnHeatGlow" x="-40%" y="-40%" width="180%" height="180%">
+                  <feGaussianBlur stdDeviation="11" result="blur" />
+                  <feMerge>
+                    <feMergeNode in="blur" />
+                    <feMergeNode in="SourceGraphic" />
+                  </feMerge>
+                </filter>
+                <marker id="bpmnArrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto">
+                  <path d="M 0 1 L 8 4.5 L 0 8 z" fill={isDark ? "#94a3b8" : "#64748b"} />
+                </marker>
+                <marker id="bpmnArrowHot" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto">
+                  <path d="M 0 1 L 8 4.5 L 0 8 z" fill="#ef4444" />
+                </marker>
+                <marker id="bpmnArrowWarm" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto">
+                  <path d="M 0 1 L 8 4.5 L 0 8 z" fill="#f97316" />
+                </marker>
+              </defs>
 
-            {heatmapEnabled &&
-              graph.nodes.map((node) => {
-                const st = stepMap[node.id];
-                if (!st || st.totalCount === 0) return null;
-                const pal = getHeatPalette(st.heatRatio, isDark);
+              {heatmapEnabled &&
+                graph.nodes.map((node) => {
+                  const st = stepMap[node.id];
+                  if (!st || st.totalCount === 0) return null;
+                  const pal = getHeatPalette(st.heatRatio, isDark);
+                  return (
+                    <ellipse
+                      key={`heat-${node.id}`}
+                      cx={node.x + node.width / 2}
+                      cy={node.y + node.height / 2}
+                      rx={node.width * 0.66}
+                      ry={node.height * 0.72}
+                      fill={pal.glow}
+                      opacity={0.3 + st.heatRatio * 0.55}
+                      filter="url(#bpmnHeatGlow)"
+                    />
+                  );
+                })}
+
+              {graph.edges.map((edge) => {
+                const src = graph.nodes.find((n) => n.id === edge.source);
+                const dst = graph.nodes.find((n) => n.id === edge.target);
+                if (!src || !dst) return null;
+                const { path, midX, midY } = getEdgePath(src, dst);
+                const dstStats = stepMap[dst.id];
+                const srcStats = stepMap[src.id];
+                const edgeHeat = Math.max(dstStats?.heatRatio || 0, (srcStats?.heatRatio || 0) * 0.75);
+                const isHot = heatmapEnabled && edgeHeat >= 0.75;
+                const isWarm = heatmapEnabled && !isHot && edgeHeat >= 0.45;
+                const tType = edge.transitionType || "normal";
+                const isPathEdge =
+                  highlightedPathSteps.length > 1 &&
+                  highlightedPathSteps.some(
+                    (s, i) =>
+                      i < highlightedPathSteps.length - 1 &&
+                      normalizeBpmnText(s) === normalizeBpmnText(src.stepKey || src.label) &&
+                      normalizeBpmnText(highlightedPathSteps[i + 1]) === normalizeBpmnText(dst.stepKey || dst.label)
+                  );
+                const strokeColor = isPathEdge
+                  ? "#06b6d4"
+                  : tType === "self_loop"
+                  ? "#e11d48"
+                  : tType === "backtrack" || tType === "revisit"
+                  ? "#d97706"
+                  : tType === "conditional"
+                  ? "#0891b2"
+                  : isHot
+                  ? "#ef4444"
+                  : isWarm
+                  ? "#f97316"
+                  : isDark
+                  ? "#64748b"
+                  : "#94a3b8";
+                const marker = isHot ? "url(#bpmnArrowHot)" : isWarm ? "url(#bpmnArrowWarm)" : "url(#bpmnArrow)";
+                const dashArray = tType === "self_loop" || tType === "backtrack" || tType === "revisit" || tType === "conditional" ? "5 4" : undefined;
+
                 return (
-                  <ellipse
-                    key={`heat-${node.id}`}
-                    cx={node.x + node.width / 2}
-                    cy={node.y + node.height / 2}
-                    rx={node.width * 0.66}
-                    ry={node.height * 0.72}
-                    fill={pal.glow}
-                    opacity={0.3 + st.heatRatio * 0.55}
-                    filter="url(#bpmnHeatGlow)"
-                  />
-                );
-              })}
-
-            {graph.edges.map((edge) => {
-              const src = graph.nodes.find((n) => n.id === edge.source);
-              const dst = graph.nodes.find((n) => n.id === edge.target);
-              if (!src || !dst) return null;
-              const { path, midX, midY } = getEdgePath(src, dst);
-              const dstStats = stepMap[dst.id];
-              const srcStats = stepMap[src.id];
-              const edgeHeat = Math.max(dstStats?.heatRatio || 0, (srcStats?.heatRatio || 0) * 0.75);
-              const isHot = heatmapEnabled && edgeHeat >= 0.75;
-              const isWarm = heatmapEnabled && !isHot && edgeHeat >= 0.45;
-              const tType = edge.transitionType || "normal";
-              const isPathEdge =
-                highlightedPathSteps.length > 1 &&
-                highlightedPathSteps.some(
-                  (s, i) =>
-                    i < highlightedPathSteps.length - 1 &&
-                    normalizeBpmnText(s) === normalizeBpmnText(src.stepKey || src.label) &&
-                    normalizeBpmnText(highlightedPathSteps[i + 1]) === normalizeBpmnText(dst.stepKey || dst.label)
-                );
-              const strokeColor = isPathEdge
-                ? "#06b6d4"
-                : tType === "self_loop"
-                ? "#e11d48"
-                : tType === "backtrack" || tType === "revisit"
-                ? "#d97706"
-                : tType === "conditional"
-                ? "#0891b2"
-                : isHot
-                ? "#ef4444"
-                : isWarm
-                ? "#f97316"
-                : isDark
-                ? "#64748b"
-                : "#94a3b8";
-              const marker = isHot ? "url(#bpmnArrowHot)" : isWarm ? "url(#bpmnArrowWarm)" : "url(#bpmnArrow)";
-              const dashArray = tType === "self_loop" || tType === "backtrack" || tType === "revisit" || tType === "conditional" ? "5 4" : undefined;
-
-              return (
-                <g key={edge.id} onClick={() => setSelectedTransition(edge)} className="cursor-pointer">
-                  {(heatmapEnabled && edgeHeat > 0.2) || isPathEdge ? (
+                  <g key={edge.id} onClick={() => setSelectedTransition(edge)} className="cursor-pointer">
+                    {(heatmapEnabled && edgeHeat > 0.2) || isPathEdge ? (
+                      <path
+                        d={path}
+                        fill="none"
+                        stroke={strokeColor}
+                        strokeWidth={isPathEdge ? 10 : 6 + edgeHeat * 7}
+                        opacity={isPathEdge ? 0.35 : 0.18 + edgeHeat * 0.22}
+                        strokeLinecap="round"
+                      />
+                    ) : null}
                     <path
                       d={path}
                       fill="none"
                       stroke={strokeColor}
-                      strokeWidth={isPathEdge ? 10 : 6 + edgeHeat * 7}
-                      opacity={isPathEdge ? 0.35 : 0.18 + edgeHeat * 0.22}
-                      strokeLinecap="round"
+                      strokeWidth={isPathEdge ? 3.2 : isHot ? 2.6 : 2}
+                      strokeDasharray={dashArray}
+                      markerEnd={marker}
                     />
-                  ) : null}
-                  <path
-                    d={path}
-                    fill="none"
-                    stroke={strokeColor}
-                    strokeWidth={isPathEdge ? 3.2 : isHot ? 2.6 : 2}
-                    strokeDasharray={dashArray}
-                    markerEnd={marker}
-                  />
-                  {edge.label && (
-                    <g>
-                      <rect
-                        x={midX - 36}
-                        y={midY - 10}
-                        width={72}
-                        height={18}
-                        rx={4}
-                        fill={isDark ? "#0f172a" : "#ffffff"}
-                        stroke={isPathEdge ? "#06b6d4" : activeThemeTokens.border}
-                        strokeWidth={isPathEdge ? 1.5 : 0.8}
+                    {edge.label && (
+                      <g>
+                        <rect
+                          x={midX - 36}
+                          y={midY - 10}
+                          width={72}
+                          height={18}
+                          rx={4}
+                          fill={isDark ? "#0f172a" : "#ffffff"}
+                          stroke={isPathEdge ? "#06b6d4" : activeThemeTokens.border}
+                          strokeWidth={isPathEdge ? 1.5 : 0.8}
+                        />
+                        <text
+                          x={midX}
+                          y={midY + 2}
+                          textAnchor="middle"
+                          fontSize={9.5}
+                          fontWeight={600}
+                          fill={activeThemeTokens.text}
+                        >
+                          {edge.label}
+                        </text>
+                      </g>
+                    )}
+                  </g>
+                );
+              })}
+
+              {graph.nodes.map((node) => {
+                if (node.type === "startEvent" || node.type === "intermediateEvent" || node.type === "endEvent") {
+                  const cx = node.x + node.width / 2;
+                  const cy = node.y + node.height / 2;
+                  const r = Math.min(node.width, node.height) / 2;
+                  const isStart = node.type === "startEvent";
+                  const isInter = node.type === "intermediateEvent";
+                  return (
+                    <g key={node.id}>
+                      <circle
+                        cx={cx}
+                        cy={cy}
+                        r={r}
+                        fill={
+                          isStart
+                            ? isDark ? "#064e3b" : "#d1fae5"
+                            : isInter
+                            ? isDark ? "#1e3a8a" : "#dbeafe"
+                            : isDark ? "#3b0764" : "#f1f5f9"
+                        }
+                        stroke={isStart ? "#10b981" : isInter ? "#3b82f6" : isDark ? "#cbd5e1" : "#334155"}
+                        strokeWidth={isStart ? 2.5 : isInter ? 2 : 4}
                       />
+                      {isInter && (
+                        <circle
+                          cx={cx}
+                          cy={cy}
+                          r={Math.max(4, r - 4)}
+                          fill="none"
+                          stroke="#3b82f6"
+                          strokeWidth={1.5}
+                        />
+                      )}
                       <text
-                        x={midX}
-                        y={midY + 2}
+                        x={cx}
+                        y={cy + r + 14}
+                        textAnchor="middle"
+                        fontSize={10}
+                        fontWeight={700}
+                        fill={activeThemeTokens.text}
+                      >
+                        {node.label}
+                      </text>
+                    </g>
+                  );
+                }
+
+                if (node.type === "exclusiveGateway" || node.type === "parallelGateway") {
+                  const cx = node.x + node.width / 2;
+                  const cy = node.y + node.height / 2;
+                  const hw = node.width / 2;
+                  const hh = node.height / 2;
+                  return (
+                    <g key={node.id}>
+                      <polygon
+                        points={`${cx},${cy - hh} ${cx + hw},${cy} ${cx},${cy + hh} ${cx - hw},${cy}`}
+                        fill={isDark ? "#1e293b" : "#fef3c7"}
+                        stroke="#f59e0b"
+                        strokeWidth={2}
+                      />
+                      <text x={cx} y={cy + 5} textAnchor="middle" fontSize={17} fontWeight={800} fill="#d97706">
+                        {node.type === "parallelGateway" ? "+" : "×"}
+                      </text>
+                      <text
+                        x={cx}
+                        y={cy - hh - 7}
                         textAnchor="middle"
                         fontSize={9.5}
                         fontWeight={600}
-                        fill={activeThemeTokens.text}
+                        fill={activeThemeTokens.muted_text}
                       >
-                        {edge.label}
-                      </text>
-                    </g>
-                  )}
-                </g>
-              );
-            })}
-
-            {graph.nodes.map((node) => {
-              if (node.type === "startEvent" || node.type === "endEvent") {
-                const cx = node.x + node.width / 2;
-                const cy = node.y + node.height / 2;
-                const r = Math.min(node.width, node.height) / 2;
-                const isStart = node.type === "startEvent";
-                return (
-                  <g key={node.id}>
-                    <circle
-                      cx={cx}
-                      cy={cy}
-                      r={r}
-                      fill={isStart ? (isDark ? "#064e3b" : "#d1fae5") : isDark ? "#3b0764" : "#f1f5f9"}
-                      stroke={isStart ? "#10b981" : isDark ? "#cbd5e1" : "#334155"}
-                      strokeWidth={isStart ? 2.5 : 4}
-                    />
-                    <text
-                      x={cx}
-                      y={cy + r + 14}
-                      textAnchor="middle"
-                      fontSize={10}
-                      fontWeight={700}
-                      fill={activeThemeTokens.text}
-                    >
-                      {node.label}
-                    </text>
-                  </g>
-                );
-              }
-
-              if (node.type === "exclusiveGateway" || node.type === "parallelGateway") {
-                const cx = node.x + node.width / 2;
-                const cy = node.y + node.height / 2;
-                const hw = node.width / 2;
-                const hh = node.height / 2;
-                return (
-                  <g key={node.id}>
-                    <polygon
-                      points={`${cx},${cy - hh} ${cx + hw},${cy} ${cx},${cy + hh} ${cx - hw},${cy}`}
-                      fill={isDark ? "#1e293b" : "#fef3c7"}
-                      stroke="#f59e0b"
-                      strokeWidth={2}
-                    />
-                    <text x={cx} y={cy + 5} textAnchor="middle" fontSize={17} fontWeight={800} fill="#d97706">
-                      {node.type === "parallelGateway" ? "+" : "×"}
-                    </text>
-                    <text
-                      x={cx}
-                      y={cy - hh - 7}
-                      textAnchor="middle"
-                      fontSize={9.5}
-                      fontWeight={600}
-                      fill={activeThemeTokens.muted_text}
-                    >
-                      {node.label}
-                    </text>
-                  </g>
-                );
-              }
-
-              const st = stepMap[node.id];
-              const isPathNode =
-                highlightedPathSteps.length > 0 &&
-                highlightedPathSteps.some((s) => normalizeBpmnText(s) === normalizeBpmnText(node.stepKey || node.label));
-              const isDimmed = highlightedPathSteps.length > 0 && !isPathNode;
-              const pal = heatmapEnabled && st
-                ? getHeatPalette(st.heatRatio, isDark)
-                : {
-                    stroke: activeThemeTokens.primary,
-                    fill: activeThemeTokens.card_bg,
-                    glow: "transparent",
-                    badgeBg: "rgba(37, 99, 235, 0.12)",
-                    badgeText: activeThemeTokens.primary,
-                  };
-              const isHovered = hoveredStepId === node.id;
-
-              return (
-                <g
-                  key={node.id}
-                  opacity={isDimmed ? 0.32 : 1}
-                  onPointerDown={(e) => {
-                    if (!dragMode) return;
-                    e.stopPropagation();
-                    pushLayoutSnapshot();
-                    dragStateRef.current = {
-                      nodeId: node.id,
-                      startClientX: e.clientX,
-                      startClientY: e.clientY,
-                      origX: node.x,
-                      origY: node.y,
-                      moved: false,
-                    };
-                  }}
-                  onClick={() => {
-                    if (suppressClickRef.current) return;
-                    if (st) {
-                      setSelectedStepKey(st.stepKey);
-                      setDrillOffset(0);
-                    }
-                  }}
-                  onMouseEnter={() => setHoveredStepId(node.id)}
-                  onMouseLeave={() => setHoveredStepId((cur) => (cur === node.id ? null : cur))}
-                  className={dragMode ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"}
-                >
-                  <rect
-                    x={node.x}
-                    y={node.y}
-                    width={node.width}
-                    height={node.height}
-                    rx={12}
-                    fill={pal.fill}
-                    stroke={isPathNode ? "#06b6d4" : pal.stroke}
-                    strokeWidth={isPathNode ? 3.4 : isHovered || st?.isBottleneck ? 2.8 : 1.8}
-                  />
-                  <rect
-                    x={node.x + 1}
-                    y={node.y + 1}
-                    width={node.width - 2}
-                    height={6}
-                    rx={4}
-                    fill={pal.stroke}
-                    opacity={0.85}
-                  />
-
-                  {st?.isBottleneck && (
-                    <g>
-                      <rect x={node.x + node.width - 54} y={node.y - 11} width={50} height={17} rx={8} fill="#ef4444" />
-                      <text x={node.x + node.width - 29} y={node.y + 1} textAnchor="middle" fontSize={9} fontWeight={700} fill="#ffffff">
-                        {isFa ? "گلوگاه" : "Bottleneck"}
-                      </text>
-                    </g>
-                  )}
-
-                  <foreignObject x={node.x + 6} y={node.y + 10} width={node.width - 12} height={node.height - 14}>
-                    <div
-                      dir={isFa ? "rtl" : "ltr"}
-                      className="h-full flex flex-col justify-between px-1 py-0.5 text-center"
-                      style={{ color: activeThemeTokens.text, fontFamily: "Vazirmatn, Inter, sans-serif" }}
-                    >
-                      <div className="text-[11px] font-bold leading-tight line-clamp-2">
                         {node.label}
-                      </div>
-                      <div className="flex items-center justify-center gap-1 flex-wrap mt-1">
-                        <span
-                          className="px-1.5 py-0.5 rounded text-[10px] font-bold"
-                          style={{
-                            backgroundColor: isDark ? "rgba(15,23,42,0.75)" : "rgba(255,255,255,0.85)",
-                            color: activeThemeTokens.text,
-                          }}
-                        >
-                          {isFa
-                            ? `${(st?.pendingCount ?? 0).toLocaleString("fa-IR")} درخواست`
-                            : `${st?.pendingCount ?? 0} req`}
-                        </span>
-                        <span
-                          className="px-1.5 py-0.5 rounded text-[10px] font-bold"
-                          style={{
-                            backgroundColor: pal.badgeBg,
-                            color: pal.badgeText,
-                          }}
-                        >
-                          {isFa ? `${st?.avgWaitHours ?? 0} س` : `${st?.avgWaitHours ?? 0}h`}
-                        </span>
-                      </div>
-                    </div>
-                  </foreignObject>
-                </g>
-              );
-            })}
-          </svg>
-        </div>
+                      </text>
+                    </g>
+                  );
+                }
 
-        {/* Rich 11-Metric Hover Floating Tooltip */}
-        {hoveredStepMetrics && (
+                const st = stepMap[node.id];
+                const isPathNode =
+                  highlightedPathSteps.length > 0 &&
+                  highlightedPathSteps.some((s) => normalizeBpmnText(s) === normalizeBpmnText(node.stepKey || node.label));
+                const isDimmed = highlightedPathSteps.length > 0 && !isPathNode;
+                const pal = heatmapEnabled && st
+                  ? getHeatPalette(st.heatRatio, isDark)
+                  : {
+                      stroke: activeThemeTokens.primary,
+                      fill: activeThemeTokens.card_bg,
+                      glow: "transparent",
+                      badgeBg: "rgba(37, 99, 235, 0.12)",
+                      badgeText: activeThemeTokens.primary,
+                    };
+                const isHovered = hoveredStepId === node.id;
+
+                return (
+                  <g
+                    key={node.id}
+                    opacity={isDimmed ? 0.32 : 1}
+                    onPointerDown={(e) => {
+                      if (!dragMode) return;
+                      e.stopPropagation();
+                      pushLayoutSnapshot();
+                      dragStateRef.current = {
+                        nodeId: node.id,
+                        startClientX: e.clientX,
+                        startClientY: e.clientY,
+                        origX: node.x,
+                        origY: node.y,
+                        moved: false,
+                      };
+                    }}
+                    onClick={() => {
+                      if (suppressClickRef.current) return;
+                      setHoveredStepId(null);
+                      setHoveredAnchor(null);
+                      if (st) {
+                        setSelectedStepKey(st.stepKey);
+                        setDrillOffset(0);
+                      } else {
+                        setSelectedStepKey(node.stepKey || node.label);
+                        setDrillOffset(0);
+                      }
+                    }}
+                    onMouseEnter={(e) => {
+                      setHoveredStepId(node.id);
+                      setHoveredAnchor({ stepId: node.id, clientX: e.clientX, clientY: e.clientY });
+                    }}
+                    onMouseMove={(e) => {
+                      setHoveredAnchor({ stepId: node.id, clientX: e.clientX, clientY: e.clientY });
+                    }}
+                    onMouseLeave={() => {
+                      setHoveredStepId((cur) => (cur === node.id ? null : cur));
+                      setHoveredAnchor((cur) => (cur?.stepId === node.id ? null : cur));
+                    }}
+                    className={dragMode ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"}
+                  >
+                    <rect
+                      x={node.x}
+                      y={node.y}
+                      width={node.width}
+                      height={node.height}
+                      rx={12}
+                      fill={pal.fill}
+                      stroke={isPathNode ? "#06b6d4" : pal.stroke}
+                      strokeWidth={isPathNode ? 3.4 : isHovered || st?.isBottleneck ? 2.8 : 1.8}
+                    />
+                    <rect
+                      x={node.x + 1}
+                      y={node.y + 1}
+                      width={node.width - 2}
+                      height={6}
+                      rx={4}
+                      fill={pal.stroke}
+                      opacity={0.85}
+                    />
+
+                    {st?.isBottleneck && (
+                      <g>
+                        <rect x={node.x + node.width - 54} y={node.y - 11} width={50} height={17} rx={8} fill="#ef4444" />
+                        <text x={node.x + node.width - 29} y={node.y + 1} textAnchor="middle" fontSize={9} fontWeight={700} fill="#ffffff">
+                          {isFa ? "گلوگاه" : "Bottleneck"}
+                        </text>
+                      </g>
+                    )}
+
+                    <foreignObject x={node.x + 6} y={node.y + 10} width={node.width - 12} height={node.height - 14}>
+                      <div
+                        dir={isFa ? "rtl" : "ltr"}
+                        className="h-full flex flex-col justify-between px-1 py-0.5 text-center"
+                        style={{ color: activeThemeTokens.text, fontFamily: "Vazirmatn, Inter, sans-serif" }}
+                      >
+                        <div className="text-[11px] font-bold leading-tight line-clamp-2">
+                          {node.label}
+                        </div>
+                        <div className="flex items-center justify-center gap-1 flex-wrap mt-1">
+                          <span
+                            className="px-1.5 py-0.5 rounded text-[10px] font-bold"
+                            style={{
+                              backgroundColor: isDark ? "rgba(15,23,42,0.75)" : "rgba(255,255,255,0.85)",
+                              color: activeThemeTokens.text,
+                            }}
+                          >
+                            {isFa
+                              ? `${(st?.pendingCount ?? 0).toLocaleString("fa-IR")} درخواست`
+                              : `${st?.pendingCount ?? 0} req`}
+                          </span>
+                          <span
+                            className="px-1.5 py-0.5 rounded text-[10px] font-bold"
+                            style={{
+                              backgroundColor: pal.badgeBg,
+                              color: pal.badgeText,
+                            }}
+                          >
+                            {isFa ? `${st?.avgWaitHours ?? 0} س` : `${st?.avgWaitHours ?? 0}h`}
+                          </span>
+                        </div>
+                      </div>
+                    </foreignObject>
+                  </g>
+                );
+              })}
+            </svg>
+          </div>
+        )}
+
+        {/* Viewport-Clamped Element-Local Hover Tooltip (NEVER pinned in a fixed corner!) */}
+        {hoveredStepMetrics && computedCanvasTooltipPos && (
           <div
             dir={isFa ? "rtl" : "ltr"}
-            className="absolute top-2 end-2 z-10 p-3 rounded-xl border shadow-xl text-[11px] w-[275px] pointer-events-none"
+            className="absolute z-20 p-3 rounded-xl border shadow-xl text-[11px] w-[278px] pointer-events-none"
             style={{
+              left: `${computedCanvasTooltipPos.left}px`,
+              top: `${computedCanvasTooltipPos.top}px`,
               backgroundColor: activeThemeTokens.card_bg,
               borderColor: activeThemeTokens.border,
               color: activeThemeTokens.text,
@@ -2002,30 +2891,11 @@ export default function BpmnProcessViewer({
                   {hoveredStepMetrics.bottleneckScore} / 100
                 </b>
               </div>
-              {hoveredStepMetrics.bottleneckCategories && (
-                <div className="col-span-2 pt-1 flex flex-wrap gap-1">
-                  {[
-                    { k: "time", l: isFa ? "زمانی" : "Time" },
-                    { k: "volume", l: isFa ? "حجمی" : "Vol" },
-                    { k: "conditional", l: isFa ? "شرطی" : "Cond" },
-                    { k: "rework", l: isFa ? "برگشت" : "Rework" },
-                    { k: "org", l: isFa ? "سازمانی" : "Org" },
-                    { k: "periodic", l: isFa ? "مقطعی" : "Periodic" },
-                  ].map((cat) => {
-                    const cv = hoveredStepMetrics.bottleneckCategories?.[cat.k];
-                    return (
-                      <span key={cat.k} className="px-1.5 py-0.5 rounded bg-slate-500/15 text-[9px]">
-                        {cat.l}: {cv != null ? Math.round(cv) : "—"}
-                      </span>
-                    );
-                  })}
-                </div>
-              )}
             </div>
             <div className="mt-1.5 pt-1 border-t text-[10px] font-semibold text-blue-500" style={{ borderColor: activeThemeTokens.border }}>
               {dragMode
-                ? (isFa ? "در حالت جابه‌جایی هستید؛ گام را بکشید" : "Drag to reposition node")
-                : (isFa ? "برای دریل‌داون کارتابل، Timeline و اکسل کلیک کنید" : "Click step for cartable, timeline & Excel")}
+                ? isFa ? "در حالت جابه‌جایی هستید؛ گام را بکشید" : "Drag to reposition node"
+                : isFa ? "کلیک = سطح ۳ (نمودار ماهانه و کارتابل پرونده‌ها)" : "Click = Level 3 (Monthly Chart & Cartable)"}
             </div>
           </div>
         )}
@@ -2035,37 +2905,23 @@ export default function BpmnProcessViewer({
       <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] shrink-0" style={{ color: activeThemeTokens.muted_text }}>
         {heatmapEnabled ? (
           <div className="flex items-center gap-2">
-            {(() => {
-              const unitTxt =
-                heatmapMetric === "pending_count"
-                  ? isFa ? "درخواست" : "req"
-                  : heatmapMetric === "rework_rate" || heatmapMetric === "sla_breach_pct"
-                  ? "%"
-                  : heatmapMetric === "bottleneck_score"
-                  ? isFa ? "امتیاز" : "pts"
-                  : isFa ? "ساعت" : "h";
-              return (
-                <>
-                  <span className="font-semibold">{isFa ? "نقشه حرارتی معیار انتخابی:" : "Metric Heatmap:"}</span>
-                  <span>{minMetricValue} {unitTxt}</span>
-                  <div
-                    className="w-28 h-2 rounded-full"
-                    style={{ background: "linear-gradient(90deg, #10b981 0%, #f59e0b 45%, #f97316 72%, #ef4444 100%)" }}
-                  />
-                  <span className="font-bold text-red-500">
-                    {maxMetricValue} {unitTxt} {isFa ? "(گلوگاه)" : "(Hot)"}
-                  </span>
-                </>
-              );
-            })()}
+            <span className="font-semibold">{isFa ? "نقشه حرارتی معیار انتخابی:" : "Metric Heatmap:"}</span>
+            <span>{minMetricValue}</span>
+            <div
+              className="w-28 h-2 rounded-full"
+              style={{ background: "linear-gradient(90deg, #10b981 0%, #f59e0b 45%, #f97316 72%, #ef4444 100%)" }}
+            />
+            <span className="font-bold text-red-500">
+              {maxMetricValue} {isFa ? "(گلوگاه)" : "(Hot)"}
+            </span>
           </div>
         ) : (
           <span />
         )}
         <span>
           {isFa
-            ? "💡 روی هر گام کلیک کنید تا اسامی افراد در کارتابل و زمان انتظار درخواست‌ها را ببینید."
-            : "💡 Click any BPMN task node to drill down into pending cartable assignees and request wait times."}
+            ? "💡 برای ورود به سطح ۳ (جزئیات گام، نمودار روند ماهانه و کارتابل)، روی هر گام کلیک کنید."
+            : "💡 Click any step node/hotspot to enter Level 3 (Step Monthly Usage & Cartable)."}
         </span>
       </div>
     </div>

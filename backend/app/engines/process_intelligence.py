@@ -377,14 +377,14 @@ def infer_event_log_mapping(
         for role, colname in raw_saved.items():
             if role in eff_mapping and (colname is None or colname in vis_names):
                 eff_mapping[role] = colname
-                if colname:
-                    confidences[role] = 1.0
+                confidences[role] = 1.0 if colname else 0.0
         ref_seq = list(saved.reference_sequence_json or [])
         user_confirmed = bool(saved.user_confirmed)
 
     if not eff_mapping.get("timestamp") and eff_mapping.get("start_time"):
-        eff_mapping["timestamp"] = eff_mapping["start_time"]
-        confidences["timestamp"] = max(confidences.get("timestamp", 0.0), confidences.get("start_time", 0.0))
+        if not saved or "timestamp" not in (saved.mapping_json or {}):
+            eff_mapping["timestamp"] = eff_mapping["start_time"]
+            confidences["timestamp"] = max(confidences.get("timestamp", 0.0), confidences.get("start_time", 0.0))
 
     # Build canonical 14-field contract suggestion & diagnostics
     canon_existing = _pi_mapping_to_contract_cfg(eff_mapping, vis_names, sec_ctx, mapping_options)
@@ -393,6 +393,11 @@ def infer_event_log_mapping(
     req_roles = ("case_id", "activity", "timestamp")
     missing_req = [r for r in req_roles if not eff_mapping.get(r)]
     low_conf = [r for r in req_roles if eff_mapping.get(r) and confidences.get(r, 0.0) < 0.75]
+
+    updated_by_name: Optional[str] = None
+    if saved and saved.confirmed_by:
+        u_row = db.query(User.username).filter(User.id == saved.confirmed_by).first()
+        updated_by_name = u_row[0] if u_row else saved.confirmed_by
 
     return {
         "dataset_id": ds.id,
@@ -412,6 +417,8 @@ def infer_event_log_mapping(
         "low_confidence_roles": low_conf,
         "available_columns": vis_cols,
         "mapping_updated_at": saved.updated_at.isoformat() if (saved and saved.updated_at) else None,
+        "updated_by": updated_by_name,
+        "linked_dataset_id": ds.id,
     }
 
 
@@ -466,11 +473,22 @@ def save_event_log_mapping(
     mapping: dict[str, Any],
     reference_sequence: Optional[list[str]] = None,
     confirmed: bool = True,
+    replace_all: bool = False,
 ) -> dict[str, Any]:
     sec_ctx = build_data_security_context(db, user, ds.id)
     vis_names = {c["field_name"] for c in _visible_field_names(db, ds, sec_ctx)}
-    cleaned: dict[str, Any] = {}
-    # Allow both legacy role names and canonical contract aliases (resolved into legacy keys + option keys)
+
+    row = (
+        db.query(ProcessDatasetMapping)
+        .filter(
+            ProcessDatasetMapping.organization_id == user.organization_id,
+            ProcessDatasetMapping.dataset_id == ds.id,
+        )
+        .first()
+    )
+    # Preserve previously saved choices on partial edits unless replace_all=True
+    cleaned: dict[str, Any] = dict(row.mapping_json or {}) if (row and not replace_all) else {}
+
     canon_to_legacy = {
         "process_field": "process_name",
         "request_id_field": "case_id",
@@ -489,35 +507,41 @@ def save_event_log_mapping(
         "department_field": "department",
         "deputy_field": "deputy_name",
     }
-    normalized_in: dict[str, Any] = dict(mapping or {})
+    raw_in: dict[str, Any] = dict(mapping or {})
+    explicit_legacy_updates: dict[str, Any] = {}
+
     for ck, lk in canon_to_legacy.items():
-        if ck in normalized_in and not normalized_in.get(lk):
-            normalized_in[lk] = normalized_in[ck]
+        if ck in raw_in and lk not in raw_in:
+            explicit_legacy_updates[lk] = raw_in[ck]
+    for role in MAPPING_FIELD_PATTERNS:
+        if role in raw_in:
+            explicit_legacy_updates[role] = raw_in[role]
+
+    if "timestamp" in explicit_legacy_updates and "start_time" not in explicit_legacy_updates:
+        # Keep timestamp and start_time aligned when UI edits a single start/event timestamp field
+        explicit_legacy_updates["start_time"] = explicit_legacy_updates["timestamp"]
+    elif "start_time" in explicit_legacy_updates and "timestamp" not in explicit_legacy_updates:
+        explicit_legacy_updates["timestamp"] = explicit_legacy_updates["start_time"]
 
     for role in MAPPING_FIELD_PATTERNS:
-        val = normalized_in.get(role)
-        if val:
-            if val not in vis_names or val in sec_ctx.hidden_columns:
-                raise ValueError(f"ستون '{val}' در داده‌های قابل دسترس یافت نشد یا توسط CLS مخفی است")
-            cleaned[role] = val
-        else:
-            cleaned[role] = None
+        if role in explicit_legacy_updates:
+            val = explicit_legacy_updates[role]
+            if val in (None, "", "__NONE__"):
+                cleaned[role] = None
+            else:
+                if val not in vis_names or val in sec_ctx.hidden_columns:
+                    raise ValueError(f"ستون '{val}' در داده‌های قابل دسترس یافت نشد یا توسط CLS مخفی است")
+                cleaned[role] = val
+        elif replace_all or role not in cleaned:
+            cleaned.setdefault(role, None)
 
     for opt_k in ("wait_unit", "standard_unit", "display_unit"):
-        if opt_k in normalized_in and normalized_in[opt_k] in ("seconds", "minutes", "hours", "days"):
-            cleaned[opt_k] = str(normalized_in[opt_k])
+        if opt_k in raw_in and raw_in[opt_k] in ("seconds", "minutes", "hours", "days"):
+            cleaned[opt_k] = str(raw_in[opt_k])
     for list_k in ("finished_status_values", "pending_status_values"):
-        if list_k in normalized_in and isinstance(normalized_in[list_k], list):
-            cleaned[list_k] = [str(x).strip() for x in normalized_in[list_k] if str(x).strip()]
+        if list_k in raw_in and isinstance(raw_in[list_k], list):
+            cleaned[list_k] = [str(x).strip() for x in raw_in[list_k] if str(x).strip()]
 
-    row = (
-        db.query(ProcessDatasetMapping)
-        .filter(
-            ProcessDatasetMapping.organization_id == user.organization_id,
-            ProcessDatasetMapping.dataset_id == ds.id,
-        )
-        .first()
-    )
     now = datetime.now(timezone.utc)
     if not row:
         row = ProcessDatasetMapping(
@@ -530,8 +554,9 @@ def save_event_log_mapping(
         row.reference_sequence_json = [str(s).strip() for s in reference_sequence if str(s).strip()]
     row.user_confirmed = bool(confirmed)
     row.confidence_json = {k: (1.0 if v else 0.0) for k, v in cleaned.items() if k in MAPPING_FIELD_PATTERNS}
-    row.confirmed_by = user.id if confirmed else None
-    row.confirmed_at = now if confirmed else None
+    row.confirmed_by = user.id if confirmed else row.confirmed_by
+    row.confirmed_at = now if confirmed else row.confirmed_at
+    row.updated_at = now
     db.commit()
     cache_manager.invalidate_dataset(ds.id)
     return infer_event_log_mapping(db, ds, user)
