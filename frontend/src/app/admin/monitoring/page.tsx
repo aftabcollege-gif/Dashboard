@@ -1,36 +1,98 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
-import { Activity, Cpu, Download, Search, Trash2 } from "lucide-react";
+import React, { useCallback, useEffect, useState } from "react";
+import { Activity, CheckCircle2, Cpu, Download, Search, ShieldAlert, Trash2, XCircle } from "lucide-react";
 import AppShell from "@/components/layout/AppShell";
+import PermissionGuard from "@/components/common/PermissionGuard";
 import { apiDownload, apiFetch } from "@/lib/api";
 import { useBi } from "@/lib/context";
 
 export default function MonitoringAdminPage() {
-  const { user, showToast } = useBi();
+  const { user, locale, showToast } = useBi();
+  const isFa = locale === "fa";
   const [auditLogs, setAuditLogs] = useState<any[]>([]);
   const [perf, setPerf] = useState<any>(null);
+  const [telemetry, setTelemetry] = useState<any | null>(null);
+  const [bgJobs, setBgJobs] = useState<any[]>([]);
+  const [systemErrors, setSystemErrors] = useState<any[]>([]);
+  const [errSourceFilter, setErrSourceFilter] = useState<string>("");
+  const [errStatusFilter, setErrStatusFilter] = useState<string>("open");
+  const [selectedError, setSelectedError] = useState<any>(null);
   const [search, setSearch] = useState("");
   const [selectedDiff, setSelectedDiff] = useState<any>(null);
+  const [loadErrors, setLoadErrors] = useState<string[]>([]);
 
-  const load = () => {
-    apiFetch(`/monitoring/audit-logs?search=${encodeURIComponent(search)}&limit=100`).then(setAuditLogs).catch(() => {});
-    apiFetch("/monitoring/performance").then(setPerf).catch(() => {});
-  };
+  const load = useCallback(async () => {
+    const errs: string[] = [];
+    const errQuery = new URLSearchParams();
+    if (errStatusFilter) errQuery.set("status", errStatusFilter);
+    if (errSourceFilter) errQuery.set("source", errSourceFilter);
+    errQuery.set("limit", "100");
+    const [logsRes, perfRes, telRes, jobsRes, sysErrRes] = await Promise.allSettled([
+      apiFetch(`/monitoring/audit-logs?search=${encodeURIComponent(search)}&limit=100`),
+      apiFetch("/monitoring/performance"),
+      apiFetch("/monitoring/form-telemetry"),
+      apiFetch("/jobs?limit=25"),
+      apiFetch(`/monitoring/errors?${errQuery.toString()}`),
+    ]);
+    if (logsRes.status === "fulfilled") {
+      setAuditLogs(Array.isArray(logsRes.value) ? logsRes.value : []);
+    } else {
+      errs.push(`Audit Logs: ${logsRes.reason?.message || "Failed to load"}`);
+    }
+    if (perfRes.status === "fulfilled") {
+      setPerf(perfRes.value || null);
+    } else {
+      errs.push(`Performance Telemetry: ${perfRes.reason?.message || "Failed to load"}`);
+    }
+    if (telRes.status === "fulfilled") {
+      setTelemetry(telRes.value || null);
+    }
+    if (jobsRes.status === "fulfilled") {
+      setBgJobs(Array.isArray(jobsRes.value) ? jobsRes.value : []);
+    }
+    if (sysErrRes.status === "fulfilled") {
+      setSystemErrors(Array.isArray(sysErrRes.value?.errors) ? sysErrRes.value.errors : []);
+    }
+    setLoadErrors(errs);
+  }, [search, errStatusFilter, errSourceFilter]);
 
   useEffect(() => {
     if (user) load();
-  }, [user]);
+  }, [user, load]);
 
   const handleInvalidateCache = async () => {
-    await apiFetch("/monitoring/cache/invalidate", { method: "POST" });
-    showToast("Layer 3 Cache invalidated");
-    load();
+    try {
+      await apiFetch("/monitoring/cache/invalidate", { method: "POST" });
+      showToast("Layer 3 Cache invalidated");
+      await load();
+    } catch (err: any) {
+      showToast(err?.message || "Failed to invalidate cache");
+    }
+  };
+
+  const handleExportAudit = async () => {
+    try {
+      await apiDownload("/monitoring/audit-logs/export", "audit_logs.csv");
+    } catch (err: any) {
+      showToast(err?.message || "Failed to export audit logs");
+    }
+  };
+
+  const handleResolveError = async (errId: string) => {
+    try {
+      await apiFetch(`/monitoring/errors/${errId}/resolve`, { method: "POST" });
+      showToast(isFa ? "خطا به عنوان حل‌شده علامت‌گذاری شد" : "Error marked resolved");
+      load();
+    } catch (err: any) {
+      showToast(err?.message || "Failed to resolve error");
+    }
   };
 
   return (
     <AppShell>
-      <div className="space-y-6">
+      <PermissionGuard resourceType="admin" action="view" fallbackPath="/">
+        <div className="space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h1 className="text-xl font-bold flex items-center gap-2">
@@ -44,11 +106,23 @@ export default function MonitoringAdminPage() {
             <button onClick={handleInvalidateCache} className="px-3 py-2 rounded-lg border text-xs font-semibold flex items-center gap-1" style={{ borderColor: "var(--bi-border)", background: "var(--bi-card)" }}>
               <Trash2 className="w-3.5 h-3.5 text-amber-500" /> Clear Cache
             </button>
-            <button onClick={() => apiDownload("/monitoring/audit-logs/export", "audit_logs.csv")} className="px-3 py-2 rounded-lg text-xs font-semibold text-white flex items-center gap-1" style={{ background: "var(--bi-primary)" }}>
+            <button onClick={handleExportAudit} className="px-3 py-2 rounded-lg text-xs font-semibold text-white flex items-center gap-1" style={{ background: "var(--bi-primary)" }}>
               <Download className="w-3.5 h-3.5" /> Export Audit CSV
             </button>
           </div>
         </div>
+
+        {loadErrors.length > 0 && (
+          <div className="p-3 rounded-xl border border-red-500/40 bg-red-500/10 text-xs space-y-1 text-red-400">
+            <div className="font-bold text-red-500 flex items-center gap-1.5">
+              <ShieldAlert className="w-4 h-4 shrink-0" />
+              Failed to load monitoring data:
+            </div>
+            {loadErrors.map((e, i) => (
+              <div key={i}>{e}</div>
+            ))}
+          </div>
+        )}
 
         {/* Performance Telemetry */}
         {perf && (
@@ -129,7 +203,160 @@ export default function MonitoringAdminPage() {
             </div>
           )}
         </div>
-      </div>
+
+        {/* Form Validation Telemetry & Background Jobs */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 text-xs">
+          <div className="bi-card p-4 space-y-2">
+            <h2 className="text-sm font-bold">Form Validation Telemetry (Privacy-Safe Aggregated)</h2>
+            {telemetry?.summary?.length ? (
+              <div className="space-y-1.5 max-h-60 overflow-auto">
+                {telemetry.summary.map((t: any, idx: number) => (
+                  <div key={idx} className="p-2 rounded border flex items-center justify-between" style={{ borderColor: "var(--bi-border)" }}>
+                    <span>
+                      <strong>{t.form_name}</strong> · <code>{t.field_key}</code> ({t.error_code})
+                    </span>
+                    <span className="font-mono font-bold text-amber-500">{t.total}</span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="opacity-70 py-4">No validation telemetry events logged yet.</div>
+            )}
+          </div>
+
+          <div className="bi-card p-4 space-y-2">
+            <h2 className="text-sm font-bold">Background Jobs & Cooperative Cancellation</h2>
+            {bgJobs.length ? (
+              <div className="space-y-1.5 max-h-60 overflow-auto">
+                {bgJobs.map((j) => (
+                  <div key={j.id} className="p-2 rounded border flex items-center justify-between gap-2" style={{ borderColor: "var(--bi-border)" }}>
+                    <div>
+                      <div className="font-semibold">{j.title || j.job_type}</div>
+                      <div className="text-[11px] opacity-70">{j.status} · {j.progress_pct}%</div>
+                    </div>
+                    {(j.status === "queued" || j.status === "running") && !j.cancel_requested && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await apiFetch(`/jobs/${j.id}/cancel`, { method: "POST" });
+                          showToast("Cancellation requested");
+                          load();
+                        }}
+                        className="px-2.5 py-1 rounded border border-red-500/40 text-red-500 flex items-center gap-1"
+                      >
+                        <XCircle className="w-3.5 h-3.5" /> Cancel
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="opacity-70 py-4">No background jobs in queue.</div>
+            )}
+          </div>
+        </div>
+
+        {/* Axis 4: Central System Error Center (Backend + Frontend) */}
+        <div className="bi-card p-5 space-y-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-bold flex items-center gap-1.5">
+              <ShieldAlert className="w-4 h-4 text-red-500" />
+              {isFa ? `مرکز مدیریت خطاهای سیستم (${systemErrors.length})` : `Central System Error Log (${systemErrors.length})`}
+            </h2>
+            <div className="flex flex-wrap gap-2">
+              <select
+                value={errSourceFilter}
+                onChange={(e) => setErrSourceFilter(e.target.value)}
+                className="px-2.5 py-1.5 rounded border text-xs"
+                style={{ background: "var(--bi-surface)", color: "var(--bi-text)", borderColor: "var(--bi-border)" }}
+              >
+                <option value="">{isFa ? "همه منابع (سرور + کلاینت)" : "All Sources"}</option>
+                <option value="backend">Backend (500 / Exceptions)</option>
+                <option value="frontend">Frontend (UI / Boundaries)</option>
+              </select>
+              <select
+                value={errStatusFilter}
+                onChange={(e) => setErrStatusFilter(e.target.value)}
+                className="px-2.5 py-1.5 rounded border text-xs"
+                style={{ background: "var(--bi-surface)", color: "var(--bi-text)", borderColor: "var(--bi-border)" }}
+              >
+                <option value="open">{isFa ? "باز (حل‌نشده)" : "Open"}</option>
+                <option value="resolved">{isFa ? "حل‌شده" : "Resolved"}</option>
+                <option value="all">{isFa ? "همه" : "All"}</option>
+              </select>
+            </div>
+          </div>
+
+          {systemErrors.length > 0 ? (
+            <div className="overflow-x-auto max-h-80">
+              <table className="w-full">
+                <thead>
+                  <tr className="border-b text-start" style={{ borderColor: "var(--bi-border)" }}>
+                    <th className="py-2 text-start">{isFa ? "زمان" : "Time"}</th>
+                    <th className="py-2 text-start">{isFa ? "منبع" : "Source"}</th>
+                    <th className="py-2 text-start">{isFa ? "کد خطا / شناسه درخواست" : "Code / Request ID"}</th>
+                    <th className="py-2 text-start">{isFa ? "مسیر" : "Route"}</th>
+                    <th className="py-2 text-start">{isFa ? "پیام خطا" : "Message"}</th>
+                    <th className="py-2 text-start">{isFa ? "عملیات" : "Actions"}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {systemErrors.map((e) => (
+                    <tr key={e.id} className="border-b" style={{ borderColor: "var(--bi-border)" }}>
+                      <td className="py-2 whitespace-nowrap">{e.created_at ? new Date(e.created_at).toLocaleString() : "—"}</td>
+                      <td className="py-2">
+                        <span className={`px-2 py-0.5 rounded font-semibold ${e.source === "backend" ? "bg-red-500/15 text-red-500" : "bg-amber-500/15 text-amber-500"}`}>
+                          {e.source}
+                        </span>
+                      </td>
+                      <td className="py-2 font-mono text-[11px]">
+                        <div>{e.error_code}</div>
+                        {e.request_id && <div className="opacity-70">{e.request_id}</div>}
+                      </td>
+                      <td className="py-2 font-mono text-[11px] max-w-[180px] truncate">{e.route || "—"}</td>
+                      <td className="py-2 max-w-[260px] truncate">{e.message}</td>
+                      <td className="py-2 whitespace-nowrap flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedError(selectedError?.id === e.id ? null : e)}
+                          className="underline text-blue-500"
+                        >
+                          {isFa ? "جزئیات" : "Inspect"}
+                        </button>
+                        {!e.resolved && (
+                          <button
+                            type="button"
+                            onClick={() => handleResolveError(e.id)}
+                            className="px-2 py-0.5 rounded bg-emerald-600 text-white font-semibold inline-flex items-center gap-1"
+                          >
+                            <CheckCircle2 className="w-3 h-3" /> {isFa ? "حل شد" : "Resolve"}
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <div className="opacity-70 py-4">{isFa ? "هیچ خطای سیستمی ثبت نشده است." : "No matching system errors recorded."}</div>
+          )}
+
+          {selectedError && (
+            <div className="p-3 rounded-lg border font-mono text-[11px] space-y-2" style={{ borderColor: "var(--bi-border)" }}>
+              <div className="flex justify-between font-bold">
+                <span>{selectedError.error_code} · {selectedError.request_id || selectedError.id}</span>
+                <button type="button" onClick={() => setSelectedError(null)} className="underline">Close</button>
+              </div>
+              <div>{selectedError.message}</div>
+              {selectedError.stack_preview && (
+                <pre className="p-2 rounded bg-slate-500/10 overflow-x-auto max-h-48 whitespace-pre-wrap">{selectedError.stack_preview}</pre>
+              )}
+            </div>
+          )}
+        </div>
+        </div>
+      </PermissionGuard>
     </AppShell>
   );
 }

@@ -6,6 +6,9 @@
 @import "@fontsource/vazirmatn/500.css";
 @import "@fontsource/vazirmatn/700.css";
 @import "react-grid-layout/css/styles.css";
+@import "bpmn-js/dist/assets/diagram-js.css";
+@import "bpmn-js/dist/assets/bpmn-js.css";
+@import "bpmn-js/dist/assets/bpmn-font/css/bpmn-embedded.css";
 
 @tailwind base;
 @tailwind components;
@@ -64,6 +67,16 @@ html[dir="rtl"] body {
   -webkit-backdrop-filter: blur(var(--bi-blur));
 }
 
+.react-grid-layout {
+  direction: ltr !important;
+}
+
+.react-grid-item {
+  left: 0;
+  top: 0;
+  right: auto;
+}
+
 .react-grid-item.react-grid-placeholder {
   background: rgba(37, 99, 235, 0.14) !important;
   border: 2px dashed var(--bi-primary) !important;
@@ -72,4 +85,22 @@ html[dir="rtl"] body {
 
 .react-resizable-handle {
   z-index: 20;
+}
+
+.bjs-container {
+  direction: ltr !important;
+  font-family: Vazirmatn, Inter, sans-serif;
+}
+
+.bjs-powered-by {
+  opacity: 0.35;
+}
+
+/* Compact density preset */
+html[data-density="compact"] .bi-card {
+  border-radius: 8px;
+}
+
+html[data-density="compact"] main {
+  padding: 0.75rem !important;
 }

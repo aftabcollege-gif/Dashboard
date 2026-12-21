@@ -4,20 +4,27 @@ import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { ArrowRight, Bot, Database, FolderKanban, Layers, Plus, RefreshCw, ShieldCheck } from "lucide-react";
 import AppShell from "@/components/layout/AppShell";
+import { IntelligentDashboardStudio } from "@/components/ai/IntelligentDashboardStudio";
 import { PersianAssistantPanel } from "@/components/ai/PersianAssistantPanel";
 import { apiFetch } from "@/lib/api";
 import { useBi } from "@/lib/context";
 import { mergeDemoDashboardList } from "@/lib/demoStore";
+import { hasAnyPermission, hasPermission } from "@/lib/permissions";
 
 export default function HomePage() {
-  const { user, locale, t, showToast, authStatus } = useBi();
+  const { user, locale, t, authStatus } = useBi();
   const isFa = locale === "fa";
   const [dashboards, setDashboards] = useState<any[]>([]);
   const [datasets, setDatasets] = useState<any[]>([]);
   const [etlMon, setEtlMon] = useState<any>(null);
   const [aiDatasetId, setAiDatasetId] = useState("");
-  const [generating, setGenerating] = useState(false);
+  const [showSmartStudio, setShowSmartStudio] = useState(false);
   const [targetDashId, setTargetDashId] = useState("");
+
+  const canBuildDashboards = hasAnyPermission(user, [["dashboard", "add"], ["dashboard", "edit"]]);
+  const canConnectData = hasAnyPermission(user, [["data_source", "add"], ["dataset", "add"]]);
+  const canViewDatasets = hasPermission(user, "dataset", "view");
+  const canViewEtl = hasAnyPermission(user, [["data_source", "edit"], ["dataset", "add"], ["admin", "view"]]);
 
   const loadDashboards = useCallback(() => {
     apiFetch<any[]>("/dashboards")
@@ -32,30 +39,22 @@ export default function HomePage() {
   useEffect(() => {
     if (!user) return;
     loadDashboards();
-    apiFetch<any[]>("/datasets")
-      .then((ds) => {
-        setDatasets(ds);
-        if (ds[0]) setAiDatasetId(ds[0].id);
-      })
-      .catch(() => {});
-    apiFetch("/etl/monitor").then(setEtlMon).catch(() => {});
-  }, [user, loadDashboards]);
-
-  const handleAiBuild = async () => {
-    if (!aiDatasetId) return;
-    setGenerating(true);
-    try {
-      const res = await apiFetch<{ dashboard_id: string }>("/ai/generate-dashboard", {
-        method: "POST",
-        body: JSON.stringify({ dataset_id: aiDatasetId }),
-      });
-      showToast(isFa ? "داشبورد هوشمند ساخته شد!" : "AI Dashboard generated!");
-      window.location.href = `/dashboards/${res.dashboard_id}`;
-    } catch (err: any) {
-      showToast(err.message);
-    } finally {
-      setGenerating(false);
+    if (canViewDatasets) {
+      apiFetch<any[]>("/datasets")
+        .then((ds) => {
+          setDatasets(ds);
+          if (ds[0]) setAiDatasetId(ds[0].id);
+        })
+        .catch(() => {});
     }
+    if (canViewEtl) {
+      apiFetch("/etl/monitor").then(setEtlMon).catch(() => {});
+    }
+  }, [user, loadDashboards, canViewDatasets, canViewEtl]);
+
+  const handleAiBuild = () => {
+    if (!aiDatasetId) return;
+    setShowSmartStudio(true);
   };
 
   return (
@@ -69,13 +68,15 @@ export default function HomePage() {
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <Link
-              href="/data-sources"
-              className="px-3 sm:px-4 py-2 rounded-lg border text-xs font-semibold flex items-center gap-1.5"
-              style={{ borderColor: "var(--bi-border)", background: "var(--bi-card)" }}
-            >
-              <Database className="w-4 h-4 shrink-0" /> {isFa ? "اتصال داده / آپلود اکسل" : "Connect Data / Upload Excel"}
-            </Link>
+            {canConnectData && (
+              <Link
+                href="/data-sources"
+                className="px-3 sm:px-4 py-2 rounded-lg border text-xs font-semibold flex items-center gap-1.5"
+                style={{ borderColor: "var(--bi-border)", background: "var(--bi-card)" }}
+              >
+                <Database className="w-4 h-4 shrink-0" /> {isFa ? "اتصال داده / آپلود اکسل" : "Connect Data / Upload Excel"}
+              </Link>
+            )}
             <Link
               href="/dashboards"
               className="px-3 sm:px-4 py-2 rounded-lg text-xs font-semibold text-white flex items-center gap-1.5"
@@ -87,7 +88,7 @@ export default function HomePage() {
         </div>
 
         {/* Summary Cards */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+        <div className={`grid grid-cols-2 ${canViewDatasets || canViewEtl ? "lg:grid-cols-4" : "lg:grid-cols-2"} gap-3 sm:gap-4`}>
           <div className="bi-card p-3.5 sm:p-4">
             <div className="flex items-center justify-between text-xs" style={{ color: "var(--bi-muted)" }}>
               <span>{isFa ? "داشبوردهای در دسترس" : "Accessible Dashboards"}</span>
@@ -95,20 +96,24 @@ export default function HomePage() {
             </div>
             <div className="text-xl sm:text-2xl font-bold mt-2">{dashboards.length}</div>
           </div>
-          <div className="bi-card p-3.5 sm:p-4">
-            <div className="flex items-center justify-between text-xs" style={{ color: "var(--bi-muted)" }}>
-              <span>{isFa ? "دیتاست‌های انبار داده" : "Warehouse Datasets"}</span>
-              <Layers className="w-4 h-4 text-emerald-500 shrink-0" />
+          {canViewDatasets && (
+            <div className="bi-card p-3.5 sm:p-4">
+              <div className="flex items-center justify-between text-xs" style={{ color: "var(--bi-muted)" }}>
+                <span>{isFa ? "دیتاست‌های انبار داده" : "Warehouse Datasets"}</span>
+                <Layers className="w-4 h-4 text-emerald-500 shrink-0" />
+              </div>
+              <div className="text-xl sm:text-2xl font-bold mt-2">{datasets.length}</div>
             </div>
-            <div className="text-xl sm:text-2xl font-bold mt-2">{datasets.length}</div>
-          </div>
-          <div className="bi-card p-3.5 sm:p-4">
-            <div className="flex items-center justify-between text-xs" style={{ color: "var(--bi-muted)" }}>
-              <span>{isFa ? "پایپ‌لاین‌های فعال ETL" : "ETL Pipelines Active"}</span>
-              <RefreshCw className="w-4 h-4 text-amber-500 shrink-0" />
+          )}
+          {canViewEtl && (
+            <div className="bi-card p-3.5 sm:p-4">
+              <div className="flex items-center justify-between text-xs" style={{ color: "var(--bi-muted)" }}>
+                <span>{isFa ? "پایپ‌لاین‌های فعال ETL" : "ETL Pipelines Active"}</span>
+                <RefreshCw className="w-4 h-4 text-amber-500 shrink-0" />
+              </div>
+              <div className="text-xl sm:text-2xl font-bold mt-2">{etlMon?.kpis?.pipelines_count ?? "—"}</div>
             </div>
-            <div className="text-xl sm:text-2xl font-bold mt-2">{etlMon?.kpis?.pipelines_count ?? "—"}</div>
-          </div>
+          )}
           <div className="bi-card p-3.5 sm:p-4">
             <div className="flex items-center justify-between text-xs" style={{ color: "var(--bi-muted)" }}>
               <span>{isFa ? "نقش و سطح دسترسی" : "Security Posture"}</span>
@@ -120,33 +125,35 @@ export default function HomePage() {
           </div>
         </div>
 
-        {/* Beginner-Friendly Persian Conversational Dashboard Builder & Editor */}
-        <div className="space-y-2">
-          {dashboards.length > 0 && (
-            <div dir="rtl" className="flex flex-wrap items-center justify-end gap-2 text-xs">
-              <span style={{ color: "var(--bi-muted)" }}>داشبورد هدف (برای افزودن نمودار یا ویرایش سریع):</span>
-              <select
-                value={targetDashId}
-                onChange={(e) => setTargetDashId(e.target.value)}
-                className="px-2.5 py-1.5 rounded-lg border text-xs"
-                style={{ background: "var(--bi-surface)", color: "var(--bi-text)", borderColor: "var(--bi-border)" }}
-              >
-                {dashboards.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {d.title}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-          <PersianAssistantPanel
-            dashboardId={targetDashId || dashboards[0]?.id}
-            onApplied={() => loadDashboards()}
-          />
-        </div>
+        {/* Beginner-Friendly Persian Conversational Dashboard Builder & Editor (Designers/Admins Only) */}
+        {canBuildDashboards && (
+          <div className="space-y-2">
+            {dashboards.length > 0 && (
+              <div dir="rtl" className="flex flex-wrap items-center justify-end gap-2 text-xs">
+                <span style={{ color: "var(--bi-muted)" }}>داشبورد هدف (برای افزودن نمودار یا ویرایش سریع):</span>
+                <select
+                  value={targetDashId}
+                  onChange={(e) => setTargetDashId(e.target.value)}
+                  className="px-2.5 py-1.5 rounded-lg border text-xs"
+                  style={{ background: "var(--bi-surface)", color: "var(--bi-text)", borderColor: "var(--bi-border)" }}
+                >
+                  {dashboards.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+            <PersianAssistantPanel
+              dashboardId={targetDashId || dashboards[0]?.id}
+              onApplied={() => loadDashboards()}
+            />
+          </div>
+        )}
 
-        {/* AI 1-Click Dashboard Builder Banner */}
-        {datasets.length > 0 && (
+        {/* AI 1-Click Dashboard Builder Banner (Designers/Admins Only) */}
+        {canBuildDashboards && datasets.length > 0 && (
           <div className="bi-card p-4 sm:p-5 flex flex-col md:flex-row md:items-center justify-between gap-3 sm:gap-4">
             <div className="flex items-center gap-3">
               <div className="w-10 h-10 rounded-xl bg-violet-500/15 text-violet-500 flex items-center justify-center shrink-0">
@@ -172,13 +179,27 @@ export default function HomePage() {
               </select>
               <button
                 onClick={handleAiBuild}
-                disabled={generating}
+                disabled={!aiDatasetId}
                 className="px-4 py-2 rounded-lg text-xs font-semibold text-white bg-violet-600 hover:bg-violet-700 w-full sm:w-auto shrink-0"
               >
-                {generating ? "..." : isFa ? "تولید خودکار داشبورد" : "Auto-Generate Dashboard"}
+                {isFa ? "تحلیل و انتخاب KPIها ← ساخت داشبورد" : "Analyze & Confirm KPIs → Generate"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowSmartStudio((s) => !s)}
+                className="px-4 py-2 rounded-lg text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 w-full sm:w-auto shrink-0"
+              >
+                {showSmartStudio ? "بستن استودیو" : isFa ? "باز کردن استودیوی KPI" : "Smart KPI Studio"}
               </button>
             </div>
           </div>
+        )}
+
+        {canBuildDashboards && showSmartStudio && aiDatasetId && (
+          <IntelligentDashboardStudio
+            initialDatasetId={aiDatasetId}
+            onClose={() => setShowSmartStudio(false)}
+          />
         )}
 
         {/* Dashboards Grid */}

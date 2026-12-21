@@ -6,9 +6,11 @@ import { usePathname } from "next/navigation";
 import {
   Activity,
   BarChart3,
+  ClipboardList,
   Database,
   FileSpreadsheet,
   FolderKanban,
+  GitBranch,
   Home,
   Languages,
   Layers,
@@ -17,12 +19,19 @@ import {
   Menu,
   Palette,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Terminal,
+  Workflow,
   X,
 } from "lucide-react";
 import { apiFetch, setStoredToken } from "@/lib/api";
+import ErrorBoundary from "@/components/common/ErrorBoundary";
+import { isDemoPreviewMode } from "@/lib/demoStore";
 import { useBi } from "@/lib/context";
+import { hasAnyPermission, hasPermission } from "@/lib/permissions";
+import { APP_VERSION } from "@/lib/version";
 
 function InitialSetupScreen() {
   const { t, locale, setLocale, refreshUser, authStatus, showToast } = useBi();
@@ -72,7 +81,11 @@ function InitialSetupScreen() {
           setup_token: setupToken || undefined,
         }),
       });
-      setStoredToken(res.access_token);
+      if (isDemoPreviewMode()) {
+        setStoredToken(res.access_token);
+      } else {
+        setStoredToken(null);
+      }
       if (typeof window !== "undefined" && window.location.search.includes("setup_token")) {
         window.history.replaceState({}, "", window.location.pathname);
       }
@@ -194,7 +207,7 @@ function InitialSetupScreen() {
               <input
                 value={setupToken}
                 onChange={(e) => setSetupToken(e.target.value)}
-                placeholder="Paste setup token from %LocalAppData%\NexusBI\config\setup_token.txt"
+                placeholder="Paste setup token from C:\ProgramData\NexusBI\config\setup_token.txt"
                 className="w-full px-3 py-2 rounded-lg border text-xs font-mono bg-transparent"
                 style={{ borderColor: "var(--bi-border)" }}
                 required
@@ -229,16 +242,26 @@ function InitialSetupScreen() {
 }
 
 function LoginScreen() {
-  const { t, locale, setLocale, refreshUser, showToast, authStatus } = useBi();
+  const { t, locale, setLocale, refreshUser, showToast, authStatus, sessionExpiredReason } = useBi();
   const demoMode = authStatus?.demo_mode === true;
+  const configuredDomains = Array.isArray(authStatus?.ad_domains) ? authStatus.ad_domains : [];
+  const firstAdDomain = configuredDomains[0] || "";
   const [authMode, setAuthMode] = useState<"local" | "active_directory">("local");
   const [username, setUsername] = useState(demoMode ? "admin" : "");
   const [password, setPassword] = useState(demoMode ? "Admin!2026" : "");
-  const [domain, setDomain] = useState("corp.enterprise.local");
+  const [domain, setDomain] = useState(
+    firstAdDomain || (demoMode ? "corp.enterprise.local" : "")
+  );
   const [mfaRequired, setMfaRequired] = useState(false);
   const [mfaCode, setMfaCode] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (firstAdDomain) {
+      setDomain((prev) => prev || firstAdDomain);
+    }
+  }, [firstAdDomain]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -248,11 +271,11 @@ function LoginScreen() {
       const res = await apiFetch("/auth/login", {
         method: "POST",
         body: JSON.stringify({
-          username,
+          username: username.trim(),
           password,
           auth_mode: authMode,
-          domain: authMode === "active_directory" ? domain : undefined,
-          mfa_code: mfaRequired ? mfaCode : undefined,
+          domain: authMode === "active_directory" && domain.trim() ? domain.trim() : undefined,
+          mfa_code: mfaRequired ? mfaCode.replace(/[۰-۹]/g, (d) => String("۰۱۲۳۴۵۶۷۸۹".indexOf(d))).trim() : undefined,
         }),
       });
       if (res.mfa_required) {
@@ -260,7 +283,11 @@ function LoginScreen() {
         showToast("Enter your 6-digit MFA code");
         return;
       }
-      setStoredToken(res.access_token);
+      if (isDemoPreviewMode()) {
+        setStoredToken(res.access_token);
+      } else {
+        setStoredToken(null);
+      }
       await refreshUser();
     } catch (err: any) {
       setError(err.message || "Authentication failed");
@@ -332,12 +359,28 @@ function LoginScreen() {
           {authMode === "active_directory" && (
             <div>
               <label className="block text-xs font-semibold mb-1">Domain</label>
-              <input
-                value={domain}
-                onChange={(e) => setDomain(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg border text-sm bg-transparent"
-                style={{ borderColor: "var(--bi-border)" }}
-              />
+              {configuredDomains.length > 1 ? (
+                <select
+                  value={domain}
+                  onChange={(e) => setDomain(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border text-sm bg-transparent"
+                  style={{ borderColor: "var(--bi-border)" }}
+                >
+                  {configuredDomains.map((d) => (
+                    <option key={d} value={d}>
+                      {d}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  value={domain}
+                  onChange={(e) => setDomain(e.target.value)}
+                  placeholder={configuredDomains[0] || "e.g. company.local (or leave blank for default AD)"}
+                  className="w-full px-3 py-2 rounded-lg border text-sm bg-transparent"
+                  style={{ borderColor: "var(--bi-border)" }}
+                />
+              )}
             </div>
           )}
           <div>
@@ -376,7 +419,16 @@ function LoginScreen() {
               />
             </div>
           )}
-          {error && <div className="text-xs text-red-500 font-medium">{error}</div>}
+          {sessionExpiredReason && !error && (
+            <div role="status" className="text-xs px-3 py-2 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-300 font-medium">
+              {sessionExpiredReason}
+            </div>
+          )}
+          {error && (
+            <div role="alert" aria-live="polite" className="text-xs text-red-500 font-medium">
+              {error}
+            </div>
+          )}
           <button
             type="submit"
             disabled={busy}
@@ -422,7 +474,20 @@ function LoginScreen() {
 }
 
 export default function AppShell({ children }: { children: React.ReactNode }) {
-  const { user, authStatus, loadingAuth, t, locale, setLocale, logout } = useBi();
+  const {
+    user,
+    authStatus,
+    loadingAuth,
+    t,
+    locale,
+    setLocale,
+    logout,
+    preferences,
+    updatePreferences,
+    sessionRemainingSec,
+    sessionWarningActive,
+    extendSession,
+  } = useBi();
   const pathname = usePathname();
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
@@ -444,14 +509,47 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
 
   const navItems = [
     { href: "/", label: t("home"), icon: Home },
-    { href: "/dashboards", label: t("dashboards"), icon: FolderKanban },
-    { href: "/data-sources", label: t("dataSources"), icon: Database },
-    { href: "/datasets", label: t("datasets"), icon: Layers },
-    { href: "/query-builder", label: t("queryBuilder"), icon: Terminal },
-    { href: "/etl", label: t("etl"), icon: RefreshCw },
-    { href: "/reports", label: t("reports"), icon: FileSpreadsheet },
-    { href: "/admin/security", label: t("security"), icon: ShieldCheck },
-    { href: "/admin/monitoring", label: t("monitoring"), icon: Activity },
+    ...(hasPermission(user, "dashboard", "view")
+      ? [{ href: "/dashboards", label: t("dashboards"), icon: FolderKanban }]
+      : []),
+    ...(hasAnyPermission(user, [["dashboard", "add"], ["dashboard", "edit"]])
+      ? [{ href: "/descriptive-builder", label: t("descriptiveBuilder"), icon: Sparkles }]
+      : []),
+    ...(hasAnyPermission(user, [["process_intel", "design"], ["process_intel", "extract_image"]])
+      ? [{ href: "/process-studio", label: t("processStudio"), icon: GitBranch }]
+      : []),
+    ...(hasPermission(user, "process_intel", "view")
+      ? [{ href: "/process-intelligence", label: t("processIntelligence"), icon: Workflow }]
+      : []),
+    ...(hasAnyPermission(user, [["form", "create"], ["form", "edit"]])
+      ? [{ href: "/forms", label: t("formsBuilder"), icon: ClipboardList }]
+      : hasAnyPermission(user, [["form", "submit"], ["form", "view"]])
+      ? [{ href: "/forms", label: t("dataEntryForms"), icon: ClipboardList }]
+      : []),
+    ...(hasPermission(user, "security_log", "view")
+      ? [{ href: "/security-intel", label: t("securityIntel"), icon: ShieldAlert }]
+      : []),
+    ...(hasPermission(user, "data_source", "view")
+      ? [{ href: "/data-sources", label: t("dataSources"), icon: Database }]
+      : []),
+    ...(hasPermission(user, "dataset", "view")
+      ? [{ href: "/datasets", label: t("datasets"), icon: Layers }]
+      : []),
+    ...(hasAnyPermission(user, [["query", "execute"], ["query", "view"]])
+      ? [{ href: "/query-builder", label: t("queryBuilder"), icon: Terminal }]
+      : []),
+    ...(hasAnyPermission(user, [["data_source", "edit"], ["dataset", "add"], ["dataset", "edit"]])
+      ? [{ href: "/etl", label: t("etl"), icon: RefreshCw }]
+      : []),
+    ...(hasAnyPermission(user, [["export", "view"], ["dashboard", "view"]])
+      ? [{ href: "/reports", label: t("reports"), icon: FileSpreadsheet }]
+      : []),
+    ...(hasPermission(user, "admin", "view")
+      ? [
+          { href: "/admin/security", label: t("security"), icon: ShieldCheck },
+          { href: "/admin/monitoring", label: t("monitoring"), icon: Activity },
+        ]
+      : []),
     { href: "/settings", label: t("settings"), icon: Palette },
   ];
 
@@ -524,14 +622,26 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
               {user.profile?.region ? ` · ${user.profile.region}` : ""}
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
             <button
-              onClick={() => setLocale(locale === "en" ? "fa" : "en")}
+              onClick={() => updatePreferences({ locale: locale === "en" ? "fa" : "en" })}
               className="flex-1 py-1.5 px-2 rounded-lg border text-xs font-medium flex items-center justify-center gap-1 hover:opacity-80"
               style={{ borderColor: "var(--bi-border)" }}
             >
               <Languages className="w-3.5 h-3.5" />
               {locale === "en" ? "فارسی (RTL)" : "English (LTR)"}
+            </button>
+            <button
+              onClick={() =>
+                updatePreferences({
+                  density: preferences.density === "compact" ? "comfortable" : "compact",
+                })
+              }
+              title={locale === "fa" ? "تغییر تراکم نمایش" : "Toggle compact density"}
+              className="py-1.5 px-2 rounded-lg border text-[11px] font-medium hover:opacity-80"
+              style={{ borderColor: "var(--bi-border)" }}
+            >
+              {preferences.density === "compact" ? (locale === "fa" ? "فشرده" : "Compact") : (locale === "fa" ? "استاندارد" : "Normal")}
             </button>
             <button
               onClick={logout}
@@ -542,6 +652,15 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
               <LogOut className="w-3.5 h-3.5" />
             </button>
           </div>
+          <Link
+            href="/settings#about"
+            className="flex items-center justify-between px-2 py-1 rounded text-[10px] opacity-75 hover:opacity-100 transition"
+            style={{ color: "var(--bi-muted)" }}
+            title={locale === "fa" ? "درباره سامانه و یادداشت انتشار" : "About & Release Notes"}
+          >
+            <span>{locale === "fa" ? "نسخه سامانه" : "Platform Version"}</span>
+            <span className="font-mono font-bold">v{APP_VERSION}</span>
+          </Link>
         </div>
       </aside>
 
@@ -595,9 +714,56 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
               )}
             </div>
           )}
-          {children}
+          <ErrorBoundary locale={locale}>
+            {children}
+          </ErrorBoundary>
         </main>
       </div>
+
+      {/* Axis 9: Session Idle Expiry Countdown Modal */}
+      {sessionWarningActive && sessionRemainingSec !== null && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-[120] bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div className="bi-card max-w-sm w-full p-5 space-y-4 border border-amber-500/40 shadow-2xl">
+            <div className="flex items-center gap-2.5 text-amber-500">
+              <ShieldAlert className="w-5 h-5 shrink-0" />
+              <h3 className="text-sm font-bold">
+                {locale === "fa" ? "هشدار پایان مهلت نشست" : "Session Expiring Soon"}
+              </h3>
+            </div>
+            <p className="text-xs leading-relaxed" style={{ color: "var(--bi-muted)" }}>
+              {locale === "fa"
+                ? "به دلیل عدم فعالیت، نشست کاری شما تا چند لحظه دیگر به‌صورت خودکار بسته می‌شود:"
+                : "Your session is about to expire due to inactivity:"}
+            </p>
+            <div className="text-center py-2 rounded-lg bg-amber-500/10 font-mono text-2xl font-bold text-amber-600 dark:text-amber-300">
+              {String(Math.floor(sessionRemainingSec / 60)).padStart(2, "0")}:
+              {String(sessionRemainingSec % 60).padStart(2, "0")}
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={logout}
+                className="px-3 py-2 rounded-lg border text-xs font-semibold hover:opacity-80"
+                style={{ borderColor: "var(--bi-border)" }}
+              >
+                {locale === "fa" ? "خروج" : "Sign Out"}
+              </button>
+              <button
+                type="button"
+                onClick={extendSession}
+                className="px-4 py-2 rounded-lg text-xs font-semibold text-white hover:opacity-90"
+                style={{ background: "var(--bi-primary)" }}
+              >
+                {locale === "fa" ? "تمدید نشست" : "Stay Signed In"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

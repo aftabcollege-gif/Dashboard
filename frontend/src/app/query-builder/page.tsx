@@ -5,6 +5,7 @@ import CodeMirror from "@uiw/react-codemirror";
 import { sql } from "@codemirror/lang-sql";
 import { Code2, LayoutGrid, Play, Save, Sparkles, Wand2 } from "lucide-react";
 import AppShell from "@/components/layout/AppShell";
+import PermissionGuard from "@/components/common/PermissionGuard";
 import WidgetRenderer from "@/components/charts/WidgetRenderer";
 import { apiFetch } from "@/lib/api";
 import { CHART_REGISTRY } from "@/lib/chart-registry";
@@ -46,7 +47,7 @@ export default function QueryBuilderPage() {
     apiFetch("/datasets").then((ds) => {
       setDatasets(ds);
       if (ds[0] && !selectedDsId) setSelectedDsId(ds[0].id);
-    }).catch(() => {});
+    }).catch((err: any) => showToast(err?.message || "خطا در بارگذاری دیتاست‌ها"));
     apiFetch("/dashboards").then((d) => {
       setDashboards(d);
       if (d[0] && !targetDashId) setTargetDashId(d[0].id);
@@ -77,8 +78,9 @@ export default function QueryBuilderPage() {
         }),
       });
       setResult(res);
-      if (res.explain_plan) {
-        setPlan(Array.isArray(res.explain_plan) ? res.explain_plan : [String(res.explain_plan)]);
+      const rawPlan = res.query_plan ?? res.explain_plan;
+      if (rawPlan) {
+        setPlan(Array.isArray(rawPlan) ? rawPlan : [String(rawPlan)]);
       }
       load();
     } catch (err: any) {
@@ -225,6 +227,7 @@ export default function QueryBuilderPage() {
 
   return (
     <AppShell>
+      <PermissionGuard anyOf={[["query", "execute"], ["query", "view"]]} fallbackPath="/dashboards">
       <div className="space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -442,7 +445,7 @@ export default function QueryBuilderPage() {
                 <div className="space-y-1 max-h-36 overflow-y-auto">
                   {history.slice(0, 10).map((h) => (
                     <div key={h.id} className="flex justify-between p-2 rounded border text-[11px]" style={{ borderColor: "var(--bi-border)" }}>
-                      <span className="font-mono truncate max-w-md">{h.sql_text}</span>
+                      <span className="font-mono truncate max-w-md">{h.sql_text || (h.query_hash ? `hash:${h.query_hash}` : h.id)}</span>
                       <span>{h.status} · {h.execution_ms} ms ({h.rows_returned} rows)</span>
                     </div>
                   ))}
@@ -452,6 +455,7 @@ export default function QueryBuilderPage() {
           </div>
         </div>
       </div>
+      </PermissionGuard>
     </AppShell>
   );
 }

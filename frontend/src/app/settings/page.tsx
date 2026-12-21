@@ -1,14 +1,22 @@
 "use client";
 
-import React, { useState } from "react";
-import { Check, Download, Palette, Plus, Shield } from "lucide-react";
+import React, { useEffect, useState } from "react";
+import { Check, Download, Info, Palette, Plus, Shield } from "lucide-react";
 import AppShell from "@/components/layout/AppShell";
 import { apiDownload, apiFetch } from "@/lib/api";
 import { useBi } from "@/lib/context";
+import { APP_VERSION, PREVIOUS_VERSION, RELEASE_DATE, RELEASE_NOTES } from "@/lib/version";
 
 export default function SettingsPage() {
-  const { user, locale, themes, activeThemeTokens, applyThemeTokens, refreshThemes, showToast } = useBi();
+  const { user, locale, themes, activeThemeTokens, applyThemeTokens, refreshThemes, showToast, preferences, updatePreferences } = useBi();
   const isFa = locale === "fa";
+  const [aboutMeta, setAboutMeta] = useState<any>(null);
+
+  useEffect(() => {
+    apiFetch("/about")
+      .then((res) => setAboutMeta(res))
+      .catch(() => {});
+  }, []);
 
   // Custom Theme Builder
   const [tName, setTName] = useState("");
@@ -52,8 +60,12 @@ export default function SettingsPage() {
   };
 
   const handleMfaSetup = async () => {
-    const res = await apiFetch<{ secret: string; provisioning_uri: string }>("/auth/mfa/setup", { method: "POST" });
-    setMfaSetup(res);
+    try {
+      const res = await apiFetch<{ secret: string; provisioning_uri: string }>("/auth/mfa/setup", { method: "POST" });
+      setMfaSetup(res);
+    } catch (err: any) {
+      showToast(err?.message || "MFA setup failed");
+    }
   };
 
   const handleMfaConfirm = async (e: React.FormEvent) => {
@@ -80,6 +92,62 @@ export default function SettingsPage() {
               ? "از بین ۸ تم حرفه‌ای (Minimal، Liquid، Glassmorphism، Dark، Light، Neon، Corporate، Material) انتخاب کنید یا تم اختصاصی بسازید."
               : "Switch across 8 built-in enterprise themes (Minimal, Liquid, Glassmorphism, Dark, Light, Neon, Corporate, Material) or design custom themes."}
           </p>
+        </div>
+
+        {/* Workspace Preferences (v1.3 Persistent) */}
+        <div className="bi-card p-4 sm:p-5 space-y-3 text-xs">
+          <h2 className="text-sm font-bold">{isFa ? "تنظیمات محیط کاربری و نمایش اعداد" : "Workspace & Number Formatting Preferences"}</h2>
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+            <div>
+              <label className="block font-semibold mb-1">{isFa ? "زبان و جهت (RTL/LTR)" : "Language & Direction"}</label>
+              <select
+                value={preferences.locale}
+                onChange={(e) => updatePreferences({ locale: e.target.value as any })}
+                className="w-full px-3 py-2 rounded border bg-transparent"
+                style={{ borderColor: "var(--bi-border)" }}
+              >
+                <option value="fa">فارسی (RTL)</option>
+                <option value="en">English (LTR)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block font-semibold mb-1">{isFa ? "تراکم چیدمان" : "Layout Density"}</label>
+              <select
+                value={preferences.density}
+                onChange={(e) => updatePreferences({ density: e.target.value as any })}
+                className="w-full px-3 py-2 rounded border bg-transparent"
+                style={{ borderColor: "var(--bi-border)" }}
+              >
+                <option value="comfortable">{isFa ? "راحت (پیش‌فرض)" : "Comfortable"}</option>
+                <option value="compact">{isFa ? "فشرده (Compact)" : "Compact"}</option>
+              </select>
+            </div>
+            <div>
+              <label className="block font-semibold mb-1">{isFa ? "صفحه شروع پیش‌فرض" : "Default Landing Page"}</label>
+              <select
+                value={preferences.default_landing_route}
+                onChange={(e) => updatePreferences({ default_landing_route: e.target.value })}
+                className="w-full px-3 py-2 rounded border bg-transparent"
+                style={{ borderColor: "var(--bi-border)" }}
+              >
+                <option value="/dashboards">{isFa ? "داشبوردها" : "Dashboards"}</option>
+                <option value="/process-studio">{isFa ? "استودیو BPMN" : "BPMN Studio"}</option>
+                <option value="/process-intelligence">{isFa ? "هوش فرآیندی" : "Process Intelligence"}</option>
+                <option value="/forms">{isFa ? "فرم‌ساز پویا" : "Dynamic Forms"}</option>
+                <option value="/security-intel">{isFa ? "مرکز عملیات امنیت" : "Security Intel"}</option>
+              </select>
+            </div>
+            <div className="flex items-end pb-2">
+              <label className="flex items-center gap-2 font-semibold cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={preferences.abbreviate_numbers}
+                  onChange={(e) => updatePreferences({ abbreviate_numbers: e.target.checked })}
+                />
+                <span>{isFa ? "خلاصه‌سازی اعداد (K / M) — پیش‌فرض: نمایش دقیق" : "Abbreviate Numbers (K/M) — Default: Exact"}</span>
+              </label>
+            </div>
+          </div>
         </div>
 
         {/* Built-in + Custom Theme Gallery */}
@@ -171,6 +239,72 @@ export default function SettingsPage() {
             )}
           </div>
         </div>
+
+        {/* About & Release Notes (Versioning Continuity) */}
+        <section id="about" className="bi-card p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-3" style={{ borderColor: "var(--bi-border)" }}>
+            <div>
+              <h2 className="text-sm font-bold flex items-center gap-2">
+                <Info className="w-4 h-4 text-blue-500" />
+                {isFa ? "درباره سامانه و یادداشت انتشار (Release Notes)" : "About Platform & Release Notes"}
+              </h2>
+              <p className="text-[11px] mt-0.5" style={{ color: "var(--bi-muted)" }}>
+                {isFa
+                  ? "نسخه‌گذاری استاندارد Semantic Versioning با حفظ کامل داده‌ها و سازگاری افزایشی از نسخه ۱.۱.۰"
+                  : "Semantic Versioning with backward-compatible incremental upgrades from v1.1.0"}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+              <span className="px-2.5 py-1 rounded-full bg-blue-500/15 text-blue-500 font-mono font-bold">
+                v{aboutMeta?.version || APP_VERSION}
+              </span>
+              <span className="px-2.5 py-1 rounded-full border font-mono" style={{ borderColor: "var(--bi-border)" }}>
+                {isFa ? `نسخه قبلی: v${aboutMeta?.previous_version || PREVIOUS_VERSION}` : `Prev: v${PREVIOUS_VERSION}`}
+              </span>
+              <span className="px-2.5 py-1 rounded-full border" style={{ borderColor: "var(--bi-border)" }}>
+                {aboutMeta?.release_date || RELEASE_DATE}
+              </span>
+            </div>
+          </div>
+
+          <div className="space-y-3">
+            {RELEASE_NOTES.map((rel) => (
+              <div
+                key={rel.version}
+                className="p-3.5 rounded-xl border space-y-2 text-xs"
+                style={{ borderColor: "var(--bi-border)", background: "rgba(100,116,139,0.04)" }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-bold flex items-center gap-2">
+                    <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-500 font-mono">v{rel.version}</span>
+                    <span>{isFa ? rel.titleFa : rel.titleEn}</span>
+                  </div>
+                  <span className="text-[11px]" style={{ color: "var(--bi-muted)" }}>{rel.date}</span>
+                </div>
+                <ul className="list-disc ps-5 space-y-1 text-[11px]">
+                  {rel.highlightsFa.map((item, idx) => (
+                    <li key={idx}>{item}</li>
+                  ))}
+                </ul>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1 text-[10px]" style={{ color: "var(--bi-muted)" }}>
+                  <div>
+                    <strong>{isFa ? "مهاجرت پایگاه‌داده:" : "DB Migration:"}</strong> {rel.migrations.join(", ")}
+                  </div>
+                  <div>
+                    <strong>{isFa ? "تغییرات ناسازگار (Breaking):" : "Breaking Changes:"}</strong>{" "}
+                    {rel.breakingChanges.length === 0 ? (isFa ? "ندارد (سازگاری کامل با گذشته)" : "None") : rel.breakingChanges.join(", ")}
+                  </div>
+                  <div>
+                    <strong>{isFa ? "راهنمای ارتقا:" : "Upgrade:"}</strong> {rel.upgradeNotesFa}
+                  </div>
+                  <div>
+                    <strong>{isFa ? "راهنمای بازگشت (Rollback):" : "Rollback:"}</strong> {rel.rollbackNotesFa}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
       </div>
     </AppShell>
   );
