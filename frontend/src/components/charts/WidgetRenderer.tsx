@@ -21,6 +21,7 @@ interface Props {
   chartInstanceRef?: React.MutableRefObject<echarts.ECharts | null>;
   widgetId?: string;
   datasetId?: string;
+  datasetFields?: { field_name: string; display_name?: string; data_type?: string }[];
   publicShareToken?: string;
   activeFilters?: any[];
   crossFilters?: any[];
@@ -29,6 +30,8 @@ interface Props {
   onFieldMappingOverride?: (overrides: Record<string, string | null>) => void;
   onBpmnMappingSaved?: (savedConfig: Record<string, any>) => void;
 }
+
+const EMPTY_OBJ: Record<string, any> = {};
 
 const GEO_CITY_COORDS: Record<string, [number, number]> = {
   Tehran: [51.389, 35.6892],
@@ -62,6 +65,7 @@ export default function WidgetRenderer(props: Props) {
         onPointClick={props.onPointClick}
         widgetId={props.widgetId}
         datasetId={props.datasetId}
+        datasetFields={props.datasetFields}
         publicShareToken={props.publicShareToken}
         activeFilters={props.activeFilters}
         crossFilters={props.crossFilters}
@@ -79,9 +83,9 @@ function StandardWidgetRenderer({
   chartType,
   columns: rawColumns,
   rows: rawRows,
-  styleConfig = {},
-  vizConfig = {},
-  visualSpec = {},
+  styleConfig = EMPTY_OBJ,
+  vizConfig = EMPTY_OBJ,
+  visualSpec = EMPTY_OBJ,
   dashboardSettings,
   personalOverride,
   onPointClick,

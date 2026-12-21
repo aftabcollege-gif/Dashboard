@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRightLeft,
@@ -137,10 +137,14 @@ export default function ProcessStudioPage() {
     }
   };
 
+  const detailReqSeqRef = useRef(0);
+
   const loadDetail = async (procId: string) => {
     if (!procId) return;
+    const reqSeq = ++detailReqSeqRef.current;
     try {
       const d = await apiFetch<any>(`/processes/${procId}`);
+      if (reqSeq !== detailReqSeqRef.current) return;
       setDetail(d);
       if (d.active_version) {
         setSelectedVersionId(d.active_version.id);
@@ -168,6 +172,7 @@ export default function ProcessStudioPage() {
           ),
         })
           .then((ana) => {
+            if (reqSeq !== detailReqSeqRef.current) return;
             const names = (ana?.bottlenecks || []).map((b: any) => String(b.activity)).filter(Boolean);
             setDiscoveredSteps(names);
           })

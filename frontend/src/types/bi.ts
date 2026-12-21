@@ -26,7 +26,8 @@ export interface BiTheme {
 export interface BpmnProcessSchematicRegion {
   id: string;
   label: string;
-  mapped_step_name: string;
+  step_name?: string;
+  mapped_step_name?: string;
   shape?: "rect" | "circle";
   x_pct: number;
   y_pct: number;
@@ -187,7 +188,14 @@ export interface BpmnAnalyticsPayload {
   active_process: string | null;
   mapping: Record<string, any>;
   available_columns: string[];
-  available_columns_meta?: { field_name: string; display_name: string; data_type: string }[];
+  available_columns_meta?: {
+    field_name?: string;
+    display_name?: string;
+    data_type?: string;
+    name?: string;
+    label?: string;
+    type?: string;
+  }[];
   schematics?: BpmnProcessSchematicSummary[];
   step_summary: BpmnServerStepSummary[];
   transitions: BpmnServerTransition[];

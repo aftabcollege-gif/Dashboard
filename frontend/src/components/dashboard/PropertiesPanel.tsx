@@ -14,23 +14,35 @@ interface Props {
   widget: DashboardWidget;
   datasets: DatasetInfo[];
   pages: { id: string; title: string }[];
+  bpmnAnalytics?: any;
   onClose: () => void;
   onUpdated: () => void;
   onChartSwitched?: (widgetId: string, chartType: string) => void;
 }
 
-export default function PropertiesPanel({ widget, datasets, pages, onClose, onUpdated, onChartSwitched }: Props) {
+export default function PropertiesPanel({ widget, datasets, pages, bpmnAnalytics, onClose, onUpdated, onChartSwitched }: Props) {
   const { t, locale, authStatus, showToast } = useBi();
   const isFa = locale === "fa";
   const [tab, setTab] = useState<"data" | "viz" | "style" | "filters" | "drill" | "advanced">("data");
 
-  // Local editable drafts initialized from widget
+  // Local editable drafts initialized from widget (and seeded from active BPMN mapping when available)
   const [title, setTitle] = useState(widget.title);
   const [description, setDescription] = useState(widget.description || "");
   const [datasetId, setDatasetId] = useState(widget.dataset_id || "");
   const [queryMode, setQueryMode] = useState(widget.query.query_mode || "visual");
   const [sqlText, setSqlText] = useState(widget.query.sql_text || "");
-  const [visualSpec, setVisualSpec] = useState<Record<string, any>>(widget.query.visual_spec || {});
+  const [visualSpec, setVisualSpec] = useState<Record<string, any>>(() => {
+    const baseSpec = widget.query.visual_spec || {};
+    if (widget.chart_type === "bpmn") {
+      const mergedBpmn = {
+        ...(bpmnAnalytics?.mapping || {}),
+        ...(widget.config?.visualization?.bpmn_config || {}),
+        ...(baseSpec.bpmn_config || {}),
+      };
+      return { ...baseSpec, bpmn_config: mergedBpmn };
+    }
+    return baseSpec;
+  });
   const [style, setStyle] = useState<Record<string, any>>(widget.config.style || {});
   const [viz, setViz] = useState<Record<string, any>>(widget.config.visualization || {});
   const [interactions, setInteractions] = useState<Record<string, any>>(widget.config.interactions || {});
@@ -39,11 +51,12 @@ export default function PropertiesPanel({ widget, datasets, pages, onClose, onUp
     widget.drill_rule.level_rules || []
   );
   const [drillThroughPage, setDrillThroughPage] = useState(widget.drill_rule.drill_through_page_id || "");
+  const [fallbackFields, setFallbackFields] = useState<{ field_name: string; display_name?: string; data_type?: string }[]>([]);
 
   // Live Visual Preview inside PropertiesPanel
   const [showLivePreview, setShowLivePreview] = useState(true);
   const [livePreviewLoading, setLivePreviewLoading] = useState(false);
-  const [livePreviewData, setLivePreviewData] = useState<{ columns: string[]; rows: any[] } | null>(null);
+  const [livePreviewData, setLivePreviewData] = useState<{ columns: string[]; rows: any[]; bpmn_analytics?: any } | null>(null);
   const [livePreviewError, setLivePreviewError] = useState<string | null>(null);
 
   // New Widget Filter form
@@ -52,10 +65,57 @@ export default function PropertiesPanel({ widget, datasets, pages, onClose, onUp
   const [wfVal, setWfVal] = useState("");
 
   const activeDs = datasets.find((d) => d.id === datasetId);
-  const dsFields = activeDs?.fields || [];
+
+  useEffect(() => {
+    let active = true;
+    if (!datasetId || (activeDs?.fields && activeDs.fields.length > 0)) {
+      setFallbackFields([]);
+      return;
+    }
+    apiFetch<any>(`/datasets/${datasetId}`)
+      .then((res) => {
+        if (!active) return;
+        const flds = Array.isArray(res?.fields) ? res.fields : [];
+        if (flds.length > 0) setFallbackFields(flds);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [datasetId, activeDs?.fields]);
+
+  const dsFields = React.useMemo(() => {
+    const byName = new Map<string, { field_name: string; display_name?: string; data_type?: string }>();
+    const add = (fname?: string, dname?: string, dtype?: string) => {
+      const k = String(fname || "").trim();
+      if (!k) return;
+      if (!byName.has(k)) {
+        byName.set(k, { field_name: k, display_name: dname || k, data_type: dtype || "text" });
+      }
+    };
+    for (const f of activeDs?.fields || []) add(f.field_name, f.display_name, f.data_type);
+    for (const f of fallbackFields) add(f.field_name, f.display_name, f.data_type);
+    for (const m of (bpmnAnalytics?.available_columns_meta || []) as any[]) {
+      if (typeof m === "string") add(m, m);
+      else if (m) add(m.field_name ?? m.name, m.display_name ?? m.label, m.data_type ?? m.type);
+    }
+    for (const c of (bpmnAnalytics?.available_columns || []) as string[]) add(c, c);
+    return Array.from(byName.values());
+  }, [activeDs?.fields, fallbackFields, bpmnAnalytics?.available_columns_meta, bpmnAnalytics?.available_columns]);
 
   useEffect(() => {
     if (!showLivePreview || !datasetId || queryMode !== "visual") {
+      return;
+    }
+    if (widget.chart_type === "bpmn") {
+      // Avoid expensive /queries/execute-visual preview on BPMN widgets; reuse existing BPMN analytics cleanly
+      if (bpmnAnalytics) {
+        setLivePreviewData({
+          columns: bpmnAnalytics.available_columns || [],
+          rows: [],
+          bpmn_analytics: bpmnAnalytics,
+        });
+      }
       return;
     }
     const timer = setTimeout(() => {
@@ -78,7 +138,7 @@ export default function PropertiesPanel({ widget, datasets, pages, onClose, onUp
         .finally(() => setLivePreviewLoading(false));
     }, 350);
     return () => clearTimeout(timer);
-  }, [showLivePreview, datasetId, queryMode, visualSpec]);
+  }, [showLivePreview, datasetId, queryMode, visualSpec, widget.chart_type, bpmnAnalytics]);
 
   const handleSave = async () => {
     try {
@@ -110,9 +170,14 @@ export default function PropertiesPanel({ widget, datasets, pages, onClose, onUp
             entered_at_field: bc.entered_at_field || null,
             exited_at_field: bc.exited_at_field || null,
             request_id_field: bc.request_id_field || null,
+            row_id_field: bc.row_id_field || null,
+            request_title_field: bc.request_title_field || null,
             status_field: bc.status_field || null,
             sla_field: bc.sla_field || null,
             assignee_field: bc.assignee_field || null,
+            assignee_role_field: bc.assignee_role_field || null,
+            department_field: bc.department_field || null,
+            deputy_field: bc.deputy_field || null,
             heatmap_enabled: bc.heatmap_enabled ?? true,
             heatmap_metric: bc.heatmap_metric || "avg_wait",
             usage_mode: bc.usage_mode || "date_column",
@@ -236,6 +301,9 @@ export default function PropertiesPanel({ widget, datasets, pages, onClose, onUp
                 styleConfig={style}
                 vizConfig={viz}
                 visualSpec={visualSpec}
+                datasetId={datasetId || undefined}
+                datasetFields={dsFields}
+                bpmnAnalytics={livePreviewData.bpmn_analytics}
               />
             </div>
           ) : (
@@ -379,11 +447,16 @@ export default function PropertiesPanel({ widget, datasets, pages, onClose, onUp
                         { k: "process_field", fa: "نام فرآیند" },
                         { k: "step_field", fa: "گام / فعالیت" },
                         { k: "request_id_field", fa: "شناسه شیء / پرونده" },
+                        { k: "row_id_field", fa: "شناسه ترتیب رویداد (id)" },
                         { k: "wait_field", fa: "زمان انتظار" },
                         { k: "entered_at_field", fa: "تاریخ ورود" },
+                        { k: "exited_at_field", fa: "تاریخ خروج" },
                         { k: "sla_field", fa: "سقف استاندارد SLA" },
-                        { k: "assignee_field", fa: "مسئول کارتابل" },
                         { k: "status_field", fa: "وضعیت" },
+                        { k: "assignee_field", fa: "مسئول کارتابل" },
+                        { k: "assignee_role_field", fa: "سمت / پست" },
+                        { k: "department_field", fa: "اداره / واحد" },
+                        { k: "deputy_field", fa: "معاونت" },
                       ].map((role) => (
                         <div key={role.k}>
                           <label className="block text-[10px] font-semibold">{isFa ? role.fa : role.k}</label>
@@ -392,16 +465,16 @@ export default function PropertiesPanel({ widget, datasets, pages, onClose, onUp
                             onChange={(e) =>
                               setVisualSpec({
                                 ...visualSpec,
-                                bpmn_config: { ...(visualSpec.bpmn_config || {}), [role.k]: e.target.value || undefined },
+                                bpmn_config: { ...(visualSpec.bpmn_config || {}), [role.k]: e.target.value || null },
                               })
                             }
                             className="w-full px-1.5 py-1 rounded border bg-transparent text-[11px]"
                             style={{ borderColor: "var(--bi-border)" }}
                           >
-                            <option value="">{isFa ? "خودکار / بدون نگاشت" : "Auto / None"}</option>
+                            <option value="">{isFa ? "— بدون نگاشت —" : "None / Clear"}</option>
                             {dsFields.map((f) => (
                               <option key={f.field_name} value={f.field_name}>
-                                {f.display_name ? `${f.display_name} (${f.field_name})` : f.field_name}
+                                {f.display_name && f.display_name !== f.field_name ? `${f.display_name} (${f.field_name})` : f.field_name}
                               </option>
                             ))}
                           </select>

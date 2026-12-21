@@ -1,6 +1,6 @@
 "use client";
 
-import React, { createContext, useContext, useEffect, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { apiFetch, getStoredToken, setStoredToken } from "@/lib/api";
 import { isDemoPreviewMode, setDemoPreviewMode } from "@/lib/demoStore";
 import { Locale, TRANSLATIONS } from "@/lib/i18n";
@@ -88,38 +88,30 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
   const [sessionWarningThresholdSec, setSessionWarningThresholdSec] = useState<number>(300);
   const [sessionExpiredReason, setSessionExpiredReason] = useState<string | null>(null);
 
-  const showToast = (msg: string) => {
+  const localeRef = useRef<Locale>(locale);
+  localeRef.current = locale;
+  const activeThemeTokensRef = useRef<ThemeTokens>(activeThemeTokens);
+  activeThemeTokensRef.current = activeThemeTokens;
+  const preferencesRef = useRef<UserWorkspacePreferences>(preferences);
+  preferencesRef.current = preferences;
+  const userRef = useRef<any | null>(user);
+  userRef.current = user;
+  const sessionDeadlineMsRef = useRef<number | null>(null);
+  const sessionThresholdRef = useRef<number>(300);
+  sessionThresholdRef.current = sessionWarningThresholdSec;
+
+  const showToast = useCallback((msg: string) => {
     setToast(msg);
     setTimeout(() => setToast((curr) => (curr === msg ? null : curr)), 3500);
-  };
+  }, []);
 
-  const applyDensity = (d: "comfortable" | "compact") => {
+  const applyDensity = useCallback((d: "comfortable" | "compact") => {
     if (typeof document !== "undefined") {
       document.documentElement.dataset.density = d;
     }
-  };
+  }, []);
 
-  const updatePreferences = async (patch: Partial<UserWorkspacePreferences>) => {
-    const next = { ...preferences, ...patch };
-    setPreferences(next);
-    if (patch.density) applyDensity(patch.density);
-    if (patch.locale) setLocale(patch.locale);
-    if (typeof window !== "undefined") {
-      localStorage.setItem("bi_user_prefs", JSON.stringify(next));
-    }
-    if (user && !isDemoPreviewMode()) {
-      try {
-        await apiFetch("/preferences", {
-          method: "PUT",
-          body: JSON.stringify(patch),
-        });
-      } catch {
-        // Non-blocking fallback
-      }
-    }
-  };
-
-  const applyThemeTokens = (tokens: ThemeTokens, mode: "light" | "dark" = "light") => {
+  const applyThemeTokens = useCallback((tokens: ThemeTokens, mode: "light" | "dark" = "light") => {
     setActiveThemeTokens(tokens);
     setActiveThemeMode(mode);
     if (typeof document !== "undefined") {
@@ -141,9 +133,9 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
         isRtl ? "Vazirmatn, Inter, sans-serif" : (tokens.font_family || "Inter, Vazirmatn, sans-serif")
       );
     }
-  };
+  }, []);
 
-  const setLocale = (l: Locale) => {
+  const setLocale = useCallback((l: Locale) => {
     setLocaleState(l);
     if (typeof window !== "undefined") {
       localStorage.setItem("bi_locale", l);
@@ -151,23 +143,51 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
       document.documentElement.lang = l;
       document.documentElement.style.setProperty(
         "--bi-font",
-        l === "fa" ? "Vazirmatn, Inter, sans-serif" : (activeThemeTokens.font_family || "Inter, Vazirmatn, sans-serif")
+        l === "fa"
+          ? "Vazirmatn, Inter, sans-serif"
+          : (activeThemeTokensRef.current.font_family || "Inter, Vazirmatn, sans-serif")
       );
     }
-  };
+  }, []);
 
-  const t = (key: string) => TRANSLATIONS[locale]?.[key] || TRANSLATIONS.en[key] || key;
+  const updatePreferences = useCallback(
+    async (patch: Partial<UserWorkspacePreferences>) => {
+      const next = { ...preferencesRef.current, ...patch };
+      setPreferences(next);
+      if (patch.density) applyDensity(patch.density);
+      if (patch.locale) setLocale(patch.locale);
+      if (typeof window !== "undefined") {
+        localStorage.setItem("bi_user_prefs", JSON.stringify(next));
+      }
+      if (userRef.current && !isDemoPreviewMode()) {
+        try {
+          await apiFetch("/preferences", {
+            method: "PUT",
+            body: JSON.stringify(patch),
+          });
+        } catch {
+          // Non-blocking fallback
+        }
+      }
+    },
+    [applyDensity, setLocale]
+  );
 
-  const refreshThemes = async () => {
+  const t = useCallback(
+    (key: string) => TRANSLATIONS[locale]?.[key] || TRANSLATIONS.en[key] || key,
+    [locale]
+  );
+
+  const refreshThemes = useCallback(async () => {
     try {
       const ths = await apiFetch<BiTheme[]>("/themes");
       setThemes(ths);
     } catch {
       // ignore if limited role
     }
-  };
+  }, []);
 
-  const refreshAuthStatus = async () => {
+  const refreshAuthStatus = useCallback(async () => {
     try {
       const st = await apiFetch<AuthStatusInfo>("/auth/status");
       setAuthStatus(st);
@@ -176,9 +196,9 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
     } catch {
       return null;
     }
-  };
+  }, []);
 
-  const refreshUser = async () => {
+  const refreshUser = useCallback(async () => {
     const status = await refreshAuthStatus();
     if (status?.needs_initial_setup) {
       setStoredToken(null);
@@ -195,6 +215,7 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
       const me = await apiFetch("/auth/me");
       setUser(me);
       setSessionExpiredReason(null);
+      sessionDeadlineMsRef.current = null;
       setSessionRemainingSec(null);
       await refreshThemes();
       if (!isDemoPreviewMode()) {
@@ -216,9 +237,9 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setLoadingAuth(false);
     }
-  };
+  }, [applyDensity, refreshAuthStatus, refreshThemes, setLocale]);
 
-  const extendSession = async () => {
+  const extendSession = useCallback(async () => {
     try {
       const res = await apiFetch<{
         remaining_seconds: number;
@@ -230,16 +251,20 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
       if (res.access_token) {
         setStoredToken(res.access_token);
       }
-      setSessionRemainingSec(res.remaining_seconds);
-      if (res.warning_threshold_seconds) setSessionWarningThresholdSec(res.warning_threshold_seconds);
-      showToast(locale === "fa" ? "نشست کاربری تمدید شد" : "Session extended");
+      const thresh = res.warning_threshold_seconds || sessionThresholdRef.current;
+      if (res.warning_threshold_seconds) {
+        setSessionWarningThresholdSec(res.warning_threshold_seconds);
+      }
+      sessionDeadlineMsRef.current = Date.now() + res.remaining_seconds * 1000;
+      setSessionRemainingSec(res.remaining_seconds <= thresh ? res.remaining_seconds : null);
+      showToast(localeRef.current === "fa" ? "نشست کاربری تمدید شد" : "Session extended");
     } catch {
       setUser(null);
       setStoredToken(null);
     }
-  };
+  }, [showToast]);
 
-  const logout = async () => {
+  const logout = useCallback(async () => {
     try {
       await apiFetch("/auth/logout", { method: "POST" });
     } catch {
@@ -247,9 +272,10 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
     }
     setStoredToken(null);
     setUser(null);
+    sessionDeadlineMsRef.current = null;
     setSessionRemainingSec(null);
     await refreshAuthStatus();
-  };
+  }, [refreshAuthStatus]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -257,21 +283,36 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
       const detail = (ev as CustomEvent)?.detail;
       setStoredToken(null);
       setUser(null);
+      sessionDeadlineMsRef.current = null;
       setSessionRemainingSec(null);
       setSessionExpiredReason(
         detail?.reason ||
-          (locale === "fa"
+          (localeRef.current === "fa"
             ? "نشست کاری شما به دلیل عدم فعالیت یا انقضا پایان یافت. لطفاً مجدداً وارد شوید."
             : "Your session has expired. Please sign in again.")
       );
     };
     window.addEventListener("nexusbi:session-expired", onExpired);
     return () => window.removeEventListener("nexusbi:session-expired", onExpired);
-  }, [locale]);
+  }, []);
+
+  const activeUserId = user?.id || user?.username || "";
 
   useEffect(() => {
-    if (!user || isDemoPreviewMode()) return;
+    if (!activeUserId || isDemoPreviewMode()) return;
     let active = true;
+
+    const expireLocally = () => {
+      setStoredToken(null);
+      setUser(null);
+      sessionDeadlineMsRef.current = null;
+      setSessionRemainingSec(null);
+      setSessionExpiredReason(
+        localeRef.current === "fa"
+          ? "نشست کاری شما به دلیل عدم فعالیت منقضی شد. لطفاً مجدداً وارد شوید."
+          : "Your session expired due to inactivity. Please sign in again."
+      );
+    };
 
     const pollSession = async () => {
       try {
@@ -284,19 +325,19 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
         });
         if (!active) return;
         if (st.expired || st.remaining_seconds <= 0) {
-          setStoredToken(null);
-          setUser(null);
-          setSessionRemainingSec(null);
-          setSessionExpiredReason(
-            locale === "fa"
-              ? "نشست کاری شما به دلیل عدم فعالیت منقضی شد. لطفاً مجدداً وارد شوید."
-              : "Your session expired due to inactivity. Please sign in again."
-          );
+          expireLocally();
           return;
         }
-        setSessionRemainingSec(st.remaining_seconds);
+        const thresh = st.warning_threshold_seconds || sessionThresholdRef.current;
         if (st.warning_threshold_seconds) {
           setSessionWarningThresholdSec(st.warning_threshold_seconds);
+        }
+        sessionDeadlineMsRef.current = Date.now() + st.remaining_seconds * 1000;
+        // Avoid re-rendering the app tree when comfortably outside the warning window
+        if (st.remaining_seconds <= thresh) {
+          setSessionRemainingSec(st.remaining_seconds);
+        } else {
+          setSessionRemainingSec((prev) => (prev === null ? null : null));
         }
       } catch {
         // 401 handler triggers nexusbi:session-expired automatically
@@ -306,11 +347,18 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
     pollSession();
     const pollId = setInterval(pollSession, 30_000);
     const tickId = setInterval(() => {
-      setSessionRemainingSec((prev) => {
-        if (prev === null) return null;
-        if (prev <= 1) return 0;
-        return prev - 1;
-      });
+      const deadline = sessionDeadlineMsRef.current;
+      if (!deadline) return;
+      const rem = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+      if (rem <= 0) {
+        expireLocally();
+        return;
+      }
+      if (rem <= sessionThresholdRef.current) {
+        setSessionRemainingSec(rem);
+      } else {
+        setSessionRemainingSec((prev) => (prev === null ? null : null));
+      }
     }, 1000);
 
     return () => {
@@ -318,20 +366,7 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
       clearInterval(pollId);
       clearInterval(tickId);
     };
-  }, [user, locale]);
-
-  useEffect(() => {
-    if (user && sessionRemainingSec === 0 && !isDemoPreviewMode()) {
-      setStoredToken(null);
-      setUser(null);
-      setSessionRemainingSec(null);
-      setSessionExpiredReason(
-        locale === "fa"
-          ? "نشست کاری شما به دلیل عدم فعالیت منقضی شد. لطفاً مجدداً وارد شوید."
-          : "Your session expired due to inactivity. Please sign in again."
-      );
-    }
-  }, [user, sessionRemainingSec, locale]);
+  }, [activeUserId]);
 
   const sessionWarningActive =
     Boolean(user) &&
@@ -357,34 +392,59 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
     }
     applyThemeTokens(DEFAULT_TOKENS, "light");
     refreshUser();
-  }, []);
+  }, [applyDensity, applyThemeTokens, refreshUser, setLocale]);
+
+  const contextValue = useMemo<BiContextType>(
+    () => ({
+      user,
+      authStatus,
+      loadingAuth,
+      locale,
+      setLocale,
+      t,
+      themes,
+      activeThemeTokens,
+      activeThemeMode,
+      applyThemeTokens,
+      preferences,
+      updatePreferences,
+      refreshUser,
+      refreshThemes,
+      logout,
+      sessionRemainingSec,
+      sessionWarningActive,
+      sessionExpiredReason,
+      extendSession,
+      toast,
+      showToast,
+    }),
+    [
+      user,
+      authStatus,
+      loadingAuth,
+      locale,
+      setLocale,
+      t,
+      themes,
+      activeThemeTokens,
+      activeThemeMode,
+      applyThemeTokens,
+      preferences,
+      updatePreferences,
+      refreshUser,
+      refreshThemes,
+      logout,
+      sessionRemainingSec,
+      sessionWarningActive,
+      sessionExpiredReason,
+      extendSession,
+      toast,
+      showToast,
+    ]
+  );
 
   return (
-    <BiContext.Provider
-      value={{
-        user,
-        authStatus,
-        loadingAuth,
-        locale,
-        setLocale,
-        t,
-        themes,
-        activeThemeTokens,
-        activeThemeMode,
-        applyThemeTokens,
-        preferences,
-        updatePreferences,
-        refreshUser,
-        refreshThemes,
-        logout,
-        sessionRemainingSec,
-        sessionWarningActive,
-        sessionExpiredReason,
-        extendSession,
-        toast,
-        showToast,
-      }}
-    >
+    <BiContext.Provider value={contextValue}>
       {children}
       {toast && (
         <div

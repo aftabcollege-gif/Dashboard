@@ -888,6 +888,9 @@ def execute_bpmn_widget_sql(
             "name": c,
             "label": str(next((m.get("display_name") for m in cols_meta if m.get("column_name") == c), c)),
             "type": str(col_t_map.get(c, "")),
+            "field_name": c,
+            "display_name": str(next((m.get("display_name") for m in cols_meta if m.get("column_name") == c), c)),
+            "data_type": str(col_t_map.get(c, "")),
         }
         for c in vis_cols
     ]

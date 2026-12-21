@@ -255,6 +255,8 @@ def test_widget_bpmn_mapping_persistence_validation_and_explicit_clear(client, a
     b1 = exec1.json()["bpmn_analytics"]
     assert b1["mapping"]["wait_field"] == "wait_b"
     assert b1["overall_metrics"]["event_based"]["avg_wait"] == 60.0
+    col_meta = b1.get("available_columns_meta") or []
+    assert any(m.get("field_name") == "wait_b" and m.get("name") == "wait_b" and m.get("display_name") for m in col_meta)
 
     # Explicit clear of sla_field -> stays None in mapping and reports no SLA
     clr = client.put(

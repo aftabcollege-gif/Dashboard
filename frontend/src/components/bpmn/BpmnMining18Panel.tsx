@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Check, Play, Sparkles, X } from "lucide-react";
 import BpmnModelerCanvas, { BpmnStepOverlay } from "@/components/bpmn/BpmnModelerCanvas";
 import AnnotationLayerPanel from "@/components/analytics/AnnotationLayerPanel";
@@ -10,6 +10,9 @@ import { useBi } from "@/lib/context";
 
 export default function BpmnMining18Panel() {
   const { locale, showToast, preferences } = useBi();
+  const showToastRef = useRef(showToast);
+  showToastRef.current = showToast;
+  const analysisReqSeqRef = useRef(0);
   const isFa = locale === "fa";
   const abbreviate = resolveNumberAbbreviation(undefined, undefined, preferences.abbreviate_numbers);
 
@@ -50,17 +53,20 @@ export default function BpmnMining18Panel() {
     }
   };
 
-  const loadAnalysis = async (pid: string, forceRun: boolean = false) => {
+  const loadAnalysis = useCallback(async (pid: string, forceRun: boolean = false) => {
     if (!pid) return;
+    const reqSeq = ++analysisReqSeqRef.current;
     setRunning(true);
     setMiningError(null);
     if (forceRun) setMining(null);
     try {
       const det = await apiFetch<any>(`/processes/${pid}`);
+      if (reqSeq !== analysisReqSeqRef.current) return;
       setProcDetail(det);
       let res: any = null;
       if (!forceRun) {
         const latest = await apiFetch<any>(`/processes/${pid}/snapshots/latest`).catch(() => null);
+        if (reqSeq !== analysisReqSeqRef.current) return;
         if (latest && latest.snapshot_id) {
           res = latest;
         }
@@ -113,16 +119,20 @@ export default function BpmnMining18Panel() {
           body: JSON.stringify(payload),
         });
       }
+      if (reqSeq !== analysisReqSeqRef.current) return;
       setMining(res);
     } catch (err: any) {
+      if (reqSeq !== analysisReqSeqRef.current) return;
       const msg = err.message || "خطا در تحلیل ۱۸ شاخص BPMN";
       setMining(null);
       setMiningError(msg);
-      showToast(msg);
+      showToastRef.current(msg);
     } finally {
-      setRunning(false);
+      if (reqSeq === analysisReqSeqRef.current) {
+        setRunning(false);
+      }
     }
-  };
+  }, [sourceMode, extSourceId, extTableOrQuery, offlineDatasetId, dateFrom, dateTo, stepFilter, onlyBottlenecks]);
 
   useEffect(() => {
     loadList();
@@ -130,6 +140,7 @@ export default function BpmnMining18Panel() {
 
   useEffect(() => {
     if (selectedProcId) loadAnalysis(selectedProcId, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedProcId]);
 
   const handleSuggestionDecision = async (sugId: string, decision: "approved" | "rejected") => {
@@ -143,24 +154,28 @@ export default function BpmnMining18Panel() {
         }),
       });
       await loadAnalysis(selectedProcId, false);
-      showToast(decision === "approved" ? (isFa ? "پیشنهاد بهبود تایید شد." : "Approved") : (isFa ? "پیشنهاد رد شد." : "Rejected"));
+      showToastRef.current(decision === "approved" ? (isFa ? "پیشنهاد بهبود تایید شد." : "Approved") : (isFa ? "پیشنهاد رد شد." : "Rejected"));
     } catch (err: any) {
-      showToast(err.message);
+      showToastRef.current(err.message);
     }
   };
 
   const stepRows: any[] = mining?.steps || [];
-  const overlays: BpmnStepOverlay[] = stepRows.map((s) => {
-    const k = s.kpis || s;
-    return {
-      bpmn_element_id: s.bpmn_element_id,
-      step_name: s.step_name,
-      bottleneck_score: Number(s.bottleneck_score || 0),
-      bottleneck_level: s.bottleneck_level || "low",
-      avg_wait_hours: k.avg_wait_hours,
-      volume_count: k.volume_count,
-    };
-  });
+  const overlays: BpmnStepOverlay[] = useMemo(
+    () =>
+      stepRows.map((s) => {
+        const k = s.kpis || s;
+        return {
+          bpmn_element_id: s.bpmn_element_id,
+          step_name: s.step_name,
+          bottleneck_score: Number(s.bottleneck_score || 0),
+          bottleneck_level: s.bottleneck_level || "low",
+          avg_wait_hours: k.avg_wait_hours,
+          volume_count: k.volume_count,
+        };
+      }),
+    [stepRows]
+  );
 
   const pk = mining?.process_kpis || {};
   const totalCases = mining?.total_cases ?? mining?.summary?.total_cases ?? 0;

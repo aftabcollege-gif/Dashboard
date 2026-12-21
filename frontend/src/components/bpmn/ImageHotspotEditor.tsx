@@ -67,12 +67,14 @@ export default function ImageHotspotEditor({
     origH: number;
   } | null>(null);
 
+  const initialRegionsKey = JSON.stringify(initialRegions || []);
   useEffect(() => {
     setRegions(initialRegions || []);
     if (initialRegions?.length && !selectedId) {
       setSelectedId(initialRegions[0].id);
     }
-  }, [initialRegions]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialRegionsKey]);
 
   useEffect(() => {
     let active = true;

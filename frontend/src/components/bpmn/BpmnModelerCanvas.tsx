@@ -81,12 +81,15 @@ const STUDIO_ELEMENTS: {
   { bpmnType: "bpmn:Group", labelFa: "گروه‌بندی", group: "artifact", defaultName: "بخش عملیاتی", width: 220, height: 150 },
 ];
 
+const EMPTY_OVERLAYS: BpmnStepOverlay[] = [];
+const EMPTY_ISSUES: BpmnValidationIssue[] = [];
+
 export default function BpmnModelerCanvas({
   bpmnXml,
   editable = false,
   height = 560,
-  heatmapOverlays = [],
-  validationIssues = [],
+  heatmapOverlays = EMPTY_OVERLAYS,
+  validationIssues = EMPTY_ISSUES,
   onSaveXml,
   onElementClick,
   onDirtyChange,
@@ -94,6 +97,11 @@ export default function BpmnModelerCanvas({
 }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const instanceRef = useRef<any>(null);
+  const overlayIdsRef = useRef<string[]>([]);
+  const onElementClickRef = useRef(onElementClick);
+  onElementClickRef.current = onElementClick;
+  const onDirtyChangeRef = useRef(onDirtyChange);
+  onDirtyChangeRef.current = onDirtyChange;
   const [busy, setBusy] = useState(false);
   const [ready, setReady] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
@@ -120,8 +128,8 @@ export default function BpmnModelerCanvas({
   } | null>(null);
 
   useEffect(() => {
-    onDirtyChange?.(dirty);
-  }, [dirty, onDirtyChange]);
+    onDirtyChangeRef.current?.(dirty);
+  }, [dirty]);
 
   const computeLiveClientIssues = useCallback((inst: any) => {
     if (!inst) return;
@@ -295,6 +303,14 @@ export default function BpmnModelerCanvas({
     });
   }, []);
 
+  const computeLiveClientIssuesRef = useRef(computeLiveClientIssues);
+  computeLiveClientIssuesRef.current = computeLiveClientIssues;
+  const syncSelectedRef = useRef(syncSelectedFromElement);
+  syncSelectedRef.current = syncSelectedFromElement;
+
+  const heatmapOverlaysKey = useMemo(() => JSON.stringify(heatmapOverlays || []), [heatmapOverlays]);
+  const validationIssuesKey = useMemo(() => JSON.stringify(validationIssues || []), [validationIssues]);
+
   useEffect(() => {
     let destroyed = false;
     let instance: any = null;
@@ -306,6 +322,7 @@ export default function BpmnModelerCanvas({
       setDirty(false);
       setSelectedEl(null);
       setConnectPendingFromId(null);
+      overlayIdsRef.current = [];
       containerRef.current.innerHTML = "";
       try {
         const mod = editable
@@ -333,7 +350,7 @@ export default function BpmnModelerCanvas({
               setDirty(true);
               setCanUndo(Boolean(commandStack?.canUndo?.()));
               setCanRedo(Boolean(commandStack?.canRedo?.()));
-              computeLiveClientIssues(instance);
+              computeLiveClientIssuesRef.current(instance);
             };
             eventBus.on("commandStack.changed", syncStack);
           } catch {
@@ -346,7 +363,7 @@ export default function BpmnModelerCanvas({
           const sel: any[] = e?.newSelection || [];
           setSelectedCount(sel.length);
           if (sel.length === 1) {
-            syncSelectedFromElement(sel[0]);
+            syncSelectedRef.current(sel[0]);
           } else {
             setSelectedEl(null);
           }
@@ -355,75 +372,13 @@ export default function BpmnModelerCanvas({
         eventBus.on("element.click", (e: any) => {
           const el = e?.element;
           if (!el?.id || !el?.businessObject) return;
-          syncSelectedFromElement(el);
-          if (onElementClick) {
-            onElementClick(el.id, String(el.businessObject.name || el.id));
+          syncSelectedRef.current(el);
+          if (onElementClickRef.current) {
+            onElementClickRef.current(el.id, String(el.businessObject.name || el.id));
           }
         });
 
-        computeLiveClientIssues(instance);
-
-        // Apply validation issue markers
-        if (validationIssues.length > 0) {
-          try {
-            const overlaysSvc = instance.get("overlays");
-            const elementRegistry = instance.get("elementRegistry");
-            for (const iss of validationIssues) {
-              if (!iss.element_id) continue;
-              const target = elementRegistry.get(iss.element_id);
-              if (!target) continue;
-              const badge = document.createElement("div");
-              const isErr = iss.severity === "error";
-              badge.style.cssText = `background:${isErr ? "#dc2626" : "#d97706"};color:#fff;font-size:10px;font-weight:700;padding:1px 6px;border-radius:999px;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,0.25);pointer-events:none;`;
-              badge.textContent = isErr ? "!" : "⚠";
-              badge.title = (isFa ? iss.message_fa : iss.message) || iss.code;
-              overlaysSvc.add(target.id, {
-                position: { top: -8, left: -8 },
-                html: badge,
-              });
-            }
-          } catch {
-            // optional
-          }
-        }
-
-        // Apply bottleneck heatmap overlays when provided
-        if (heatmapOverlays.length > 0) {
-          try {
-            const overlaysSvc = instance.get("overlays");
-            const elementRegistry = instance.get("elementRegistry");
-            const allElements = elementRegistry.getAll() || [];
-            for (const item of heatmapOverlays) {
-              let targetEl = item.bpmn_element_id ? elementRegistry.get(item.bpmn_element_id) : null;
-              if (!targetEl) {
-                targetEl = allElements.find(
-                  (el: any) =>
-                    el?.businessObject?.name &&
-                    String(el.businessObject.name).trim() === String(item.step_name).trim()
-                );
-              }
-              if (targetEl) {
-                const bg =
-                  item.bottleneck_level === "critical"
-                    ? "#dc2626"
-                    : item.bottleneck_level === "high"
-                    ? "#ea580c"
-                    : item.bottleneck_level === "medium"
-                    ? "#d97706"
-                    : "#059669";
-                const badge = document.createElement("div");
-                badge.style.cssText = `background:${bg};color:#fff;font-size:10px;font-weight:700;padding:2px 6px;border-radius:999px;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,0.25);pointer-events:none;`;
-                badge.textContent = `${item.bottleneck_score}${item.avg_wait_hours != null ? ` · ${item.avg_wait_hours}h` : ""}`;
-                overlaysSvc.add(targetEl.id, {
-                  position: { top: -10, right: 0 },
-                  html: badge,
-                });
-              }
-            }
-          } catch {
-            // overlays optional
-          }
-        }
+        computeLiveClientIssuesRef.current(instance);
         setReady(true);
       } catch (err: any) {
         if (!destroyed) {
@@ -435,6 +390,7 @@ export default function BpmnModelerCanvas({
     mountBpmn();
     return () => {
       destroyed = true;
+      overlayIdsRef.current = [];
       if (instanceRef.current) {
         try {
           instanceRef.current.destroy();
@@ -444,7 +400,81 @@ export default function BpmnModelerCanvas({
         instanceRef.current = null;
       }
     };
-  }, [bpmnXml, editable, heatmapOverlays, validationIssues, computeLiveClientIssues, syncSelectedFromElement]);
+  }, [bpmnXml, editable]);
+
+  // Apply validation & bottleneck heatmap overlays incrementally without rebuilding bpmn-js
+  useEffect(() => {
+    const inst = instanceRef.current;
+    if (!ready || !inst) return;
+    try {
+      const overlaysSvc = inst.get("overlays");
+      const elementRegistry = inst.get("elementRegistry");
+
+      // Clear previously added overlay badges
+      for (const oid of overlayIdsRef.current) {
+        try {
+          overlaysSvc.remove(oid);
+        } catch {
+          // already gone
+        }
+      }
+      const nextIds: string[] = [];
+
+      if (validationIssues.length > 0) {
+        for (const iss of validationIssues) {
+          if (!iss.element_id) continue;
+          const target = elementRegistry.get(iss.element_id);
+          if (!target) continue;
+          const badge = document.createElement("div");
+          const isErr = iss.severity === "error";
+          badge.style.cssText = `background:${isErr ? "#dc2626" : "#d97706"};color:#fff;font-size:10px;font-weight:700;padding:1px 6px;border-radius:999px;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,0.25);pointer-events:none;`;
+          badge.textContent = isErr ? "!" : "⚠";
+          badge.title = (isFa ? iss.message_fa : iss.message) || iss.code;
+          const oid = overlaysSvc.add(target.id, {
+            position: { top: -8, left: -8 },
+            html: badge,
+          });
+          if (oid) nextIds.push(String(oid));
+        }
+      }
+
+      if (heatmapOverlays.length > 0) {
+        const allElements = elementRegistry.getAll() || [];
+        for (const item of heatmapOverlays) {
+          let targetEl = item.bpmn_element_id ? elementRegistry.get(item.bpmn_element_id) : null;
+          if (!targetEl) {
+            targetEl = allElements.find(
+              (el: any) =>
+                el?.businessObject?.name &&
+                String(el.businessObject.name).trim() === String(item.step_name).trim()
+            );
+          }
+          if (targetEl) {
+            const bg =
+              item.bottleneck_level === "critical"
+                ? "#dc2626"
+                : item.bottleneck_level === "high"
+                ? "#ea580c"
+                : item.bottleneck_level === "medium"
+                ? "#d97706"
+                : "#059669";
+            const badge = document.createElement("div");
+            badge.style.cssText = `background:${bg};color:#fff;font-size:10px;font-weight:700;padding:2px 6px;border-radius:999px;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,0.25);pointer-events:none;`;
+            badge.textContent = `${item.bottleneck_score}${item.avg_wait_hours != null ? ` · ${item.avg_wait_hours}h` : ""}`;
+            const oid = overlaysSvc.add(targetEl.id, {
+              position: { top: -10, right: 0 },
+              html: badge,
+            });
+            if (oid) nextIds.push(String(oid));
+          }
+        }
+      }
+
+      overlayIdsRef.current = nextIds;
+    } catch {
+      // overlays optional
+    }
+  }, [ready, heatmapOverlaysKey, validationIssuesKey, isFa]);
 
   // Click-to-connect fallback handler when user clicks source -> target
   useEffect(() => {

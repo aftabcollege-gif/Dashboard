@@ -178,6 +178,8 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
   const [newComment, setNewComment] = useState("");
 
   const workspaceDomRef = useRef<HTMLDivElement>(null);
+  const [dashLoadTick, setDashLoadTick] = useState(0);
+  const batchReqSeqRef = useRef(0);
 
   const loadDashboard = useCallback(async () => {
     setLoadError(null);
@@ -224,6 +226,7 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
         setWidgetChartOverrides(savedState.widget_overrides);
       }
       if (dsList.length > 0 && !newWDs) setNewWDs(dsList[0].id);
+      setDashLoadTick((t) => t + 1);
     } catch (err: any) {
       const msg = err?.message || (locale === "fa" ? "خطا در بارگذاری داشبورد" : "Failed to load dashboard");
       setLoadError(msg);
@@ -270,11 +273,47 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
       .filter((af) => af.value !== undefined && af.value !== "" && (!Array.isArray(af.value) || af.value.length > 0));
   }, [dash, filterValues]);
 
+  const dashRef = useRef(dash);
+  dashRef.current = dash;
+  const compiledActiveFiltersRef = useRef(compiledActiveFilters);
+  compiledActiveFiltersRef.current = compiledActiveFilters;
+  const crossFiltersRef = useRef(crossFilters);
+  crossFiltersRef.current = crossFilters;
+  const drillStatesRef = useRef(drillStates);
+  drillStatesRef.current = drillStates;
+  const bpmnProcessMapRef = useRef(bpmnProcessMap);
+  bpmnProcessMapRef.current = bpmnProcessMap;
+  const bpmnFieldOverridesMapRef = useRef(bpmnFieldOverridesMap);
+  bpmnFieldOverridesMapRef.current = bpmnFieldOverridesMap;
+
+  const compiledFiltersKey = useMemo(() => JSON.stringify(compiledActiveFilters), [compiledActiveFilters]);
+  const crossFiltersKey = useMemo(() => JSON.stringify(crossFilters), [crossFilters]);
+  const pageStructureSig = useMemo(() => {
+    if (!dash || !activePageId) return "";
+    return JSON.stringify(
+      dash.widgets
+        .filter((w) => w.page_id === activePageId)
+        .map((w) => ({
+          id: w.id,
+          ds: w.dataset_id,
+          ct: w.chart_type,
+          qm: w.query?.query_mode,
+          sql: w.query?.sql_text,
+          xf: w.query?.visual_spec?.x_field,
+          yf: w.query?.visual_spec?.y_field,
+          sf: w.query?.visual_spec?.series_field,
+          ag: w.query?.visual_spec?.aggregation,
+        }))
+    );
+  }, [dash, activePageId]);
+
   // Execute all widgets on active page (progressive + cached)
   const executePageWidgets = useCallback(
     async (pageId: string, useCache: boolean = true) => {
-      if (!dash || !pageId) return;
-      const pageWidgets = dash.widgets.filter((w) => w.page_id === pageId);
+      const curDash = dashRef.current;
+      if (!curDash || !pageId) return;
+      const reqSeq = ++batchReqSeqRef.current;
+      const pageWidgets = curDash.widgets.filter((w) => w.page_id === pageId);
       const loadingMap: Record<string, boolean> = {};
       pageWidgets.forEach((w) => {
         loadingMap[w.id] = true;
@@ -282,8 +321,14 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
       setLoadingWidgets((prev) => ({ ...prev, ...loadingMap }));
 
       try {
+        const curCompiled = compiledActiveFiltersRef.current;
+        const curCross = crossFiltersRef.current;
+        const curDrills = drillStatesRef.current;
+        const curProcMap = bpmnProcessMapRef.current;
+        const curFieldOvMap = bpmnFieldOverridesMapRef.current;
+
         const cleanOverridesMap: Record<string, Record<string, string>> = {};
-        for (const [wid, ov] of Object.entries(bpmnFieldOverridesMap)) {
+        for (const [wid, ov] of Object.entries(curFieldOvMap)) {
           const clean: Record<string, string> = {};
           for (const [k, v] of Object.entries(ov || {})) {
             if (v === "__NONE__" || v === null || v === "") clean[k] = "__NONE__";
@@ -291,26 +336,27 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
           }
           if (Object.keys(clean).length > 0) cleanOverridesMap[wid] = clean;
         }
-        const res = await apiFetch<any>(`/dashboards/${dash.id}/execute-batch`, {
+        const res = await apiFetch<any>(`/dashboards/${curDash.id}/execute-batch`, {
           method: "POST",
           body: JSON.stringify({
             page_id: pageId,
-            active_filters: compiledActiveFilters,
-            cross_filters: crossFilters,
-            drill_states: drillStates,
+            active_filters: curCompiled,
+            cross_filters: curCross,
+            drill_states: curDrills,
             use_cache: useCache,
-            bpmn_process_map: bpmnProcessMap,
+            bpmn_process_map: curProcMap,
             bpmn_field_overrides_map: cleanOverridesMap,
           }),
         }).catch(() => ({ widgets: {}, load_ms: 1 }));
+        if (reqSeq !== batchReqSeqRef.current) return;
         const mergedWidgets: Record<string, any> = { ...(res.widgets || {}) };
         const missingCustom = pageWidgets.filter(
           (w) => !(w.id in mergedWidgets) && w.dataset_id && w.query?.visual_spec
         );
         if (missingCustom.length > 0) {
           const allFilters = [
-            ...compiledActiveFilters,
-            ...crossFilters.map((cf) => ({
+            ...curCompiled,
+            ...curCross.map((cf) => ({
               field_name: cf.field_name,
               operator: cf.operator,
               value: cf.value,
@@ -338,26 +384,29 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
             })
           );
         }
+        if (reqSeq !== batchReqSeqRef.current) return;
         setWidgetData((prev) => ({ ...prev, ...mergedWidgets }));
         setLastBatchMs(res.load_ms);
       } catch (err: any) {
-        showToast(err.message);
+        if (reqSeq === batchReqSeqRef.current) showToast(err.message);
       } finally {
-        const doneMap: Record<string, boolean> = {};
-        pageWidgets.forEach((w) => {
-          doneMap[w.id] = false;
-        });
-        setLoadingWidgets((prev) => ({ ...prev, ...doneMap }));
+        if (reqSeq === batchReqSeqRef.current) {
+          const doneMap: Record<string, boolean> = {};
+          pageWidgets.forEach((w) => {
+            doneMap[w.id] = false;
+          });
+          setLoadingWidgets((prev) => ({ ...prev, ...doneMap }));
+        }
       }
     },
-    [dash, compiledActiveFilters, crossFilters, drillStates, bpmnProcessMap, bpmnFieldOverridesMap]
+    [showToast]
   );
 
   useEffect(() => {
-    if (dash && activePageId) {
+    if (dash?.id && activePageId) {
       executePageWidgets(activePageId, true);
     }
-  }, [dash, activePageId, compiledActiveFilters, crossFilters, drillStates]);
+  }, [dash?.id, dashLoadTick, activePageId, pageStructureSig, compiledFiltersKey, crossFiltersKey, executePageWidgets]);
 
   // Execute single widget (used on drill down / manual widget refresh / BPMN process switch)
   const executeSingleWidget = async (
@@ -367,7 +416,8 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
     overrideProcessName?: string | null,
     overrideFields?: Record<string, string | null>
   ) => {
-    const prevLen = (drillStates[w.id] || []).length;
+    const prevStack = drillStates[w.id] || [];
+    const prevLen = prevStack.length;
     if (nextDrillStack.length !== prevLen) {
       setWidgetChartOverrides((prev) => {
         if (!(w.id in prev)) return prev;
@@ -398,7 +448,9 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
         }),
       });
       setWidgetData((prev) => ({ ...prev, [w.id]: res }));
-      setDrillStates((prev) => ({ ...prev, [w.id]: nextDrillStack }));
+      if (JSON.stringify(prevStack) !== JSON.stringify(nextDrillStack)) {
+        setDrillStates((prev) => ({ ...prev, [w.id]: nextDrillStack }));
+      }
     } catch (err: any) {
       showToast(err.message);
     } finally {
@@ -1511,6 +1563,7 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
                 onPointClick={(field, val) => handleWidgetPointClick(w, field, val)}
                 widgetId={w.id}
                 datasetId={w.dataset_id || undefined}
+                datasetFields={datasets.find((d) => d.id === w.dataset_id)?.fields}
                 activeFilters={compiledActiveFilters}
                 crossFilters={crossFilters}
                 bpmnAnalytics={wd?.bpmn_analytics}
@@ -1995,6 +2048,7 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
           setCrossFilters([]);
           setDrillStates({});
           setWidgetChartOverrides({});
+          setDashLoadTick((t) => t + 1);
         }}
         crossFilters={crossFilters}
         onClearCrossFilter={(idx) =>
@@ -2054,6 +2108,7 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
                 widget={selectedWidget}
                 datasets={datasets}
                 pages={dash.pages}
+                bpmnAnalytics={widgetData[selectedWidget.id]?.bpmn_analytics}
                 onClose={() => setSelectedWidgetId(null)}
                 onUpdated={loadDashboard}
                 onChartSwitched={(wid, chartType) =>

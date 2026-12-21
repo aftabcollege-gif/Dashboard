@@ -66,6 +66,7 @@ interface Props {
   onPointClick?: (field: string, value: any) => void;
   widgetId?: string;
   datasetId?: string;
+  datasetFields?: { field_name: string; display_name?: string; data_type?: string }[];
   publicShareToken?: string;
   activeFilters?: any[];
   crossFilters?: any[];
@@ -75,9 +76,14 @@ interface Props {
   onBpmnMappingSaved?: (savedConfig: Record<string, any>) => void;
 }
 
+const EMPTY_OBJ: Record<string, any> = {};
+const EMPTY_ARR: any[] = [];
+
 interface MonthlyUsagePoint {
-  period: string;
-  label: string;
+  period?: string;
+  period_key?: string;
+  label?: string;
+  period_label?: string;
   total_count: number;
   pending_count: number;
   completed_count: number;
@@ -106,7 +112,16 @@ interface ServerDrillPayload {
     avg_wait_hours: number;
     overdue_count: number;
   }[];
-  step_monthly_usage?: MonthlyUsagePoint[];
+  step_monthly_usage?:
+    | MonthlyUsagePoint[]
+    | {
+        mode?: "date_column" | "month_column";
+        date_column?: string | null;
+        month_column?: string | null;
+        year_column?: string | null;
+        calendar?: string;
+        buckets?: MonthlyUsagePoint[];
+      };
   step_monthly_usage_meta?: MonthlyUsageMeta;
   assignees: {
     assigneeName: string;
@@ -252,7 +267,7 @@ function StepMonthlyUsageChart({
     }
     const ch = instRef.current;
 
-    const labels = data.map((d) => d.label || d.period);
+    const labels = data.map((d) => d.period_label || d.label || d.period_key || d.period || "");
     const totalVals = data.map((d) => d.total_count);
     const pendingVals = data.map((d) => d.pending_count);
     const waitVals = data.map((d) => d.avg_wait_hours);
@@ -354,15 +369,16 @@ function StepMonthlyUsageChart({
 export default function BpmnProcessViewer({
   columns,
   rows,
-  styleConfig = {},
-  vizConfig = {},
-  visualSpec = {},
+  styleConfig = EMPTY_OBJ,
+  vizConfig = EMPTY_OBJ,
+  visualSpec = EMPTY_OBJ,
   onPointClick,
   widgetId,
   datasetId,
+  datasetFields = EMPTY_ARR,
   publicShareToken,
-  activeFilters = [],
-  crossFilters = [],
+  activeFilters = EMPTY_ARR,
+  crossFilters = EMPTY_ARR,
   bpmnAnalytics,
   onProcessSelect,
   onFieldMappingOverride,
@@ -434,13 +450,24 @@ export default function BpmnProcessViewer({
   const suppressClickRef = useRef<boolean>(false);
   const svgRef = useRef<SVGSVGElement | null>(null);
 
+  const rawSavedBpmnSig = useMemo(
+    () =>
+      JSON.stringify({
+        v: visualSpec?.bpmn_config || null,
+        z: vizConfig?.bpmn_config || null,
+        s: styleConfig?.bpmn_config || null,
+      }),
+    [visualSpec, vizConfig, styleConfig]
+  );
+
   const rawSavedBpmnConfig: BpmnWidgetConfig = useMemo(
     () => ({
       ...(visualSpec?.bpmn_config || {}),
       ...(vizConfig?.bpmn_config || {}),
       ...(styleConfig?.bpmn_config || {}),
     }),
-    [visualSpec, vizConfig, styleConfig]
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [rawSavedBpmnSig]
   );
 
   // Level 3 Monthly Usage Chart interactive selector state (initializes from saved widget config)
@@ -577,16 +604,66 @@ export default function BpmnProcessViewer({
     }
   }, [bpmnAnalytics?.saved_layout, bpmnAnalytics?.active_rule, bpmnAnalytics?.active_process]);
 
-  const availableCols = useMemo(
-    () => (bpmnAnalytics?.available_columns?.length ? bpmnAnalytics.available_columns : columns || []),
-    [bpmnAnalytics?.available_columns, columns]
-  );
+  const availableCols = useMemo(() => {
+    const merged: string[] = [];
+    const seen = new Set<string>();
+    const add = (col: any) => {
+      const s = String(col || "").trim();
+      if (s && !seen.has(s)) {
+        seen.add(s);
+        merged.push(s);
+      }
+    };
+    (bpmnAnalytics?.available_columns || []).forEach(add);
+    (bpmnAnalytics?.available_columns_meta || []).forEach((m: any) => add(typeof m === "string" ? m : m?.field_name ?? m?.name));
+    (columns || []).forEach(add);
+    (datasetFields || []).forEach((f) => add(f?.field_name));
+    if (rows && rows.length > 0 && rows[0] && typeof rows[0] === "object") {
+      Object.keys(rows[0]).forEach(add);
+    }
+    return merged;
+  }, [bpmnAnalytics?.available_columns, bpmnAnalytics?.available_columns_meta, columns, datasetFields, rows]);
 
   const availableColsMeta = useMemo(() => {
-    const meta = bpmnAnalytics?.available_columns_meta;
-    if (meta && meta.length > 0) return meta;
-    return availableCols.map((c) => ({ field_name: c, display_name: c, data_type: "text" }));
-  }, [bpmnAnalytics?.available_columns_meta, availableCols]);
+    const byName = new Map<string, { field_name: string; display_name: string; data_type: string }>();
+    const upsert = (fname: string, dname?: string, dtype?: string) => {
+      const cleanName = String(fname || "").trim();
+      if (!cleanName) return;
+      const existing = byName.get(cleanName);
+      const cleanLabel = String(dname || "").trim();
+      if (!existing) {
+        byName.set(cleanName, {
+          field_name: cleanName,
+          display_name: cleanLabel || cleanName,
+          data_type: String(dtype || "text"),
+        });
+      } else {
+        if (cleanLabel && existing.display_name === existing.field_name) {
+          existing.display_name = cleanLabel;
+        }
+        if (dtype && existing.data_type === "text") {
+          existing.data_type = String(dtype);
+        }
+      }
+    };
+    for (const m of (bpmnAnalytics?.available_columns_meta || []) as any[]) {
+      if (typeof m === "string") {
+        upsert(m, m, "text");
+      } else if (m && typeof m === "object") {
+        const fname = String(m.field_name ?? m.name ?? "").trim();
+        const dname = String(m.display_name ?? m.label ?? fname).trim();
+        const dtype = String(m.data_type ?? m.type ?? "text");
+        upsert(fname, dname, dtype);
+      }
+    }
+    for (const df of datasetFields || []) {
+      if (df?.field_name) upsert(df.field_name, df.display_name || df.field_name, df.data_type || "text");
+    }
+    for (const c of availableCols) {
+      upsert(c, c, "text");
+    }
+    return Array.from(byName.values());
+  }, [bpmnAnalytics?.available_columns_meta, datasetFields, availableCols]);
 
   // Auto-seed Level 3 usage date/month column defaults once when columns become available
   useEffect(() => {
@@ -716,12 +793,15 @@ export default function BpmnProcessViewer({
         method: "PUT",
         body: JSON.stringify(payload),
       });
+      if (onBpmnMappingSaved) {
+        await Promise.resolve(onBpmnMappingSaved(res.bpmn_config || payload));
+      }
+      setLocalFieldOverrides({});
       setMappingSaveFeedback({
         type: "ok",
         text: isFa ? "نگاشت ویجت به صورت دائمی ذخیره شد و پس از رفرش صفحه حفظ می‌ماند." : "Widget BPMN mapping saved permanently.",
       });
       showToast(isFa ? "نگاشت ویجت با موفقیت ذخیره شد" : "Widget mapping saved");
-      if (onBpmnMappingSaved) onBpmnMappingSaved(res.bpmn_config || payload);
     } catch (err: any) {
       const msg = err?.message || (isFa ? "خطا در ذخیره نگاشت ویجت" : "Failed to save widget mapping");
       setMappingSaveFeedback({ type: "err", text: msg });
@@ -1083,22 +1163,7 @@ export default function BpmnProcessViewer({
     ? stepMap[hoveredStepId] || stepMetricsByNormKey.get(normalizeBpmnText(hoveredStepId)) || null
     : null;
 
-  const hasAnyData = (rows && rows.length > 0) || (bpmnAnalytics?.step_summary && bpmnAnalytics.step_summary.length > 0) || processes.length > 0;
-  if (!hasAnyData) {
-    return (
-      <div
-        className="h-full flex flex-col items-center justify-center text-xs p-4 text-center"
-        style={{ color: activeThemeTokens.muted_text }}
-      >
-        <Inbox className="w-7 h-7 mb-2 opacity-50" />
-        <p className="font-semibold">
-          {isFa ? "هیچ ردیف فرآیندی با فیلترهای فعلی یافت نشد." : "No process events matched the active filters."}
-        </p>
-      </div>
-    );
-  }
-
-  // Compute clamped element-local tooltip position inside canvasContainerRef
+  // Compute clamped element-local tooltip positions above any early return (Rules of Hooks)
   const computedCanvasTooltipPos = useMemo(() => {
     if (!hoveredAnchor || !canvasContainerRef.current) return null;
     const rect = canvasContainerRef.current.getBoundingClientRect();
@@ -1162,7 +1227,7 @@ export default function BpmnProcessViewer({
           <span className="font-bold text-[11px]">
             {isFa ? "نگاشت ستون‌های این ویجت (مستقل و قابل ذخیره دائمی)" : "Widget BPMN Column Mapping (Persistent)"}
           </span>
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             {mappingSaveFeedback && (
               <span
                 className={`text-[10px] font-semibold ${
@@ -1171,6 +1236,20 @@ export default function BpmnProcessViewer({
               >
                 {mappingSaveFeedback.text}
               </span>
+            )}
+            {Object.keys(localFieldOverrides).length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setLocalFieldOverrides({});
+                  setMappingSaveFeedback(null);
+                  if (onFieldMappingOverride) onFieldMappingOverride({});
+                }}
+                className="px-2 py-1 rounded-md border text-[10px] font-semibold hover:bg-amber-500/10"
+                style={{ borderColor: activeThemeTokens.border }}
+              >
+                {isFa ? "بازنشانی" : "Reset"}
+              </button>
             )}
             {widgetId && !publicShareToken && (
               <button
@@ -1226,6 +1305,40 @@ export default function BpmnProcessViewer({
     );
   };
 
+  const hasAnyData = (rows && rows.length > 0) || (bpmnAnalytics?.step_summary && bpmnAnalytics.step_summary.length > 0) || processes.length > 0;
+  if (!hasAnyData) {
+    return (
+      <div
+        dir={isFa ? "rtl" : "ltr"}
+        className="h-full flex flex-col gap-2 overflow-y-auto text-xs p-2"
+        style={{ color: activeThemeTokens.muted_text }}
+      >
+        {availableColsMeta.length > 0 && (
+          <div className="flex items-center justify-end shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowMapper((s) => !s)}
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-semibold ${
+                showMapper ? "bg-blue-500/15 border-blue-500/50 text-blue-500" : ""
+              }`}
+              style={showMapper ? undefined : { borderColor: activeThemeTokens.border, color: activeThemeTokens.text }}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              {isFa ? "تنظیم ستون‌ها" : "Columns"}
+            </button>
+          </div>
+        )}
+        {renderFieldMapperPanel()}
+        <div className="flex-1 flex flex-col items-center justify-center text-center p-4">
+          <Inbox className="w-7 h-7 mb-2 opacity-50" />
+          <p className="font-semibold">
+            {isFa ? "هیچ ردیف فرآیندی با فیلترهای فعلی یا نگاشت فعلی یافت نشد." : "No process events matched the active filters or column mapping."}
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   // ================================================================================
   // LEVEL 3: STEP DETAILS + INTERACTIVE MONTHLY USAGE CHART (DATE / MONTH MODES)
   // ================================================================================
@@ -1278,8 +1391,24 @@ export default function BpmnProcessViewer({
       overdueCount: serverDrill?.step_summary?.overdue_count ?? activeStepMetrics.overdueCount,
     };
 
-    const monthlySeries = serverDrill?.step_monthly_usage || [];
-    const monthlyMeta = serverDrill?.step_monthly_usage_meta;
+    const rawMonthlyUsage = serverDrill?.step_monthly_usage;
+    const monthlySeries: MonthlyUsagePoint[] = Array.isArray(rawMonthlyUsage)
+      ? rawMonthlyUsage
+      : Array.isArray(rawMonthlyUsage?.buckets)
+      ? rawMonthlyUsage.buckets
+      : [];
+    const monthlyMeta: MonthlyUsageMeta | undefined =
+      serverDrill?.step_monthly_usage_meta ||
+      (!Array.isArray(rawMonthlyUsage) && rawMonthlyUsage
+        ? {
+            mode: rawMonthlyUsage.mode === "month_column" ? "month_column" : "date_column",
+            date_col: rawMonthlyUsage.date_column ?? null,
+            month_col: rawMonthlyUsage.month_column ?? null,
+            year_col: rawMonthlyUsage.year_column ?? null,
+            calendar: rawMonthlyUsage.calendar || usageCalendar,
+            detected_calendar: rawMonthlyUsage.calendar || "gregorian",
+          }
+        : undefined);
 
     return (
       <div dir={isFa ? "rtl" : "ltr"} className="h-full flex flex-col gap-2 overflow-y-auto text-xs pe-0.5">
@@ -2380,7 +2509,7 @@ export default function BpmnProcessViewer({
                 />
 
                 {imageRegions.map((reg) => {
-                  const mappedName = reg.mapped_step_name || reg.label;
+                  const mappedName = reg.step_name || reg.mapped_step_name || reg.label;
                   const st = stepMetricsByNormKey.get(normalizeBpmnText(mappedName));
                   const pal = heatmapEnabled && st
                     ? getHeatPalette(st.heatRatio, isDark)

@@ -54,6 +54,9 @@ const MAPPING_ROLES = [
 
 export default function ProcessIntelligencePage() {
   const { locale, showToast } = useBi();
+  const showToastRef = useRef(showToast);
+  showToastRef.current = showToast;
+  const loadSeqRef = useRef(0);
   const isFa = locale === "fa";
   const router = useRouter();
 
@@ -123,6 +126,7 @@ export default function ProcessIntelligencePage() {
   const loadProcessIntelligence = useCallback(
     async (dsId: string, procName: string = "", opts?: { preserveMappingEdits?: boolean }) => {
       if (!dsId) return;
+      const reqSeq = ++loadSeqRef.current;
       setLoading(true);
       try {
         const [mapRes, procRes, anaRes, actRes, rulesRes, schRes] = await Promise.all([
@@ -136,6 +140,7 @@ export default function ProcessIntelligencePage() {
           apiFetch<any>(`/process-intelligence/datasets/${dsId}/bottleneck-rules`).catch(() => ({ presets: [], rules: [] })),
           apiFetch<any>(`/processes/by-dataset/${dsId}`).catch(() => ({ schematics: [] })),
         ]);
+        if (reqSeq !== loadSeqRef.current) return;
         setRulePresets(rulesRes?.presets || []);
         setActiveRules(rulesRes?.rules || []);
         setMappingInfo(mapRes);
@@ -155,12 +160,15 @@ export default function ProcessIntelligencePage() {
         setAnalysis(anaRes);
         setActions(actRes || []);
       } catch (err: any) {
-        showToast(err.message || "خطا در تحلیل هوش فرآیندی");
+        if (reqSeq !== loadSeqRef.current) return;
+        showToastRef.current(err.message || "خطا در تحلیل هوش فرآیندی");
       } finally {
-        setLoading(false);
+        if (reqSeq === loadSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
-    [showToast]
+    []
   );
 
   useEffect(() => {
@@ -836,11 +844,16 @@ export default function ProcessIntelligencePage() {
                     style={{ borderColor: "var(--bi-border)" }}
                   >
                     <option value="">— بدون نگاشت —</option>
-                    {(mappingInfo.available_columns || []).map((c: any) => (
-                      <option key={c.field_name} value={c.field_name}>
-                        {c.display_name} ({c.field_name})
-                      </option>
-                    ))}
+                    {(mappingInfo.available_columns || []).map((c: any) => {
+                      const fname = String(typeof c === "string" ? c : c.field_name ?? c.name ?? "");
+                      const dname = String(typeof c === "string" ? c : c.display_name ?? c.label ?? fname);
+                      if (!fname) return null;
+                      return (
+                        <option key={fname} value={fname}>
+                          {dname !== fname ? `${dname} (${fname})` : fname}
+                        </option>
+                      );
+                    })}
                   </select>
                 </div>
               ))}
