@@ -32,6 +32,7 @@ RESOURCE_SCOPES = [
     "process_intel",
     "security_log",
     "form",
+    "perf_eval",
     "admin",
 ]
 
@@ -154,6 +155,19 @@ PERMISSION_CATALOG: list[tuple[str, str, str]] = [
     ("form", "delete_submission", "Delete submitted form entries"),
     ("form", "export", "Export form submissions to Excel/CSV"),
     ("form", "manage_permissions", "Manage per-form user/role/group/org-unit ACLs"),
+    # Performance Evaluation Module (Individual, Office, Deputy, Compare, Bottlenecks, Executive, Settings)
+    ("perf_eval", "view_self", "View own individual performance evaluation dashboard"),
+    ("perf_eval", "view_office", "View office-level performance dashboard and office employees"),
+    ("perf_eval", "view_deputy", "View deputy-level performance dashboard and subordinate offices"),
+    ("perf_eval", "view_org", "View organization-wide performance evaluation analytics"),
+    ("perf_eval", "compare", "Access performance comparison workspace within allowed scope"),
+    ("perf_eval", "view_bottlenecks", "Access performance bottleneck and overdue case analytics"),
+    ("perf_eval", "view_executive", "Access smart executive management reports"),
+    ("perf_eval", "view_raw", "Drill down into underlying raw event/case rows in allowed scope"),
+    ("perf_eval", "export", "Export performance evaluation reports (Excel/PDF/CSV)"),
+    ("perf_eval", "manage_settings", "Manage scoring weights, thresholds, mappings, and alert rules"),
+    ("perf_eval", "submit_appeal", "Submit human review or appeal requests on performance evaluations"),
+    ("perf_eval", "review_appeal", "Review and resolve performance evaluation appeals"),
 ]
 
 

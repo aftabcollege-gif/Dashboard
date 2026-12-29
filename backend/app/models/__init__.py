@@ -120,6 +120,15 @@ from app.models.forms import (
     FormAuditLog,
     FormValidationTelemetry,
 )
+from app.models.performance_eval import (
+    PerfEvalConfigVersion,
+    PerfEvalOrgAssignment,
+    PerfEvalScopeBinding,
+    PerfEvalAlertRule,
+    PerfEvalAlertState,
+    PerfEvalAppeal,
+    PerfEvalSavedPreset,
+)
 
 __all__ = [
     "Organization",
@@ -227,4 +236,11 @@ __all__ = [
     "FormSubmissionAttachment",
     "FormAuditLog",
     "FormValidationTelemetry",
+    "PerfEvalConfigVersion",
+    "PerfEvalOrgAssignment",
+    "PerfEvalScopeBinding",
+    "PerfEvalAlertRule",
+    "PerfEvalAlertState",
+    "PerfEvalAppeal",
+    "PerfEvalSavedPreset",
 ]

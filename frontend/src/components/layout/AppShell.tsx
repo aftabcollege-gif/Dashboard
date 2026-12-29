@@ -5,12 +5,17 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   Activity,
+  Award,
   BarChart3,
+  Building2,
+  ChevronDown,
   ClipboardList,
   Database,
+  FileCheck2,
   FileSpreadsheet,
   FolderKanban,
   GitBranch,
+  GitCompare,
   Home,
   Languages,
   Layers,
@@ -21,8 +26,12 @@ import {
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Terminal,
+  TimerOff,
+  UserCheck,
+  Users,
   Workflow,
   X,
 } from "lucide-react";
@@ -465,6 +474,15 @@ function LoginScreen() {
               <button type="button" onClick={() => { setAuthMode("local"); setUsername("south_mgr"); setPassword("Manager!2026"); }} className="text-start px-2.5 py-1.5 rounded border hover:opacity-80" style={{ borderColor: "var(--bi-border)" }}>
                 south_mgr (RLS South)
               </button>
+              <button type="button" onClick={() => { setAuthMode("local"); setUsername("deputy_mgr"); setPassword("Deputy!2026"); }} className="text-start px-2.5 py-1.5 rounded border hover:opacity-80" style={{ borderColor: "var(--bi-border)" }}>
+                deputy_mgr (معاونت فنی)
+              </button>
+              <button type="button" onClick={() => { setAuthMode("local"); setUsername("office_mgr"); setPassword("Office!2026"); }} className="text-start px-2.5 py-1.5 rounded border hover:opacity-80" style={{ borderColor: "var(--bi-border)" }}>
+                office_mgr (رئیس دفتر)
+              </button>
+              <button type="button" onClick={() => { setAuthMode("local"); setUsername("staff_user"); setPassword("Staff!2026"); }} className="text-start px-2.5 py-1.5 rounded border hover:opacity-80 sm:col-span-2" style={{ borderColor: "var(--bi-border)" }}>
+                staff_user (عملکرد فردی: علی رضایی)
+              </button>
             </div>
           </div>
         )}
@@ -490,6 +508,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   } = useBi();
   const pathname = usePathname();
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [perfMenuOpen, setPerfMenuOpen] = useState<boolean>(true);
 
   if (loadingAuth) {
     return (
@@ -507,6 +526,46 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     return <LoginScreen />;
   }
 
+  const perfSubItems = [
+    ...(hasAnyPermission(user, [
+      ["perf_eval", "view_self"],
+      ["perf_eval", "view_office"],
+      ["perf_eval", "view_deputy"],
+      ["perf_eval", "view_org"],
+    ])
+      ? [{ href: "/performance-evaluation/individual", label: t("perfEvalIndividual"), icon: UserCheck }]
+      : []),
+    ...(hasAnyPermission(user, [
+      ["perf_eval", "view_office"],
+      ["perf_eval", "view_deputy"],
+      ["perf_eval", "view_org"],
+    ])
+      ? [{ href: "/performance-evaluation/office", label: t("perfEvalOffice"), icon: Users }]
+      : []),
+    ...(hasAnyPermission(user, [
+      ["perf_eval", "view_deputy"],
+      ["perf_eval", "view_org"],
+    ])
+      ? [{ href: "/performance-evaluation/deputy", label: t("perfEvalDeputy"), icon: Building2 }]
+      : []),
+    ...(hasPermission(user, "perf_eval", "compare")
+      ? [{ href: "/performance-evaluation/compare", label: t("perfEvalCompare"), icon: GitCompare }]
+      : []),
+    ...(hasPermission(user, "perf_eval", "view_bottlenecks")
+      ? [{ href: "/performance-evaluation/bottlenecks", label: t("perfEvalBottlenecks"), icon: TimerOff }]
+      : []),
+    ...(hasPermission(user, "perf_eval", "view_executive")
+      ? [{ href: "/performance-evaluation/executive", label: t("perfEvalExecutive"), icon: FileCheck2 }]
+      : []),
+    ...(hasAnyPermission(user, [
+      ["perf_eval", "manage_settings"],
+      ["perf_eval", "submit_appeal"],
+      ["perf_eval", "review_appeal"],
+    ])
+      ? [{ href: "/performance-evaluation/settings", label: t("perfEvalSettings"), icon: SlidersHorizontal }]
+      : []),
+  ];
+
   const navItems = [
     { href: "/", label: t("home"), icon: Home },
     ...(hasPermission(user, "dashboard", "view")
@@ -520,6 +579,9 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
       : []),
     ...(hasPermission(user, "process_intel", "view")
       ? [{ href: "/process-intelligence", label: t("processIntelligence"), icon: Workflow }]
+      : []),
+    ...(perfSubItems.length > 0
+      ? [{ href: "/performance-evaluation", label: t("perfEval"), icon: Award, children: perfSubItems }]
       : []),
     ...(hasAnyPermission(user, [["form", "create"], ["form", "edit"]])
       ? [{ href: "/forms", label: t("formsBuilder"), icon: ClipboardList }]
@@ -591,10 +653,58 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
           </div>
 
           <nav className="p-3 space-y-1 overflow-y-auto max-h-[calc(100vh-140px)]">
-            {navItems.map((item) => {
+            {navItems.map((item: any) => {
+              const Icon = item.icon;
+              if (item.children && item.children.length > 0) {
+                const groupActive = pathname?.startsWith("/performance-evaluation");
+                return (
+                  <div key={item.href} className="space-y-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setPerfMenuOpen((prev) => !prev)}
+                      className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs font-semibold transition"
+                      style={{
+                        background: groupActive ? "rgba(37, 99, 235, 0.12)" : "transparent",
+                        color: groupActive ? "var(--bi-primary)" : "var(--bi-text)",
+                      }}
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <Icon className="w-4 h-4 shrink-0" />
+                        <span className="truncate">{item.label}</span>
+                      </span>
+                      <ChevronDown
+                        className={`w-3.5 h-3.5 shrink-0 transition-transform ${perfMenuOpen ? "rotate-180" : ""}`}
+                      />
+                    </button>
+                    {(perfMenuOpen || groupActive) && (
+                      <div className="ps-4 space-y-0.5 border-s ms-4" style={{ borderColor: "var(--bi-border)" }}>
+                        {item.children.map((sub: any) => {
+                          const SubIcon = sub.icon;
+                          const subActive = pathname === sub.href || pathname?.startsWith(`${sub.href}/`);
+                          return (
+                            <Link
+                              key={sub.href}
+                              href={sub.href}
+                              onClick={() => setSidebarOpen(false)}
+                              className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11px] font-medium transition"
+                              style={{
+                                background: subActive ? "var(--bi-primary)" : "transparent",
+                                color: subActive ? "#ffffff" : "var(--bi-text)",
+                              }}
+                            >
+                              <SubIcon className="w-3.5 h-3.5 shrink-0" />
+                              <span className="truncate">{sub.label}</span>
+                            </Link>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              }
+
               const active =
                 item.href === "/" ? pathname === "/" : pathname?.startsWith(item.href);
-              const Icon = item.icon;
               return (
                 <Link
                   key={item.href}

@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.core.permissions import PERMISSION_CATALOG
 from app.core.security import encrypt_secret, hash_password
+from app.core.validation import jalali_to_gregorian
 from app.engines.etl_engine import run_etl_pipeline
 from app.engines.warehouse import warehouse
 from app.models.dashboard import (
@@ -51,6 +52,11 @@ from app.models.identity import (
 )
 from app.models.performance import MaterializedViewMetadata
 from app.models.forms import FormDefinition
+from app.models.performance_eval import (
+    PerfEvalAlertRule,
+    PerfEvalConfigVersion,
+    PerfEvalScopeBinding,
+)
 from app.models.process_bpm import ProcessDatasetLink, ProcessDefinition
 
 BUILTIN_THEMES = [
@@ -470,7 +476,7 @@ def seed_core_catalog(db: Session) -> tuple[Organization, dict[str, Role], dict[
     )
     roles["dashboard_admin"] = _create_role_with_perms(
         db, org.id, "Dashboard Administrator", "dashboard_admin", "Manage dashboards, layouts, themes & permissions",
-        perm_map, [k for k in delegable_pairs if k[0] in ("workspace", "dashboard", "dashboard_page", "widget", "drill_down", "filter", "export", "dataset", "query", "process_intel", "form")]
+        perm_map, [k for k in delegable_pairs if k[0] in ("workspace", "dashboard", "dashboard_page", "widget", "drill_down", "filter", "export", "dataset", "query", "process_intel", "form", "perf_eval")]
     )
     roles["dashboard_designer"] = _create_role_with_perms(
         db, org.id, "Dashboard Designer", "dashboard_designer", "Design dashboards, widgets, themes & queries",
@@ -514,6 +520,9 @@ def seed_core_catalog(db: Session) -> tuple[Organization, dict[str, Role], dict[
             ("process_intel", "manage_mapping"), ("process_intel", "edit_analytics"),
             ("security_log", "view"), ("security_log", "edit_analytics"),
             ("form", "view"), ("form", "submit"), ("form", "view_submissions"), ("form", "export"),
+            ("perf_eval", "view_self"), ("perf_eval", "view_office"), ("perf_eval", "view_deputy"),
+            ("perf_eval", "view_org"), ("perf_eval", "compare"), ("perf_eval", "view_bottlenecks"),
+            ("perf_eval", "view_executive"), ("perf_eval", "export"),
         ],
     )
     roles["data_engineer"] = _create_role_with_perms(
@@ -531,6 +540,9 @@ def seed_core_catalog(db: Session) -> tuple[Organization, dict[str, Role], dict[
             ("drill_down", "drill_down"), ("drill_down", "drill_up"), ("drill_down", "drill_level_1"),
             ("export", "view"), ("export", "export_pdf"),
             ("form", "view"), ("form", "submit"),
+            ("perf_eval", "view_office"), ("perf_eval", "view_deputy"), ("perf_eval", "view_org"),
+            ("perf_eval", "compare"), ("perf_eval", "view_bottlenecks"), ("perf_eval", "view_executive"),
+            ("perf_eval", "export"),
         ],
     )
     roles["executive_viewer"] = _create_role_with_perms(
@@ -543,6 +555,46 @@ def seed_core_catalog(db: Session) -> tuple[Organization, dict[str, Role], dict[
             ("drill_down", "drill_level_1"), ("drill_down", "drill_level_2"), ("drill_down", "drill_level_3"),
             ("filter", "view"), ("filter", "edit"), ("export", "view"), ("export", "export_pdf"), ("export", "export_excel"),
             ("process_intel", "view"), ("form", "view"), ("form", "submit"),
+            ("perf_eval", "view_self"), ("perf_eval", "view_office"), ("perf_eval", "view_deputy"),
+            ("perf_eval", "view_org"), ("perf_eval", "compare"), ("perf_eval", "view_bottlenecks"),
+            ("perf_eval", "view_executive"), ("perf_eval", "export"),
+        ],
+    )
+    roles["deputy_manager"] = _create_role_with_perms(
+        db, org.id, "Deputy Manager", "deputy_manager", "مدیر معاونت — دسترسی به معاونت و دفاتر و کارکنان زیرمجموعه",
+        perm_map,
+        [
+            ("workspace", "view"), ("dashboard", "view"), ("widget", "view"),
+            ("dataset", "view"), ("filter", "view"), ("filter", "edit"),
+            ("export", "view"), ("export", "export_pdf"), ("export", "export_excel"), ("export", "export_csv"),
+            ("perf_eval", "view_self"), ("perf_eval", "view_office"), ("perf_eval", "view_deputy"),
+            ("perf_eval", "compare"), ("perf_eval", "view_bottlenecks"), ("perf_eval", "view_executive"),
+            ("perf_eval", "view_raw"), ("perf_eval", "export"),
+            ("perf_eval", "submit_appeal"), ("perf_eval", "review_appeal"),
+        ],
+    )
+    roles["office_manager"] = _create_role_with_perms(
+        db, org.id, "Office Manager", "office_manager", "مدیر دفتر — دسترسی به دفتر و کارکنان زیرمجموعه همان دفتر",
+        perm_map,
+        [
+            ("workspace", "view"), ("dashboard", "view"), ("widget", "view"),
+            ("dataset", "view"), ("filter", "view"), ("filter", "edit"),
+            ("export", "view"), ("export", "export_pdf"), ("export", "export_excel"), ("export", "export_csv"),
+            ("perf_eval", "view_self"), ("perf_eval", "view_office"),
+            ("perf_eval", "compare"), ("perf_eval", "view_bottlenecks"), ("perf_eval", "view_executive"),
+            ("perf_eval", "view_raw"), ("perf_eval", "export"),
+            ("perf_eval", "submit_appeal"), ("perf_eval", "review_appeal"),
+        ],
+    )
+    roles["regular_user"] = _create_role_with_perms(
+        db, org.id, "Regular User", "regular_user", "کاربر عادی — فقط مشاهده عملکرد فردی خود و میانگین ناشناس هم‌رده‌ها",
+        perm_map,
+        [
+            ("workspace", "view"), ("dataset", "view"), ("filter", "view"),
+            ("export", "view"), ("export", "export_pdf"), ("export", "export_excel"), ("export", "export_csv"),
+            ("perf_eval", "view_self"), ("perf_eval", "compare"),
+            ("perf_eval", "view_bottlenecks"), ("perf_eval", "view_executive"),
+            ("perf_eval", "view_raw"), ("perf_eval", "export"), ("perf_eval", "submit_appeal"),
         ],
     )
     roles["custom_scoped"] = _create_role_with_perms(
@@ -1616,6 +1668,404 @@ def ensure_v13_bpm_and_form_samples(db: Session, org: Organization) -> None:
         )
 
 
+def ensure_perf_eval_sample_dataset(db: Session, org: Organization) -> None:
+    """Idempotently seeds a rich multi-deputy, multi-office, 14-field Performance Evaluation log dataset."""
+    existing = db.query(Dataset).filter(
+        Dataset.organization_id == org.id, Dataset.warehouse_table == "wh_perf_eval_events"
+    ).first()
+
+    if not existing or not warehouse.table_exists("wh_perf_eval_events"):
+        rng = random.Random(20261116)
+        org_structure = [
+            (
+                "معاونت فنی و زیرساخت",
+                "دفتر فناوری اطلاعات",
+                [
+                    ("علی رضایی", "کارشناس ارشد فرایند"),
+                    ("مریم محمدی", "کارشناس ارشد فرایند"),
+                    ("سینا کاظمی", "کارشناس ارشد فرایند"),
+                    ("نیلوفر حیدری", "کارشناس بررسی و کنترل"),
+                ],
+            ),
+            (
+                "معاونت فنی و زیرساخت",
+                "دفتر مهندسی و شبکه",
+                [
+                    ("آرش شریفی", "کارشناس ارشد فرایند"),
+                    ("سپیده نادری", "کارشناس بررسی و کنترل"),
+                    ("کیانوش پرتوی", "کارشناس بررسی و کنترل"),
+                ],
+            ),
+            (
+                "معاونت مالی و پشتیبانی",
+                "دفتر بودجه و مالی",
+                [
+                    ("مهسا کریمی", "کارشناس تایید و نظارت"),
+                    ("کاوه نوری", "کارشناس تایید و نظارت"),
+                    ("امیرحسین مرادی", "کارشناس بررسی و کنترل"),
+                ],
+            ),
+            (
+                "معاونت مالی و پشتیبانی",
+                "دفتر تدارکات و قراردادها",
+                [
+                    ("ندا فراهانی", "کارشناس ارشد فرایند"),
+                    ("پویا کیانی", "کارشناس بررسی و کنترل"),
+                    ("سارا احمدی", "کارشناس تایید و نظارت"),
+                ],
+            ),
+            (
+                "معاونت کسب‌وکار و مشتریان",
+                "دفتر امور مشتریان",
+                [
+                    ("بهرام توکلی", "کارشناس ارشد فرایند"),
+                    ("الهام قاسمی", "کارشناس بررسی و کنترل"),
+                    ("حامد زارع", "کارشناس تایید و نظارت"),
+                ],
+            ),
+            (
+                "معاونت کسب‌وکار و مشتریان",
+                "دفتر تحلیل بازار",
+                [
+                    ("تارا یوسفی", "کارشناس بررسی و کنترل"),
+                    ("فرهاد امینی", "کارشناس تایید و نظارت"),
+                ],
+            ),
+        ]
+
+        processes = [
+            (
+                "فرایند تامین و خرید سازمانی",
+                [
+                    ("ثبت درخواست", "ثبت و پذیرش", 8.0),
+                    ("بررسی کارشناسی", "بررسی تخصصی", 12.0),
+                    ("کنترل بودجه", "استعلام و کنترل", 16.0),
+                    ("تایید نهایی", "تصویب و امضا", 24.0),
+                ],
+            ),
+            (
+                "فرایند صدور مجوز و قرارداد",
+                [
+                    ("تشکیل پرونده", "ثبت و پذیرش", 6.0),
+                    ("ارزیابی حقوقی و فنی", "بررسی تخصصی", 18.0),
+                    ("تصویب کمیسیون", "تصویب و امضا", 24.0),
+                ],
+            ),
+            (
+                "فرایند پشتیبانی و رفع اشکال",
+                [
+                    ("دریافت تیکت", "ثبت و پذیرش", 4.0),
+                    ("عیب‌یابی و اقدام", "بررسی تخصصی", 10.0),
+                    ("بستن و تایید کاربر", "تصویب و امضا", 6.0),
+                ],
+            ),
+        ]
+
+        rows: list[dict[str, Any]] = []
+        eid = 1
+        # Generate finished multi-step cases across Jalali 1405 months 1..6 (Farvardin..Shahrivar)
+        for j_month in range(1, 7):
+            for c_idx in range(1, 16):
+                proc_name, steps = processes[(j_month + c_idx) % len(processes)]
+                case_code = f"PE-1405{j_month:02d}-{c_idx:03d}"
+                start_day = min(28, 1 + ((c_idx * 2) % 27))
+                g_start = jalali_to_gregorian(1405, j_month, start_day)
+                cur_dt = datetime(g_start.year, g_start.month, g_start.day, 8, 30, tzinfo=timezone.utc)
+
+                # Some cases span two months (e.g. entered late month, closed next month)
+                step_seq = list(steps)
+                # Inject deliberate rework on every 5th case
+                if c_idx % 5 == 0 and len(step_seq) >= 2:
+                    step_seq = [step_seq[0], step_seq[1], step_seq[0], step_seq[1]] + step_seq[2:]
+
+                is_open_case = (j_month == 6 and c_idx >= 10) or (j_month == 5 and c_idx == 15)
+                for s_i, (s_name, act_type, sla_h) in enumerate(step_seq):
+                    dep_name, off_name, staff_pool = org_structure[(c_idx + s_i + j_month) % len(org_structure)]
+                    person_name, post_name = staff_pool[(c_idx + s_i) % len(staff_pool)]
+                    # Vary wait time systematically: دفتر بودجه and کنترل بودجه have realistic bottlenecks
+                    if "بودجه" in off_name or "کنترل بودجه" in s_name or "تایید نهایی" in s_name:
+                        wait_h = round(sla_h * rng.uniform(0.75, 1.85), 2)
+                    else:
+                        wait_h = round(sla_h * rng.uniform(0.35, 1.25), 2)
+
+                    is_last_open = is_open_case and (s_i == len(step_seq) - 1)
+                    if is_last_open:
+                        # Open backlog cases across all 4 overdue buckets
+                        bucket_mult = [0.60, 0.92, 1.45, 2.75][c_idx % 4]
+                        wait_h = round(sla_h * bucket_mult, 2)
+                        entered_str = cur_dt.isoformat()
+                        exited_str = None
+                        status_str = "درگردش"
+                    else:
+                        entered_str = cur_dt.isoformat()
+                        exit_dt = cur_dt + timedelta(hours=max(1.0, wait_h))
+                        exited_str = exit_dt.isoformat()
+                        status_str = "خاتمه یافته"
+                        cur_dt = exit_dt + timedelta(hours=1.5)
+
+                    rows.append({
+                        "event_id": eid,
+                        "request_code": case_code,
+                        "process_name": proc_name,
+                        "step_name": s_name,
+                        "activity_type": act_type,
+                        "assignee_name": person_name,
+                        "assignee_role": post_name,
+                        "office_name": off_name,
+                        "deputy_name": dep_name,
+                        "wait_hours": wait_h,
+                        "sla_hours": sla_h,
+                        "status": status_str,
+                        "entered_at": entered_str,
+                        "exited_at": exited_str,
+                    })
+                    eid += 1
+                    if is_last_open:
+                        break
+
+        # Add shared object_id across two distinct processes to verify composite key scoping
+        for p_idx, (proc_name, steps) in enumerate(processes[:2]):
+            g_d = jalali_to_gregorian(1405, 6, 12 + p_idx)
+            ent = datetime(g_d.year, g_d.month, g_d.day, 9, 0, tzinfo=timezone.utc)
+            dep_name, off_name, staff_pool = org_structure[p_idx]
+            person_name, post_name = staff_pool[0]
+            rows.append({
+                "event_id": eid,
+                "request_code": "SHARED-CASE-9001",
+                "process_name": proc_name,
+                "step_name": steps[0][0],
+                "activity_type": steps[0][1],
+                "assignee_name": person_name,
+                "assignee_role": post_name,
+                "office_name": off_name,
+                "deputy_name": dep_name,
+                "wait_hours": 4.5 if p_idx == 0 else 19.5,
+                "sla_hours": 8.0,
+                "status": "خاتمه یافته" if p_idx == 0 else "درگردش",
+                "entered_at": ent.isoformat(),
+                "exited_at": (ent + timedelta(hours=4.5)).isoformat() if p_idx == 0 else None,
+            })
+            eid += 1
+
+        df = pd.DataFrame(rows)
+        warehouse.load_dataframe("wh_perf_eval_events", df, mode="replace")
+
+        if existing:
+            existing.row_count = len(rows)
+            existing.freshness_status = "fresh"
+            existing.last_refreshed_at = datetime.now(timezone.utc)
+            db.commit()
+        else:
+            src = db.query(DataSource).filter(DataSource.organization_id == org.id).first()
+            if not src:
+                src = DataSource(
+                    organization_id=org.id,
+                    name="Enterprise ERP Operational DB",
+                    source_type="sqlite",
+                    read_only=True,
+                    config_json={"file_path": settings.SAMPLE_ERP_DB_PATH, "default_table": "erp_orders"},
+                    refresh_policy="manual",
+                    health_status="healthy",
+                    last_tested_at=datetime.now(timezone.utc),
+                )
+                db.add(src)
+                db.flush()
+
+            ds_pe = Dataset(
+                organization_id=org.id,
+                data_source_id=src.id,
+                name="ارزیابی عملکرد کارتابل فرد، دفتر و معاونت (نمونه سازمانی)",
+                description="دیتاست جامع ۱۴ ستونی کارتابل با ۳ معاونت، ۶ دفتر، تاریخ ورود/خروج و سناریوهای معوق و دوباره‌کاری",
+                warehouse_table="wh_perf_eval_events",
+                schema_type="fact",
+                refresh_policy="cached",
+                row_count=len(rows),
+                last_refreshed_at=datetime.now(timezone.utc),
+                freshness_status="fresh",
+            )
+            db.add(ds_pe)
+            db.flush()
+
+            field_defs = [
+                ("event_id", "شناسه ردیف (id)", "integer", "dimension"),
+                ("request_code", "شناسه پرونده (object_id)", "string", "dimension"),
+                ("process_name", "نام فرایند", "string", "dimension"),
+                ("step_name", "نام گام فرایند", "string", "dimension"),
+                ("activity_type", "نوع فعالیت", "string", "dimension"),
+                ("assignee_name", "نام فرد", "string", "dimension"),
+                ("assignee_role", "سمت سازمانی", "string", "dimension"),
+                ("office_name", "دفتر محل خدمت", "string", "dimension"),
+                ("deputy_name", "معاونت محل خدمت", "string", "dimension"),
+                ("wait_hours", "زمان انتظار واقعی (ساعت)", "float", "measure"),
+                ("sla_hours", "زمان استاندارد (ساعت)", "float", "measure"),
+                ("status", "وضعیت", "string", "dimension"),
+                ("entered_at", "زمان ورود به کارتابل", "string", "time"),
+                ("exited_at", "زمان خروج از کارتابل", "string", "time"),
+            ]
+            for fn, disp, dt, sr in field_defs:
+                db.add(
+                    DatasetField(
+                        dataset_id=ds_pe.id,
+                        field_name=fn,
+                        display_name=disp,
+                        data_type=dt,
+                        semantic_role=sr,
+                    )
+                )
+            db.commit()
+
+    # Seed default versioned Performance Evaluation Config & Alert Rules (organization-level)
+    existing_cfg = db.query(PerfEvalConfigVersion).filter(
+        PerfEvalConfigVersion.organization_id == org.id,
+        PerfEvalConfigVersion.is_active == True,
+    ).first()
+    if not existing_cfg:
+        db.add(
+            PerfEvalConfigVersion(
+                organization_id=org.id,
+                dataset_id=None,
+                version_number=1,
+                is_active=True,
+                changelog="نسخه پایه استاندارد مدل ارزیابی عملکرد سازمانی",
+                field_mapping_json={},
+                weights_json={
+                    "sla_compliance": 35.0,
+                    "throughput": 25.0,
+                    "overdue_control": 20.0,
+                    "quality_rework": 10.0,
+                    "period_improvement": 10.0,
+                },
+                thresholds_json={
+                    "min_sample_events": 10,
+                    "min_sample_cases": 5,
+                    "k_anonymity_min": 3,
+                    "near_sla_ratio": 0.80,
+                    "severe_sla_ratio": 2.00,
+                    "missing_component_policy": "renormalize_active",
+                    "min_coverage_pct": 50.0,
+                    "overdue_dwell_policy": "max_wait_or_dwell",
+                    "outlier_mode": "raw_plus_median",
+                },
+                working_calendar_json={
+                    "enabled": True,
+                    "timezone": "Asia/Tehran",
+                    "work_weekdays": [5, 6, 0, 1, 2],  # Sat(5), Sun(6), Mon(0), Tue(1), Wed(2)
+                    "start_hour": 8,
+                    "end_hour": 16,
+                    "holidays_jalali": ["1405/01/01", "1405/01/02", "1405/01/03", "1405/01/04", "1405/01/12", "1405/01/13", "1405/03/14", "1405/03/15"],
+                },
+                office_to_deputy_map_json={},
+                status_mapping_json={},
+                completion_rule_json={"confirmed": True, "terminal_steps": ["تایید نهایی", "تصویب کمیسیون", "بستن و تایید کاربر"]},
+            )
+        )
+        db.commit()
+
+    if db.query(PerfEvalAlertRule).filter(PerfEvalAlertRule.organization_id == org.id).count() == 0:
+        db.add_all([
+            PerfEvalAlertRule(
+                organization_id=org.id,
+                code="SLA_BREACH_HIGH",
+                title_fa="عبور از استاندارد بیش از ۲۵٪",
+                metric_key="sla_breach_pct",
+                operator="gt",
+                threshold_value=25.0,
+                severity="critical",
+                is_enabled=True,
+            ),
+            PerfEvalAlertRule(
+                organization_id=org.id,
+                code="OVERDUE_SPIKE",
+                title_fa="انباشت پرونده‌های معوق جاری",
+                metric_key="overdue_active_count",
+                operator="gte",
+                threshold_value=3.0,
+                severity="warning",
+                is_enabled=True,
+            ),
+            PerfEvalAlertRule(
+                organization_id=org.id,
+                code="LOW_SLA_COVERAGE",
+                title_fa="پوشش ناکافی زمان استاندارد (SLA)",
+                metric_key="sla_coverage_pct",
+                operator="lt",
+                threshold_value=60.0,
+                severity="info",
+                is_enabled=True,
+            ),
+        ])
+        db.commit()
+
+
+def _ensure_perf_eval_demo_users(db: Session, org: Organization, roles: dict[str, Role]) -> None:
+    """Idempotently creates demo scoped users for Performance Evaluation roles (only when BI_SEED_DEMO_USERS=True)."""
+    if settings.ENVIRONMENT == "production" or not settings.BI_SEED_DEMO_USERS:
+        return
+
+    specs = [
+        (
+            "deputy_mgr",
+            "deputy.mgr@enterprise.local",
+            "Deputy!2026",
+            "دکتر بهروز راد (مدیر معاونت فنی)",
+            "معاونت فنی و زیرساخت",
+            "deputy_manager",
+            {"role_level": "deputy_manager", "allowed_deputies": ["معاونت فنی و زیرساخت"], "allowed_offices": [], "aliases": ["دکتر بهروز راد"]},
+        ),
+        (
+            "office_mgr",
+            "office.mgr@enterprise.local",
+            "Office!2026",
+            "مهندس سارا حسینی (مدیر دفتر فناوری اطلاعات)",
+            "دفتر فناوری اطلاعات",
+            "office_manager",
+            {"role_level": "office_manager", "allowed_deputies": [], "allowed_offices": ["دفتر فناوری اطلاعات"], "aliases": ["مهندس سارا حسینی"]},
+        ),
+        (
+            "staff_user",
+            "ali.rezaei@enterprise.local",
+            "Staff!2026",
+            "علی رضایی",
+            "دفتر فناوری اطلاعات",
+            "regular_user",
+            {"role_level": "regular_user", "allowed_deputies": [], "allowed_offices": [], "aliases": ["علی رضایی"]},
+        ),
+    ]
+    for uname, email, pw, fname, dept, role_slug, bind_cfg in specs:
+        u = db.query(User).filter(User.username == uname).first()
+        if not u:
+            u = User(
+                organization_id=org.id,
+                username=uname,
+                email=email,
+                password_hash=hash_password(pw),
+                auth_source="local",
+                is_active=True,
+            )
+            db.add(u)
+            db.flush()
+            db.add(UserProfile(user_id=u.id, full_name=fname, department=dept, org_unit=dept, region="All", locale="fa", timezone="Asia/Tehran"))
+            if role_slug in roles:
+                db.add(UserRole(user_id=u.id, role_id=roles[role_slug].id))
+        existing_bind = db.query(PerfEvalScopeBinding).filter(
+            PerfEvalScopeBinding.organization_id == org.id,
+            PerfEvalScopeBinding.user_id == u.id,
+        ).first()
+        if not existing_bind:
+            db.add(
+                PerfEvalScopeBinding(
+                    organization_id=org.id,
+                    user_id=u.id,
+                    role_level=bind_cfg["role_level"],
+                    assignee_aliases_json=bind_cfg["aliases"],
+                    allowed_offices_json=bind_cfg["allowed_offices"],
+                    allowed_deputies_json=bind_cfg["allowed_deputies"],
+                    mask_individual_names=False,
+                )
+            )
+    db.commit()
+
+
 def seed_database(db: Session) -> None:
     """Idempotent Enterprise Bootstrapper.
     In development/demo mode (BI_SEED_DEMO_USERS=True), creates demo users + mock AD + dashboards.
@@ -1645,6 +2095,10 @@ def seed_database(db: Session) -> None:
             ensure_contractor_sample_dataset(db, existing_org)
             ensure_bpmn_process_sample_dataset(db, existing_org)
             ensure_v13_bpm_and_form_samples(db, existing_org)
+            ensure_perf_eval_sample_dataset(db, existing_org)
+            if settings.ENVIRONMENT != "production" and settings.BI_SEED_DEMO_USERS:
+                existing_roles = {r.slug: r for r in db.query(Role).filter(Role.organization_id == existing_org.id).all()}
+                _ensure_perf_eval_demo_users(db, existing_org, existing_roles)
         return
 
     org, roles, theme_objs = seed_core_catalog(db)
@@ -1713,3 +2167,5 @@ def seed_database(db: Session) -> None:
         scoped_role=roles["custom_scoped"],
         rls_group=grp_north,
     )
+    ensure_perf_eval_sample_dataset(db, org)
+    _ensure_perf_eval_demo_users(db, org, roles)
