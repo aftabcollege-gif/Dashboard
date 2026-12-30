@@ -53,7 +53,7 @@ const MAPPING_ROLES = [
 ];
 
 export default function ProcessIntelligencePage() {
-  const { locale, showToast } = useBi();
+  const { locale, showToast, dataRevision } = useBi();
   const showToastRef = useRef(showToast);
   showToastRef.current = showToast;
   const loadSeqRef = useRef(0);
@@ -115,13 +115,26 @@ export default function ProcessIntelligencePage() {
     apiFetch<any[]>("/datasets")
       .then((rows) => {
         setDatasets(rows || []);
-        const preferred =
-          rows.find((d) => /bpmn|process|workflow|فرآیند|فرایند/i.test(`${d.name} ${d.description || ""}`)) ||
-          rows[0];
-        if (preferred) setDatasetId(preferred.id);
+        if (datasetId && !(rows || []).some((d) => d.id === datasetId)) {
+          setAnalysis(null);
+          setMappingInfo(null);
+          setProcessList([]);
+          setDatasetSchematics([]);
+          setSelectedProcess("");
+          const preferred =
+            (rows || []).find((d) => /bpmn|process|workflow|فرآیند|فرایند/i.test(`${d.name} ${d.description || ""}`)) ||
+            rows?.[0];
+          setDatasetId(preferred?.id || "");
+        } else if (!datasetId) {
+          const preferred =
+            (rows || []).find((d) => /bpmn|process|workflow|فرآیند|فرایند/i.test(`${d.name} ${d.description || ""}`)) ||
+            rows?.[0];
+          if (preferred) setDatasetId(preferred.id);
+        }
       })
       .catch(() => {});
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dataRevision]);
 
   const loadProcessIntelligence = useCallback(
     async (dsId: string, procName: string = "", opts?: { preserveMappingEdits?: boolean }) => {

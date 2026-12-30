@@ -1,17 +1,22 @@
 from __future__ import annotations
 
 import io
+import json
+import os
+import re
+import uuid
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.api.deps import enforce_scoped_rate_limit, get_client_ip, get_current_user
+from app.api.deps import enforce_permission, enforce_scoped_rate_limit, get_client_ip, get_current_user
 from app.core.audit import record_audit
 from app.core.cache import cache_manager
+from app.core.permissions import permission_resolver
 from app.engines.process_contract import norm_py_text as norm_persian_text
 from app.database import get_db
 from app.engines.export_engine import (
@@ -29,10 +34,13 @@ from app.engines.performance_evaluation import (
     get_individual_dashboard,
     get_office_dashboard,
     get_perf_eval_filter_options,
+    list_perf_eval_datasets,
+    register_perf_eval_dataset,
     resolve_perf_dataset,
     resolve_perf_field_mapping,
     resolve_user_perf_scope,
 )
+from app.engines.warehouse import sanitize_identifier
 from app.models.identity import User
 from app.models.performance_eval import (
     PerfEvalAlertRule,
@@ -193,12 +201,29 @@ def _handle_engine_call(db: Session, user: User, request: Request, action_name: 
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+def _require_perf_eval_access(sc) -> None:
+    if not any([
+        sc.can_view_self,
+        sc.can_view_office,
+        sc.can_view_deputy,
+        sc.can_view_org,
+        sc.can_compare,
+        sc.can_view_bottlenecks,
+        sc.can_view_executive,
+        sc.can_manage_settings,
+        sc.can_submit_appeal,
+        sc.can_review_appeal,
+    ]):
+        raise HTTPException(status_code=403, detail="دسترسی به ماژول ارزیابی عملکرد مجاز نیست.")
+
+
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
 @router.get("/scope")
 def get_my_scope(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     sc = resolve_user_perf_scope(db, user)
+    _require_perf_eval_access(sc)
     return {
         "user_id": sc.user_id,
         "username": sc.username,
@@ -231,6 +256,7 @@ def filter_options(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    _require_perf_eval_access(resolve_user_perf_scope(db, user))
     return _handle_engine_call(
         db, user, request, "filter_options",
         lambda: get_perf_eval_filter_options(db, user, dataset_id=body.dataset_id, filters=body.model_dump()),
@@ -973,3 +999,156 @@ def update_scope_binding(
     )
     db.commit()
     return {"status": "updated", "user_id": target_user_id}
+
+
+# ---------------------------------------------------------------------------
+# Dataset Management inside Performance Evaluation (Attach / Direct Upload)
+# ---------------------------------------------------------------------------
+class PerfAttachDatasetRequest(BaseModel):
+    dataset_id: str
+    field_mapping: Optional[dict[str, Optional[str]]] = None
+
+
+@router.get("/datasets")
+def list_perf_datasets_endpoint(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    _require_perf_eval_access(resolve_user_perf_scope(db, user))
+    available, all_org = list_perf_eval_datasets(db, user.organization_id)
+    return {
+        "available_datasets": available,
+        "all_datasets": all_org,
+    }
+
+
+@router.post("/datasets/attach")
+def attach_perf_dataset_endpoint(
+    body: PerfAttachDatasetRequest,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    scope = resolve_user_perf_scope(db, user)
+    can_attach = (
+        scope.can_manage_settings
+        or permission_resolver.resolve(db, user, "dataset", "*", "add").allowed
+        or permission_resolver.resolve(db, user, "dataset", "*", "edit").allowed
+    )
+    if not can_attach:
+        raise HTTPException(
+            status_code=403,
+            detail="برای افزودن دیتاست به بخش ارزیابی عملکرد مجوز تنظیمات یا مدیریت دیتاست لازم است.",
+        )
+    try:
+        res = register_perf_eval_dataset(
+            db,
+            user,
+            body.dataset_id,
+            field_mapping=body.field_mapping,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+    record_audit(
+        db,
+        user.organization_id,
+        "perf_eval_dataset_attached",
+        "dataset",
+        resource_id=body.dataset_id,
+        user_id=user.id,
+        username=user.username,
+        ip_address=get_client_ip(request),
+        details={"dataset_id": body.dataset_id},
+    )
+    db.commit()
+    return res
+
+
+@router.post("/datasets/import")
+async def import_perf_dataset_endpoint(
+    request: Request,
+    file: UploadFile = File(...),
+    dataset_name: str = Form(...),
+    sheet_name: Optional[str] = Form(None),
+    has_header: bool = Form(True),
+    null_strategy: str = Form("keep"),
+    deduplicate: bool = Form(False),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from app.api.data_sources import (
+        ALLOWED_UPLOAD_EXTS,
+        _check_org_storage_quota,
+        _execute_file_import_job,
+        _org_upload_dir,
+        _stream_upload_to_path,
+    )
+
+    scope = resolve_user_perf_scope(db, user)
+    ip = get_client_ip(request)
+    if not (
+        scope.can_manage_settings
+        or permission_resolver.resolve(db, user, "dataset", "*", "add").allowed
+    ):
+        enforce_permission(db, user, "dataset", "*", "add", ip_address=ip)
+
+    fname = file.filename or "perf_upload.csv"
+    ext_with_dot = os.path.splitext(fname.lower())[1]
+    if ext_with_dot not in ALLOWED_UPLOAD_EXTS:
+        raise HTTPException(status_code=400, detail=f"فرمت فایل «{ext_with_dot}» پشتیبانی نمی‌شود.")
+    ext = ext_with_dot.lstrip(".")
+
+    org_dir = _org_upload_dir(user.organization_id)
+    safe_stem = re.sub(r"_+", "_", sanitize_identifier(os.path.splitext(fname)[0])).strip("_") or "perf_upload"
+    safe_fname = f"{int(datetime.now().timestamp())}_{uuid.uuid4().hex[:8]}_{safe_stem}.{ext}"
+    saved_path = os.path.join(org_dir, safe_fname)
+
+    await _stream_upload_to_path(file, saved_path)
+    try:
+        _check_org_storage_quota(org_dir, 0)
+        imported = _execute_file_import_job(
+            db,
+            organization_id=user.organization_id,
+            user_id=user.id,
+            username=user.username,
+            ip_address=ip,
+            saved_path=saved_path,
+            fname=fname,
+            ext=ext,
+            dataset_name=dataset_name.strip() or safe_stem,
+            sheet_name=sheet_name,
+            sheet_names=[],
+            merge_sheets=False,
+            has_header=has_header,
+            null_strategy=null_strategy,
+            deduplicate=deduplicate,
+            column_renames={},
+            type_overrides={},
+            selected_columns=None,
+        )
+    except HTTPException:
+        if os.path.exists(saved_path):
+            try:
+                os.remove(saved_path)
+            except OSError:
+                pass
+        raise
+    except Exception as exc:
+        if os.path.exists(saved_path):
+            try:
+                os.remove(saved_path)
+            except OSError:
+                pass
+        raise HTTPException(status_code=400, detail=f"خطا در ورود فایل دیتاست: {exc}")
+
+    ds_id = imported.get("dataset_id")
+    if not ds_id:
+        raise HTTPException(status_code=500, detail="ایجاد دیتاست با خطا مواجه شد.")
+
+    reg = register_perf_eval_dataset(db, user, ds_id)
+    return {
+        **reg,
+        "imported": imported,
+        "dataset_id": ds_id,
+    }

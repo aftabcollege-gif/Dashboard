@@ -9,10 +9,10 @@ import { PersianAssistantPanel } from "@/components/ai/PersianAssistantPanel";
 import { apiFetch } from "@/lib/api";
 import { useBi } from "@/lib/context";
 import { mergeDemoDashboardList } from "@/lib/demoStore";
-import { hasAnyPermission, hasPermission } from "@/lib/permissions";
+import { hasAnyPermission, hasPermission, isDashboardOnlyViewer } from "@/lib/permissions";
 
 export default function HomePage() {
-  const { user, locale, t, authStatus } = useBi();
+  const { user, locale, t, authStatus, dataRevision } = useBi();
   const isFa = locale === "fa";
   const [dashboards, setDashboards] = useState<any[]>([]);
   const [datasets, setDatasets] = useState<any[]>([]);
@@ -21,6 +21,7 @@ export default function HomePage() {
   const [showSmartStudio, setShowSmartStudio] = useState(false);
   const [targetDashId, setTargetDashId] = useState("");
 
+  const dashboardViewerOnly = isDashboardOnlyViewer(user);
   const canBuildDashboards = hasAnyPermission(user, [["dashboard", "add"], ["dashboard", "edit"]]);
   const canConnectData = hasAnyPermission(user, [["data_source", "add"], ["dataset", "add"]]);
   const canViewDatasets = hasPermission(user, "dataset", "view");
@@ -31,26 +32,30 @@ export default function HomePage() {
       .then((ds) => {
         const merged = authStatus?.environment === "vercel-preview-demo" ? mergeDemoDashboardList(ds) : ds;
         setDashboards(merged);
-        if (merged[0] && !targetDashId) setTargetDashId(merged[0].id);
+        setTargetDashId((prev) => (merged.some((x) => x.id === prev) ? prev : merged[0]?.id || ""));
       })
       .catch(() => {});
-  }, [authStatus?.environment, targetDashId]);
+  }, [authStatus?.environment]);
 
   useEffect(() => {
-    if (!user) return;
+    if (!user || dashboardViewerOnly) return;
     loadDashboards();
     if (canViewDatasets) {
       apiFetch<any[]>("/datasets")
         .then((ds) => {
           setDatasets(ds);
-          if (ds[0]) setAiDatasetId(ds[0].id);
+          setAiDatasetId((prev) => (ds.some((x) => x.id === prev) ? prev : ds[0]?.id || ""));
         })
         .catch(() => {});
     }
     if (canViewEtl) {
       apiFetch("/etl/monitor").then(setEtlMon).catch(() => {});
     }
-  }, [user, loadDashboards, canViewDatasets, canViewEtl]);
+  }, [user, dashboardViewerOnly, loadDashboards, canViewDatasets, canViewEtl, dataRevision]);
+
+  if (dashboardViewerOnly) {
+    return null;
+  }
 
   const handleAiBuild = () => {
     if (!aiDatasetId) return;

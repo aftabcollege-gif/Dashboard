@@ -14,7 +14,7 @@ import { addDemoCustomWidget } from "@/lib/demoStore";
 import { inferBpmnFieldMapping } from "@/lib/bpmnParser";
 
 export default function QueryBuilderPage() {
-  const { user, activeThemeMode, authStatus, showToast } = useBi();
+  const { user, activeThemeMode, authStatus, showToast, dataRevision } = useBi();
   const [datasets, setDatasets] = useState<any[]>([]);
   const [dashboards, setDashboards] = useState<any[]>([]);
   const [savedQueries, setSavedQueries] = useState<any[]>([]);
@@ -44,13 +44,23 @@ export default function QueryBuilderPage() {
   const [widgetChart, setWidgetChart] = useState("bar");
 
   const load = () => {
-    apiFetch("/datasets").then((ds) => {
+    apiFetch<any[]>("/datasets").then((ds) => {
       setDatasets(ds);
-      if (ds[0] && !selectedDsId) setSelectedDsId(ds[0].id);
+      if (selectedDsId && !ds.some((x) => x.id === selectedDsId)) {
+        setSelectedDsId(ds[0]?.id || "");
+        setResult(null);
+        setPlan([]);
+      } else if (ds[0] && !selectedDsId) {
+        setSelectedDsId(ds[0].id);
+      }
     }).catch((err: any) => showToast(err?.message || "خطا در بارگذاری دیتاست‌ها"));
-    apiFetch("/dashboards").then((d) => {
+    apiFetch<any[]>("/dashboards").then((d) => {
       setDashboards(d);
-      if (d[0] && !targetDashId) setTargetDashId(d[0].id);
+      if (targetDashId && !d.some((x) => x.id === targetDashId)) {
+        setTargetDashId(d[0]?.id || "");
+      } else if (d[0] && !targetDashId) {
+        setTargetDashId(d[0].id);
+      }
     }).catch(() => {});
     apiFetch("/queries/saved").then(setSavedQueries).catch(() => {});
     apiFetch("/queries/history").then(setHistory).catch(() => {});
@@ -58,7 +68,8 @@ export default function QueryBuilderPage() {
 
   useEffect(() => {
     if (user) load();
-  }, [user]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, dataRevision]);
 
   const currentDs = datasets.find((d) => d.id === selectedDsId);
 

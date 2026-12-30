@@ -13,6 +13,7 @@ from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.core.cache import cache_manager
 from app.core.permissions import permission_resolver
@@ -157,7 +158,17 @@ def resolve_user_perf_scope(db: Session, user: User) -> PerfEvalUserScope:
         allowed_assignees = list(dict.fromkeys(cands))
 
     # Effective capability flags constrained by role_level (prevent privilege leakage)
-    can_view_self = is_super or _has("view_self") or role_level in ("system_admin", "deputy_manager", "office_manager", "regular_user")
+    has_any_perf_perm = any(
+        _has(act)
+        for act in (
+            "view_self", "view_office", "view_deputy", "view_org",
+            "compare", "view_bottlenecks", "view_executive",
+            "manage_settings", "submit_appeal", "review_appeal",
+        )
+    )
+    can_view_self = is_super or _has("view_self") or (
+        has_any_perf_perm and role_level in ("system_admin", "deputy_manager", "office_manager", "regular_user")
+    )
     can_view_office = is_super or (_has("view_office") and role_level in ("system_admin", "deputy_manager", "office_manager", "report_viewer"))
     can_view_deputy = is_super or (_has("view_deputy") and role_level in ("system_admin", "deputy_manager", "report_viewer"))
     can_view_org = is_super or (_has("view_org") and role_level in ("system_admin", "report_viewer"))
@@ -1130,6 +1141,134 @@ def _overdue_cond_sql(dwell_policy: str, snapshot_iso: str) -> tuple[str, str]:
 # ---------------------------------------------------------------------------
 # 5. Cascading Filter Options Endpoint Engine
 # ---------------------------------------------------------------------------
+def list_perf_eval_datasets(db: Session, org_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Returns (available_perf_datasets, all_org_datasets)."""
+    configured_ids = {
+        row[0]
+        for row in db.query(PerfEvalConfigVersion.dataset_id)
+        .filter(
+            PerfEvalConfigVersion.organization_id == org_id,
+            PerfEvalConfigVersion.dataset_id.isnot(None),
+        )
+        .all()
+        if row[0]
+    }
+    mapped_ids = {
+        row[0]
+        for row in db.query(ProcessDatasetMapping.dataset_id)
+        .filter(ProcessDatasetMapping.organization_id == org_id)
+        .all()
+        if row[0]
+    }
+
+    all_rows = (
+        db.query(Dataset)
+        .filter(Dataset.organization_id == org_id)
+        .order_by(Dataset.name)
+        .all()
+    )
+    available: list[dict[str, Any]] = []
+    all_org: list[dict[str, Any]] = []
+    for d in all_rows:
+        pj = d.profile_json or {}
+        is_perf = (
+            d.id in configured_ids
+            or d.id in mapped_ids
+            or bool(pj.get("perf_eval_enabled"))
+            or d.warehouse_table in ("wh_perf_eval_events", "wh_process_bpmn_events")
+            or "perf" in (d.name or "").lower()
+            or "کارتابل" in (d.name or "")
+            or "فرایند" in (d.name or "")
+            or "فرآیند" in (d.name or "")
+            or "عملکرد" in (d.name or "")
+        )
+        entry = {
+            "id": d.id,
+            "name": d.name,
+            "warehouse_table": d.warehouse_table,
+            "row_count": int(d.row_count or 0),
+            "perf_enabled": is_perf,
+        }
+        all_org.append(entry)
+        if is_perf:
+            available.append(entry)
+    return available, all_org
+
+
+def register_perf_eval_dataset(
+    db: Session,
+    user: User,
+    dataset_id: str,
+    *,
+    field_mapping: Optional[dict[str, Optional[str]]] = None,
+) -> dict[str, Any]:
+    """Attaches an existing Warehouse Dataset to the Performance Evaluation module and auto-detects field mapping."""
+    ds = db.query(Dataset).filter(
+        Dataset.id == dataset_id,
+        Dataset.organization_id == user.organization_id,
+    ).first()
+    if not ds:
+        raise ValueError("دیتاست انتخاب‌شده در سازمان یافت نشد.")
+
+    pj = dict(ds.profile_json or {})
+    pj["perf_eval_enabled"] = True
+    ds.profile_json = pj
+    flag_modified(ds, "profile_json")
+
+    cur_cfg = get_active_perf_config(db, user.organization_id, ds.id)
+    mp = resolve_perf_field_mapping(db, ds, cur_cfg)
+    detected_map = dict(mp.get("mapping") or {})
+    if field_mapping:
+        for k, v in field_mapping.items():
+            if v:
+                detected_map[k] = v
+
+    existing_ds_cfg = (
+        db.query(PerfEvalConfigVersion)
+        .filter(
+            PerfEvalConfigVersion.organization_id == user.organization_id,
+            PerfEvalConfigVersion.dataset_id == ds.id,
+            PerfEvalConfigVersion.is_active == True,
+        )
+        .first()
+    )
+    if not existing_ds_cfg or field_mapping:
+        next_ver = int(cur_cfg.get("version_number") or 0) + 1
+        if existing_ds_cfg:
+            existing_ds_cfg.is_active = False
+        new_cfg = PerfEvalConfigVersion(
+            organization_id=user.organization_id,
+            dataset_id=ds.id,
+            version_number=next_ver,
+            is_active=True,
+            changelog=f"اتصال دیتاست «{ds.name}» به ارزیابی عملکرد",
+            created_by=user.id,
+            field_mapping_json=detected_map,
+            weights_json=cur_cfg["weights"],
+            thresholds_json=cur_cfg["thresholds"],
+            working_calendar_json=cur_cfg["working_calendar"],
+            office_to_deputy_map_json=cur_cfg["office_to_deputy_map"],
+            status_mapping_json=cur_cfg["status_mapping"],
+            completion_rule_json=cur_cfg["completion_rule"],
+        )
+        db.add(new_cfg)
+
+    db.commit()
+    cache_manager.invalidate_org(user.organization_id)
+    available, all_org = list_perf_eval_datasets(db, user.organization_id)
+    return {
+        "dataset": {
+            "id": ds.id,
+            "name": ds.name,
+            "warehouse_table": ds.warehouse_table,
+            "row_count": int(ds.row_count or 0),
+        },
+        "detected_mapping": mp,
+        "available_datasets": available,
+        "all_datasets": all_org,
+    }
+
+
 def get_perf_eval_filter_options(
     db: Session,
     user: User,
@@ -1177,15 +1316,12 @@ def get_perf_eval_filter_options(
         limit=1,
     )["rows"][0]
 
-    datasets = [
-        {"id": d.id, "name": d.name, "warehouse_table": d.warehouse_table, "row_count": d.row_count}
-        for d in db.query(Dataset).filter(Dataset.organization_id == user.organization_id).order_by(Dataset.name).all()
-        if d.warehouse_table in ("wh_perf_eval_events", "wh_process_bpmn_events") or "perf" in (d.name or "").lower() or "کارتابل" in (d.name or "") or "فرایند" in (d.name or "") or "فرآیند" in (d.name or "")
-    ]
+    datasets, all_org_datasets = list_perf_eval_datasets(db, user.organization_id)
 
     return {
         "dataset": {"id": ds.id, "name": ds.name, "warehouse_table": ds.warehouse_table, "row_count": ds.row_count},
         "available_datasets": datasets,
+        "all_datasets": all_org_datasets,
         "scope": {
             "role_level": scope.role_level,
             "allowed_deputies": scope.allowed_deputies,

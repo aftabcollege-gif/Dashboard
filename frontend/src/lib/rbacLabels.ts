@@ -31,6 +31,10 @@ export const ROLE_META_FA: Record<string, { label: string; description: string }
     label: "کاربر مشاهده‌گر گزارش",
     description: "مشاهده فقط‌خواندنی داشبوردها با امکان فیلتر و خروجی PDF",
   },
+  dashboard_viewer: {
+    label: "مشاهده‌گر صرف داشبورد",
+    description: "دسترسی انحصاری به مشاهده لیست داشبوردهای مجاز و نمایش داشبوردها بدون هیچ صفحه دیگر",
+  },
   executive_viewer: {
     label: "کاربر مدیریتی / اجرایی",
     description: "نمای مدیریتی و شاخص‌های کلان با قابلیت دریل‌داون و دریافت گزارش",

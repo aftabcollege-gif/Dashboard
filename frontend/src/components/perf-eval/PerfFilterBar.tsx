@@ -8,6 +8,7 @@ import {
   Download,
   Filter,
   Info,
+  Plus,
   Printer,
   RotateCcw,
   Save,
@@ -15,6 +16,8 @@ import {
 } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import { useBi } from "@/lib/context";
+import { hasAnyPermission } from "@/lib/permissions";
+import PerfDatasetAddModal from "@/components/perf-eval/PerfDatasetAddModal";
 import {
   DEFAULT_PERF_FILTERS,
   downloadPerfExport,
@@ -45,13 +48,22 @@ export default function PerfFilterBar({
   dataQuality,
   extraControls,
 }: Props) {
-  const { showToast } = useBi();
+  const { user, showToast, dataRevision } = useBi();
   const [optionsPayload, setOptionsPayload] = useState<any>(null);
   const [presets, setPresets] = useState<any[]>([]);
   const [presetName, setPresetName] = useState("");
   const [showPresetModal, setShowPresetModal] = useState(false);
+  const [showAddDatasetModal, setShowAddDatasetModal] = useState(false);
   const [exporting, setExporting] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(true);
+
+  const canAddDataset =
+    Boolean(scope?.capabilities?.can_manage_settings) ||
+    hasAnyPermission(user, [
+      ["perf_eval", "manage_settings"],
+      ["dataset", "add"],
+      ["dataset", "edit"],
+    ]);
 
   useEffect(() => {
     let alive = true;
@@ -74,6 +86,7 @@ export default function PerfFilterBar({
     filters.deputies.join("|"),
     filters.offices.join("|"),
     filters.processes.join("|"),
+    dataRevision,
   ]);
 
   useEffect(() => {
@@ -85,6 +98,7 @@ export default function PerfFilterBar({
   const opts = optionsPayload?.options || {};
   const caps = optionsPayload?.capabilities || {};
   const availableDatasets = optionsPayload?.available_datasets || [];
+  const allOrgDatasets = optionsPayload?.all_datasets || availableDatasets;
 
   const canChangeDeputy = !scope || scope.role_level === "executive_admin" || scope.role_level === "report_viewer";
   const canChangeOffice = !scope || scope.role_level !== "regular_user";
@@ -182,6 +196,7 @@ export default function PerfFilterBar({
 
             {availableDatasets.length > 0 && (
               <select
+                data-help-key="perf_dataset_select"
                 value={filters.dataset_id || optionsPayload?.dataset?.id || ""}
                 onChange={(e) => onChange({ ...DEFAULT_PERF_FILTERS, dataset_id: e.target.value })}
                 className="px-2.5 py-1.5 rounded-lg border text-xs bg-transparent font-medium"
@@ -196,12 +211,26 @@ export default function PerfFilterBar({
               </select>
             )}
 
+            {canAddDataset && (
+              <button
+                type="button"
+                data-help-key="perf_add_dataset"
+                onClick={() => setShowAddDatasetModal(true)}
+                className="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 inline-flex items-center gap-1"
+                title="افزودن یا آپلود دیتاست جدید در ارزیابی عملکرد"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>افزودن دیتاست</span>
+              </button>
+            )}
+
             {/* Time Basis Selector */}
             <div className="flex items-center gap-1.5">
               <span className="text-[11px] font-semibold" style={{ color: "var(--bi-muted)" }}>
                 مبنای زمانی:
               </span>
               <select
+                data-help-key="perf_time_basis"
                 value={filters.time_basis}
                 onChange={(e) => onChange({ ...filters, time_basis: e.target.value as PerfTimeBasis })}
                 className="px-2.5 py-1.5 rounded-lg border text-xs bg-transparent font-semibold text-blue-600 dark:text-blue-300"
@@ -524,6 +553,15 @@ export default function PerfFilterBar({
           )}
         </div>
       )}
+
+      <PerfDatasetAddModal
+        open={showAddDatasetModal}
+        onClose={() => setShowAddDatasetModal(false)}
+        allOrgDatasets={allOrgDatasets}
+        onDatasetAdded={(newDatasetId) => {
+          onChange({ ...DEFAULT_PERF_FILTERS, dataset_id: newDatasetId });
+        }}
+      />
     </div>
   );
 }

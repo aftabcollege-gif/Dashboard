@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import AppShell from "@/components/layout/AppShell";
 import PermissionGuard from "@/components/common/PermissionGuard";
+import PerfDatasetAddModal from "@/components/perf-eval/PerfDatasetAddModal";
 import { apiFetch } from "@/lib/api";
 import { useBi } from "@/lib/context";
 import { fetchPerfScope, fmtFaNum, PerfScopeResponse } from "@/lib/perfEval";
@@ -40,6 +41,10 @@ export default function PerfEvalSettingsPage() {
   const [scope, setScope] = useState<PerfScopeResponse | null>(null);
   const [tab, setTab] = useState<"weights" | "mapping" | "alerts" | "org" | "appeals">("weights");
   const [settingsData, setSettingsData] = useState<any>(null);
+  const [selectedDatasetId, setSelectedDatasetId] = useState<string>("");
+  const [perfDatasets, setPerfDatasets] = useState<any[]>([]);
+  const [allOrgDatasets, setAllOrgDatasets] = useState<any[]>([]);
+  const [showAddDatasetModal, setShowAddDatasetModal] = useState(false);
   const [appeals, setAppeals] = useState<any[]>([]);
   const [orgAssigns, setOrgAssigns] = useState<any[]>([]);
   const [scopeBindings, setScopeBindings] = useState<any[]>([]);
@@ -93,18 +98,30 @@ export default function PerfEvalSettingsPage() {
   });
   const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({});
 
-  const loadAll = useCallback(async () => {
+  const loadAll = useCallback(async (overrideDatasetId?: string) => {
+    const dsParam = overrideDatasetId ?? selectedDatasetId;
     try {
       const sc = await fetchPerfScope();
       setScope(sc);
       if (!sc.capabilities.can_manage_settings) {
         setTab("appeals");
       }
-      const [sRes, aRes] = await Promise.all([
-        apiFetch<any>("/performance-evaluation/settings"),
+      const settingsUrl = dsParam
+        ? `/performance-evaluation/settings?dataset_id=${encodeURIComponent(dsParam)}`
+        : "/performance-evaluation/settings";
+      const [sRes, aRes, dsRes] = await Promise.all([
+        apiFetch<any>(settingsUrl),
         apiFetch<any[]>("/performance-evaluation/appeals"),
+        apiFetch<any>("/performance-evaluation/datasets").catch(() => null),
       ]);
       setSettingsData(sRes);
+      if (!dsParam && sRes?.dataset?.id) {
+        setSelectedDatasetId(sRes.dataset.id);
+      }
+      if (dsRes) {
+        setPerfDatasets(dsRes.available_datasets || []);
+        setAllOrgDatasets(dsRes.all_datasets || []);
+      }
       setAppeals(aRes || []);
       if (sRes?.active_config?.weights) setWeights(sRes.active_config.weights);
       if (sRes?.active_config?.thresholds) setThresholds(sRes.active_config.thresholds);
@@ -121,7 +138,7 @@ export default function PerfEvalSettingsPage() {
     } catch {
       // ignore
     }
-  }, []);
+  }, [selectedDatasetId]);
 
   useEffect(() => {
     loadAll();
@@ -255,12 +272,54 @@ export default function PerfEvalSettingsPage() {
                 مدیریت نسخه‌دار وزن‌های امتیاز ۰-۱۰۰، نگاشت ۱۴ ستون متعارف، قوانین هشدار، سوابق انتقال پرسنل و درخواست‌های بازنگری
               </p>
             </div>
-            {settingsData?.active_config?.version_number && (
-              <span className="px-3 py-1 rounded-full border text-xs font-bold" style={{ borderColor: "var(--bi-border)" }}>
-                نسخه فعال فعلی: v{fmtFaNum(settingsData.active_config.version_number)}
-              </span>
-            )}
+            <div className="flex flex-wrap items-center gap-2">
+              {perfDatasets.length > 0 && (
+                <select
+                  data-help-key="perf_dataset_select"
+                  value={selectedDatasetId || settingsData?.dataset?.id || ""}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    setSelectedDatasetId(id);
+                    loadAll(id);
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg border text-xs bg-transparent font-medium"
+                  style={{ borderColor: "var(--bi-border)" }}
+                >
+                  {perfDatasets.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      دیتاست: {d.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+              {canManage && (
+                <button
+                  type="button"
+                  data-help-key="perf_add_dataset"
+                  onClick={() => setShowAddDatasetModal(true)}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 inline-flex items-center gap-1.5"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>افزودن دیتاست جدید</span>
+                </button>
+              )}
+              {settingsData?.active_config?.version_number && (
+                <span className="px-3 py-1 rounded-full border text-xs font-bold" style={{ borderColor: "var(--bi-border)" }}>
+                  نسخه فعال فعلی: v{fmtFaNum(settingsData.active_config.version_number)}
+                </span>
+              )}
+            </div>
           </div>
+
+          <PerfDatasetAddModal
+            open={showAddDatasetModal}
+            onClose={() => setShowAddDatasetModal(false)}
+            allOrgDatasets={allOrgDatasets}
+            onDatasetAdded={(newId) => {
+              setSelectedDatasetId(newId);
+              loadAll(newId);
+            }}
+          />
 
           {/* Tabs */}
           <div className="flex flex-wrap gap-1.5 border-b pb-2" style={{ borderColor: "var(--bi-border)" }}>

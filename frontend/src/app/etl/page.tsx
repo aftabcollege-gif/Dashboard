@@ -11,7 +11,7 @@ import { hasAnyPermission } from "@/lib/permissions";
 import { buildAriaProps, parseApiFieldErrors, reportValidationTelemetry } from "@/lib/formValidation";
 
 export default function EtlPage() {
-  const { user, locale, showToast } = useBi();
+  const { user, locale, showToast, dataRevision } = useBi();
   const isFa = locale === "fa";
   const [monitor, setMonitor] = useState<any>(null);
   const [sources, setSources] = useState<any[]>([]);
@@ -35,10 +35,15 @@ export default function EtlPage() {
 
   const load = () => {
     apiFetch("/etl/monitor").then(setMonitor).catch((err: any) => showToast(err?.message || "خطا در بارگذاری وضعیت ETL"));
-    apiFetch("/data-sources").then((s) => { setSources(s); if (s[0] && !sourceId) setSourceId(s[0].id); }).catch(() => {});
-    apiFetch("/datasets").then((d) => {
+    apiFetch<any[]>("/data-sources").then((s) => {
+      setSources(s);
+      if (sourceId && !s.some((x) => x.id === sourceId)) setSourceId(s[0]?.id || "");
+      else if (s[0] && !sourceId) setSourceId(s[0].id);
+    }).catch(() => {});
+    apiFetch<any[]>("/datasets").then((d) => {
       setDatasets(d);
-      if (d[0] && !targetDsId) setTargetDsId(d[0].id);
+      if (targetDsId && !d.some((x) => x.id === targetDsId)) setTargetDsId(d[0]?.id || "");
+      else if (d[0] && !targetDsId) setTargetDsId(d[0].id);
       if (d.length === 0) setAutoCreateTarget(true);
     }).catch(() => {});
   };
@@ -51,7 +56,8 @@ export default function EtlPage() {
 
   useEffect(() => {
     if (user && canManageEtl) load();
-  }, [user, canManageEtl]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, canManageEtl, dataRevision]);
 
   const handleCreatePipeline = async (e: React.FormEvent) => {
     e.preventDefault();

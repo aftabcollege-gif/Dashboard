@@ -14,6 +14,7 @@ from app.database import get_db
 from app.engines.data_engine import DataDiagnosticsEngine, DataProfiler
 from app.engines.descriptive_builder import _estimate_join_explosion
 from app.engines.filter_engine import get_cascading_filter_options
+from app.engines.purge_engine import purge_dataset_completely
 from app.engines.query_engine import execute_dataset_sql
 from app.engines.warehouse import sanitize_identifier, warehouse
 from app.models.data import (
@@ -447,47 +448,4 @@ def delete_dataset(dataset_id: str, user: User = Depends(get_current_user), db: 
     ds = get_dataset_for_org(db, dataset_id, user.organization_id)
     if not permission_resolver.resolve(db, user, "dataset", ds.id, "delete").allowed:
         enforce_permission(db, user, "dataset", ds.id, "edit")
-
-    # Remove DuckDB table if not shared by another dataset
-    other_ref = (
-        db.query(Dataset)
-        .filter(Dataset.warehouse_table == ds.warehouse_table, Dataset.id != ds.id)
-        .first()
-    )
-    if not other_ref and ds.warehouse_table:
-        try:
-            warehouse.drop_table(ds.warehouse_table)
-        except Exception:
-            pass
-
-    # Clean up uploaded file if this dataset's data source owns an uploaded file exclusively
-    if ds.data_source_id:
-        src = db.query(DataSource).filter(DataSource.id == ds.data_source_id).first()
-        other_ds_on_src = (
-            db.query(Dataset).filter(Dataset.data_source_id == ds.data_source_id, Dataset.id != ds.id).first()
-        )
-        if src and not other_ds_on_src and src.source_type in (
-            "excel", "csv", "tsv", "json", "jsonl", "ndjson", "log", "txt", "xml"
-        ):
-            fpath = (src.config_json or {}).get("file_path")
-            if fpath and os.path.exists(fpath):
-                try:
-                    os.remove(fpath)
-                except OSError:
-                    pass
-
-    db.query(DatasetField).filter(DatasetField.dataset_id == ds.id).delete()
-    db.query(DataTransformation).filter(DataTransformation.dataset_id == ds.id).delete()
-    db.query(SemanticMetric).filter(SemanticMetric.dataset_id == ds.id).delete()
-    db.query(DatasetRelationship).filter(
-        (DatasetRelationship.left_dataset_id == ds.id) | (DatasetRelationship.right_dataset_id == ds.id)
-    ).delete()
-    db.query(DataLineage).filter(
-        ((DataLineage.source_type == "dataset") & (DataLineage.source_id == ds.id))
-        | ((DataLineage.target_type == "dataset") & (DataLineage.target_id == ds.id))
-    ).delete()
-    db.query(AccessPolicy).filter(AccessPolicy.dataset_id == ds.id).delete()
-    cache_manager.invalidate_dataset(ds.id)
-    db.delete(ds)
-    db.commit()
-    return {"status": "deleted"}
+    return purge_dataset_completely(db, user.organization_id, ds.id, delete_dashboards=False)

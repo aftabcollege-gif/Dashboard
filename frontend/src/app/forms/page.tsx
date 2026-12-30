@@ -112,7 +112,7 @@ function evalSimpleComputed(expr: string, vals: Record<string, any>): number | n
 }
 
 export default function FormsPage() {
-  const { locale, showToast } = useBi();
+  const { locale, showToast, dataRevision } = useBi();
   const isFa = locale === "fa";
 
   const [formsList, setFormsList] = useState<any[]>([]);
@@ -242,11 +242,16 @@ export default function FormsPage() {
   };
 
   useEffect(() => {
-    loadForms();
+    setLookupOptions({});
+    setSyncResult(null);
+    loadForms().then(() => {
+      if (selectedFormId) loadFormDetail(selectedFormId);
+    });
     apiFetch<any[]>("/processes").then(setProcesses).catch(() => {});
     apiFetch<any[]>("/datasets").then(setDatasets).catch(() => {});
     apiFetch<any[]>("/data-sources").then(setDataSources).catch(() => {});
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dataRevision]);
 
   useEffect(() => {
     if (selectedFormId) loadFormDetail(selectedFormId);

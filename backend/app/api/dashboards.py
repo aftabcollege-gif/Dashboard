@@ -1274,7 +1274,8 @@ def list_dashboards(user: User = Depends(get_current_user), db: Session = Depend
     )
     visible = []
     for d in all_dash:
-        if d.is_public or permission_resolver.resolve(db, user, "dashboard", d.id, "view").allowed:
+        dec = permission_resolver.resolve(db, user, "dashboard", d.id, "view")
+        if dec.allowed or (d.is_public and "deny" not in (dec.reason or "").lower()):
             visible.append({
                 "id": d.id, "workspace_id": d.workspace_id, "title": d.title,
                 "description": d.description, "theme_id": d.theme_id, "is_public": d.is_public,

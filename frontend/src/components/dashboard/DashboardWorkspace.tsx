@@ -64,7 +64,7 @@ import {
 } from "@/types/bi";
 
 export default function DashboardWorkspace({ dashboardId }: { dashboardId: string }) {
-  const { user, locale, t, authStatus, themes, applyThemeTokens, showToast } = useBi();
+  const { user, locale, t, authStatus, themes, applyThemeTokens, showToast, dataRevision } = useBi();
 
   const [dash, setDash] = useState<DashboardDetail | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -188,6 +188,7 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
     setLoadError(null);
     try {
       const localCreated = getDemoCreatedDashboards().find((x) => x.id === dashboardId) || null;
+      const canFetchDatasets = hasPermission(user, "dataset", "view");
       const [d, dsList, savedState, dashList, namedLayoutList] = await Promise.all([
         localCreated
           ? Promise.resolve(localCreated)
@@ -196,7 +197,7 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
               if (fallback) return fallback;
               throw e;
             }),
-        apiFetch<DatasetInfo[]>("/datasets").catch(() => []),
+        canFetchDatasets ? apiFetch<DatasetInfo[]>("/datasets").catch(() => []) : Promise.resolve([]),
         apiFetch<any>(`/dashboards/${dashboardId}/state`).catch(() => null),
         apiFetch<any[]>("/dashboards").catch(() => []),
         apiFetch<any[]>(`/dashboards/${dashboardId}/named-layouts`).catch(() => []),
@@ -235,7 +236,7 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
       setLoadError(msg);
       showToast(msg);
     }
-  }, [dashboardId]);
+  }, [dashboardId, dataRevision]);
 
   useEffect(() => {
     loadDashboard();

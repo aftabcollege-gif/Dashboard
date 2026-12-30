@@ -1,14 +1,15 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import {
   Activity,
   Award,
   BarChart3,
   Building2,
   ChevronDown,
+  ChevronsUpDown,
   ClipboardList,
   Database,
   FileCheck2,
@@ -16,13 +17,19 @@ import {
   FolderKanban,
   GitBranch,
   GitCompare,
+  HelpCircle,
   Home,
   Languages,
   Layers,
+  LayoutDashboard,
   Lock,
   LogOut,
   Menu,
   Palette,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
@@ -38,9 +45,16 @@ import {
 import { apiFetch, setStoredToken } from "@/lib/api";
 import BrandIcon from "@/components/common/BrandIcon";
 import ErrorBoundary from "@/components/common/ErrorBoundary";
-import { isDemoPreviewMode } from "@/lib/demoStore";
+import InteractiveHelpOverlay from "@/components/common/InteractiveHelpOverlay";
+import { isDemoPreviewMode, mergeDemoDashboardList } from "@/lib/demoStore";
 import { useBi } from "@/lib/context";
-import { hasAnyPermission, hasPermission } from "@/lib/permissions";
+import {
+  canAccessRoute,
+  getDefaultLandingRoute,
+  hasAnyPermission,
+  hasPermission,
+  isDashboardOnlyViewer,
+} from "@/lib/permissions";
 import { APP_VERSION } from "@/lib/version";
 
 function InitialSetupScreen() {
@@ -481,8 +495,11 @@ function LoginScreen() {
               <button type="button" onClick={() => { setAuthMode("local"); setUsername("office_mgr"); setPassword("Office!2026"); }} className="text-start px-2.5 py-1.5 rounded border hover:opacity-80" style={{ borderColor: "var(--bi-border)" }}>
                 office_mgr (رئیس دفتر)
               </button>
-              <button type="button" onClick={() => { setAuthMode("local"); setUsername("staff_user"); setPassword("Staff!2026"); }} className="text-start px-2.5 py-1.5 rounded border hover:opacity-80 sm:col-span-2" style={{ borderColor: "var(--bi-border)" }}>
+              <button type="button" onClick={() => { setAuthMode("local"); setUsername("staff_user"); setPassword("Staff!2026"); }} className="text-start px-2.5 py-1.5 rounded border hover:opacity-80" style={{ borderColor: "var(--bi-border)" }}>
                 staff_user (عملکرد فردی: علی رضایی)
+              </button>
+              <button type="button" onClick={() => { setAuthMode("local"); setUsername("dash_viewer"); setPassword("Viewer!2026"); }} className="text-start px-2.5 py-1.5 rounded border hover:opacity-80" style={{ borderColor: "var(--bi-border)" }}>
+                dash_viewer (فقط مشاهده داشبوردهای مجاز)
               </button>
             </div>
           </div>
@@ -508,15 +525,97 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     sessionAllowExtend,
     sessionWarningActive,
     extendSession,
+    helpMode,
+    toggleHelpMode,
+    dataRevision,
   } = useBi();
   const pathname = usePathname();
+  const router = useRouter();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [perfMenuOpen, setPerfMenuOpen] = useState<boolean>(true);
+  const [dashListOpen, setDashListOpen] = useState<boolean>(true);
+  const [allowedDashboards, setAllowedDashboards] = useState<Array<{ id: string; title: string }>>([]);
+  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({
+    overview: true,
+    process: true,
+    data: true,
+    security: true,
+  });
+
+  const desktopCollapsed = Boolean(preferences.sidebar_collapsed);
+  const isFa = locale === "fa";
+
+  // Persist & load accordion state cleanly on client
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    try {
+      const saved = localStorage.getItem("bi_sidebar_accordions");
+      if (saved) {
+        setOpenGroups((prev) => ({ ...prev, ...JSON.parse(saved) }));
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const toggleGroup = (key: string) => {
+    setOpenGroups((prev) => {
+      const next = { ...prev, [key]: !prev[key] };
+      if (typeof window !== "undefined") {
+        localStorage.setItem("bi_sidebar_accordions", JSON.stringify(next));
+      }
+      return next;
+    });
+  };
+
+  const toggleAllGroups = (expand: boolean) => {
+    const next = { overview: expand, process: expand, data: expand, security: expand };
+    setOpenGroups(next);
+    setPerfMenuOpen(expand);
+    setDashListOpen(expand);
+    if (typeof window !== "undefined") {
+      localStorage.setItem("bi_sidebar_accordions", JSON.stringify(next));
+    }
+  };
+
+  const canViewDash = Boolean(user && hasPermission(user, "dashboard", "view"));
+  const dashboardViewerOnly = useMemo(() => isDashboardOnlyViewer(user), [user]);
+  const routeAllowed = useMemo(() => canAccessRoute(user, pathname), [user, pathname]);
+
+  // Load authorized dashboards for the collapsible sidebar quick-picker (especially vital for Dashboard-Only Viewers)
+  useEffect(() => {
+    if (!user || !canViewDash) {
+      setAllowedDashboards([]);
+      return;
+    }
+    let alive = true;
+    apiFetch<any[]>("/dashboards")
+      .then((list) => {
+        if (!alive) return;
+        const merged =
+          authStatus?.environment === "vercel-preview-demo" ? mergeDemoDashboardList(list || []) : list || [];
+        setAllowedDashboards(merged.map((d: any) => ({ id: d.id, title: d.title })));
+      })
+      .catch(() => {
+        if (alive) setAllowedDashboards([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [user, canViewDash, authStatus?.environment, dataRevision]);
+
+  // Strict Route Guard: redirect dashboard-only viewers or unauthorized users away from forbidden pages
+  useEffect(() => {
+    if (loadingAuth || !user) return;
+    if (!routeAllowed) {
+      router.replace(getDefaultLandingRoute(user));
+    }
+  }, [loadingAuth, user, routeAllowed, router]);
 
   if (loadingAuth) {
     return (
       <div className="min-h-screen flex items-center justify-center text-sm" style={{ color: "var(--bi-muted)" }}>
-        Loading Enterprise BI Platform...
+        {isFa ? "در حال بارگذاری سامانه مدیریت داشبوردهای سازمان..." : "Loading Enterprise Dashboard Platform..."}
       </div>
     );
   }
@@ -529,94 +628,179 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     return <LoginScreen />;
   }
 
-  const perfSubItems = [
-    ...(hasAnyPermission(user, [
-      ["perf_eval", "view_self"],
-      ["perf_eval", "view_office"],
-      ["perf_eval", "view_deputy"],
-      ["perf_eval", "view_org"],
-    ])
-      ? [{ href: "/performance-evaluation/individual", label: t("perfEvalIndividual"), icon: UserCheck }]
-      : []),
-    ...(hasAnyPermission(user, [
-      ["perf_eval", "view_office"],
-      ["perf_eval", "view_deputy"],
-      ["perf_eval", "view_org"],
-    ])
-      ? [{ href: "/performance-evaluation/office", label: t("perfEvalOffice"), icon: Users }]
-      : []),
-    ...(hasAnyPermission(user, [
-      ["perf_eval", "view_deputy"],
-      ["perf_eval", "view_org"],
-    ])
-      ? [{ href: "/performance-evaluation/deputy", label: t("perfEvalDeputy"), icon: Building2 }]
-      : []),
-    ...(hasPermission(user, "perf_eval", "compare")
-      ? [{ href: "/performance-evaluation/compare", label: t("perfEvalCompare"), icon: GitCompare }]
-      : []),
-    ...(hasPermission(user, "perf_eval", "view_bottlenecks")
-      ? [{ href: "/performance-evaluation/bottlenecks", label: t("perfEvalBottlenecks"), icon: TimerOff }]
-      : []),
-    ...(hasPermission(user, "perf_eval", "view_executive")
-      ? [{ href: "/performance-evaluation/executive", label: t("perfEvalExecutive"), icon: FileCheck2 }]
-      : []),
-    ...(hasAnyPermission(user, [
-      ["perf_eval", "manage_settings"],
-      ["perf_eval", "submit_appeal"],
-      ["perf_eval", "review_appeal"],
-    ])
-      ? [{ href: "/performance-evaluation/settings", label: t("perfEvalSettings"), icon: SlidersHorizontal }]
-      : []),
-  ];
+  if (!routeAllowed) {
+    return (
+      <div className="min-h-screen flex items-center justify-center p-6" style={{ background: "var(--bi-bg)", color: "var(--bi-text)" }}>
+        <div className="bi-card max-w-md w-full p-6 text-center space-y-3 border border-amber-500/30">
+          <Lock className="w-8 h-8 text-amber-500 mx-auto" />
+          <div className="text-sm font-bold">
+            {isFa ? "در حال انتقال به بخش مجاز شما..." : "Redirecting to your authorized dashboards..."}
+          </div>
+          <Link
+            href={getDefaultLandingRoute(user)}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold text-white"
+            style={{ background: "var(--bi-primary)" }}
+          >
+            <FolderKanban className="w-3.5 h-3.5" />
+            {isFa ? "مشاهده داشبوردهای مجاز" : "View Authorized Dashboards"}
+          </Link>
+        </div>
+      </div>
+    );
+  }
 
-  const navItems = [
-    { href: "/", label: t("home"), icon: Home },
-    ...(hasPermission(user, "dashboard", "view")
-      ? [{ href: "/dashboards", label: t("dashboards"), icon: FolderKanban }]
-      : []),
-    ...(hasAnyPermission(user, [["dashboard", "add"], ["dashboard", "edit"]])
-      ? [{ href: "/descriptive-builder", label: t("descriptiveBuilder"), icon: Sparkles }]
-      : []),
-    ...(hasAnyPermission(user, [["process_intel", "design"], ["process_intel", "extract_image"]])
-      ? [{ href: "/process-studio", label: t("processStudio"), icon: GitBranch }]
-      : []),
-    ...(hasPermission(user, "process_intel", "view")
-      ? [{ href: "/process-intelligence", label: t("processIntelligence"), icon: Workflow }]
-      : []),
-    ...(perfSubItems.length > 0
-      ? [{ href: "/performance-evaluation", label: t("perfEval"), icon: Award, children: perfSubItems }]
-      : []),
-    ...(hasAnyPermission(user, [["form", "create"], ["form", "edit"]])
-      ? [{ href: "/forms", label: t("formsBuilder"), icon: ClipboardList }]
-      : hasAnyPermission(user, [["form", "submit"], ["form", "view"]])
-      ? [{ href: "/forms", label: t("dataEntryForms"), icon: ClipboardList }]
-      : []),
-    ...(hasPermission(user, "security_log", "view")
-      ? [{ href: "/security-intel", label: t("securityIntel"), icon: ShieldAlert }]
-      : []),
-    ...(hasPermission(user, "data_source", "view")
-      ? [{ href: "/data-sources", label: t("dataSources"), icon: Database }]
-      : []),
-    ...(hasPermission(user, "dataset", "view")
-      ? [{ href: "/datasets", label: t("datasets"), icon: Layers }]
-      : []),
-    ...(hasAnyPermission(user, [["query", "execute"], ["query", "view"]])
-      ? [{ href: "/query-builder", label: t("queryBuilder"), icon: Terminal }]
-      : []),
-    ...(hasAnyPermission(user, [["data_source", "edit"], ["dataset", "add"], ["dataset", "edit"]])
-      ? [{ href: "/etl", label: t("etl"), icon: RefreshCw }]
-      : []),
-    ...(hasAnyPermission(user, [["export", "view"], ["dashboard", "view"]])
-      ? [{ href: "/reports", label: t("reports"), icon: FileSpreadsheet }]
-      : []),
-    ...(hasPermission(user, "admin", "view")
-      ? [
-          { href: "/admin/security", label: t("security"), icon: ShieldCheck },
-          { href: "/admin/monitoring", label: t("monitoring"), icon: Activity },
-        ]
-      : []),
-    { href: "/settings", label: t("settings"), icon: Palette },
-  ];
+  const perfSubItems = dashboardViewerOnly
+    ? []
+    : [
+        ...(hasAnyPermission(user, [
+          ["perf_eval", "view_self"],
+          ["perf_eval", "view_office"],
+          ["perf_eval", "view_deputy"],
+          ["perf_eval", "view_org"],
+        ])
+          ? [{ href: "/performance-evaluation/individual", label: t("perfEvalIndividual"), icon: UserCheck }]
+          : []),
+        ...(hasAnyPermission(user, [
+          ["perf_eval", "view_office"],
+          ["perf_eval", "view_deputy"],
+          ["perf_eval", "view_org"],
+        ])
+          ? [{ href: "/performance-evaluation/office", label: t("perfEvalOffice"), icon: Users }]
+          : []),
+        ...(hasAnyPermission(user, [
+          ["perf_eval", "view_deputy"],
+          ["perf_eval", "view_org"],
+        ])
+          ? [{ href: "/performance-evaluation/deputy", label: t("perfEvalDeputy"), icon: Building2 }]
+          : []),
+        ...(hasPermission(user, "perf_eval", "compare")
+          ? [{ href: "/performance-evaluation/compare", label: t("perfEvalCompare"), icon: GitCompare }]
+          : []),
+        ...(hasPermission(user, "perf_eval", "view_bottlenecks")
+          ? [{ href: "/performance-evaluation/bottlenecks", label: t("perfEvalBottlenecks"), icon: TimerOff }]
+          : []),
+        ...(hasPermission(user, "perf_eval", "view_executive")
+          ? [{ href: "/performance-evaluation/executive", label: t("perfEvalExecutive"), icon: FileCheck2 }]
+          : []),
+        ...(hasAnyPermission(user, [
+          ["perf_eval", "manage_settings"],
+          ["perf_eval", "submit_appeal"],
+          ["perf_eval", "review_appeal"],
+        ])
+          ? [{ href: "/performance-evaluation/settings", label: t("perfEvalSettings"), icon: SlidersHorizontal }]
+          : []),
+      ];
+
+  interface NavItemSpec {
+    href: string;
+    label: string;
+    icon: any;
+    children?: NavItemSpec[];
+    dashboardsSublist?: Array<{ id: string; title: string }>;
+  }
+
+  interface NavGroupSpec {
+    key: string;
+    label: string;
+    items: NavItemSpec[];
+  }
+
+  const navGroups: NavGroupSpec[] = dashboardViewerOnly
+    ? [
+        {
+          key: "overview",
+          label: isFa ? "داشبوردهای در دسترس شما" : "Authorized Dashboards",
+          items: [
+            {
+              href: "/dashboards",
+              label: isFa ? "فهرست داشبوردهای مجاز" : "My Dashboards",
+              icon: FolderKanban,
+              dashboardsSublist: allowedDashboards,
+            },
+          ],
+        },
+      ]
+    : [
+        {
+          key: "overview",
+          label: isFa ? "داشبوردها و گزارش‌ها" : "Dashboards & Reports",
+          items: [
+            { href: "/", label: t("home"), icon: Home },
+            ...(canViewDash
+              ? [
+                  {
+                    href: "/dashboards",
+                    label: t("dashboards"),
+                    icon: FolderKanban,
+                    dashboardsSublist: allowedDashboards,
+                  },
+                ]
+              : []),
+            ...(hasAnyPermission(user, [["dashboard", "add"], ["dashboard", "edit"]])
+              ? [{ href: "/descriptive-builder", label: t("descriptiveBuilder"), icon: Sparkles }]
+              : []),
+            ...(hasAnyPermission(user, [["export", "view"], ["dashboard", "export"]])
+              ? [{ href: "/reports", label: t("reports"), icon: FileSpreadsheet }]
+              : []),
+          ],
+        },
+        {
+          key: "process",
+          label: isFa ? "فرآیندها و ارزیابی عملکرد" : "Processes & Performance",
+          items: [
+            ...(hasAnyPermission(user, [["process_intel", "design"], ["process_intel", "extract_image"]])
+              ? [{ href: "/process-studio", label: t("processStudio"), icon: GitBranch }]
+              : []),
+            ...(hasPermission(user, "process_intel", "view")
+              ? [{ href: "/process-intelligence", label: t("processIntelligence"), icon: Workflow }]
+              : []),
+            ...(perfSubItems.length > 0
+              ? [{ href: "/performance-evaluation", label: t("perfEval"), icon: Award, children: perfSubItems }]
+              : []),
+          ],
+        },
+        {
+          key: "data",
+          label: isFa ? "داده، کوئری و فرم‌ها" : "Data, SQL & Forms",
+          items: [
+            ...(hasPermission(user, "data_source", "view")
+              ? [{ href: "/data-sources", label: t("dataSources"), icon: Database }]
+              : []),
+            ...(hasPermission(user, "dataset", "view")
+              ? [{ href: "/datasets", label: t("datasets"), icon: Layers }]
+              : []),
+            ...(hasAnyPermission(user, [["query", "execute"], ["query", "view"]])
+              ? [{ href: "/query-builder", label: t("queryBuilder"), icon: Terminal }]
+              : []),
+            ...(hasAnyPermission(user, [["data_source", "edit"], ["dataset", "add"], ["dataset", "edit"]])
+              ? [{ href: "/etl", label: t("etl"), icon: RefreshCw }]
+              : []),
+            ...(hasAnyPermission(user, [["form", "create"], ["form", "edit"]])
+              ? [{ href: "/forms", label: t("formsBuilder"), icon: ClipboardList }]
+              : hasAnyPermission(user, [["form", "submit"], ["form", "view"]])
+              ? [{ href: "/forms", label: t("dataEntryForms"), icon: ClipboardList }]
+              : []),
+          ],
+        },
+        {
+          key: "security",
+          label: isFa ? "امنیت، پایش و تنظیمات" : "Security, Monitoring & Settings",
+          items: [
+            ...(hasPermission(user, "security_log", "view")
+              ? [{ href: "/security-intel", label: t("securityIntel"), icon: ShieldAlert }]
+              : []),
+            ...(hasPermission(user, "admin", "view")
+              ? [
+                  { href: "/admin/security", label: t("security"), icon: ShieldCheck },
+                  { href: "/admin/monitoring", label: t("monitoring"), icon: Activity },
+                ]
+              : []),
+            { href: "/settings", label: t("settings"), icon: Palette },
+          ],
+        },
+      ].filter((g) => g.items.length > 0);
+
+  const anyGroupExpanded = Object.values(openGroups).some(Boolean);
 
   return (
     <div className="min-h-screen flex" style={{ background: "var(--bi-bg)", color: "var(--bi-text)" }}>
@@ -628,20 +812,25 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         />
       )}
 
-      {/* Sidebar */}
+      {/* Sidebar (Collapsible in BOTH Desktop and Mobile) */}
       <aside
-        className={`fixed lg:sticky inset-y-0 start-0 h-screen w-64 shrink-0 z-40 bi-surface border-e flex flex-col justify-between transition-transform duration-200 ${
+        className={`fixed lg:sticky inset-y-0 start-0 h-screen shrink-0 z-40 bi-surface flex flex-col justify-between transition-all duration-200 overflow-hidden ${
+          desktopCollapsed ? "lg:w-0 lg:border-0" : "lg:w-64 border-e"
+        } ${
           sidebarOpen
-            ? "translate-x-0"
-            : locale === "fa"
-            ? "translate-x-full lg:translate-x-0"
-            : "-translate-x-full lg:translate-x-0"
+            ? "w-64 translate-x-0"
+            : isFa
+            ? "w-64 translate-x-full lg:translate-x-0"
+            : "w-64 -translate-x-full lg:translate-x-0"
         }`}
         style={{ borderColor: "var(--bi-border)" }}
       >
-        <div>
-          <div className="h-14 px-4 flex items-center justify-between border-b" style={{ borderColor: "var(--bi-border)" }}>
-            <Link href="/" className="flex items-center gap-2.5 font-bold text-xs sm:text-sm min-w-0">
+        <div className="min-w-[16rem] flex-1 flex flex-col min-h-0">
+          <div className="h-14 px-3.5 flex items-center justify-between gap-2 border-b shrink-0" style={{ borderColor: "var(--bi-border)" }}>
+            <Link
+              href={dashboardViewerOnly ? "/dashboards" : "/"}
+              className="flex items-center gap-2 font-bold text-xs sm:text-sm min-w-0"
+            >
               <div
                 className="w-8 h-8 rounded-lg flex items-center justify-center text-white shrink-0 shadow-xs"
                 style={{ background: "linear-gradient(135deg, var(--bi-primary), var(--bi-secondary, #0ea5e9))" }}
@@ -650,84 +839,210 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
               </div>
               <span className="truncate">{t("brand")}</span>
             </Link>
-            <button onClick={() => setSidebarOpen(false)} className="lg:hidden p-1">
-              <X className="w-4 h-4" />
-            </button>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                data-help-key="sidebar_collapse"
+                onClick={() => updatePreferences({ sidebar_collapsed: true })}
+                title={isFa ? "بستن منو برای فضای بیشتر" : "Collapse sidebar"}
+                className="hidden lg:inline-flex items-center justify-center p-1.5 rounded-lg border hover:opacity-80"
+                style={{ borderColor: "var(--bi-border)" }}
+              >
+                {isFa ? <PanelRightClose className="w-4 h-4" /> : <PanelLeftClose className="w-4 h-4" />}
+              </button>
+              <button onClick={() => setSidebarOpen(false)} className="lg:hidden p-1.5">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
           </div>
 
-          <nav className="p-3 space-y-1 overflow-y-auto max-h-[calc(100vh-140px)]">
-            {navItems.map((item: any) => {
-              const Icon = item.icon;
-              if (item.children && item.children.length > 0) {
-                const groupActive = pathname?.startsWith("/performance-evaluation");
-                return (
-                  <div key={item.href} className="space-y-0.5">
+          {/* Accordion expand/collapse all shortcut when multiple groups exist */}
+          {navGroups.length > 1 && (
+            <div className="px-3 pt-2.5 pb-1 flex items-center justify-between text-[10px]" style={{ color: "var(--bi-muted)" }}>
+              <span>{isFa ? "منوهای مجاز" : "Authorized Menus"}</span>
+              <button
+                type="button"
+                data-help-key="sidebar_accordion_group"
+                onClick={() => toggleAllGroups(!anyGroupExpanded)}
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border hover:opacity-80"
+                style={{ borderColor: "var(--bi-border)" }}
+              >
+                <ChevronsUpDown className="w-3 h-3" />
+                {anyGroupExpanded ? (isFa ? "جمع‌کردن همه" : "Collapse All") : (isFa ? "بازکردن همه" : "Expand All")}
+              </button>
+            </div>
+          )}
+
+          <nav className="p-2.5 space-y-2 overflow-y-auto flex-1">
+            {navGroups.map((group) => {
+              const isGroupOpen = navGroups.length === 1 ? true : Boolean(openGroups[group.key]);
+              return (
+                <div key={group.key} className="space-y-1">
+                  {navGroups.length > 1 && (
                     <button
                       type="button"
-                      onClick={() => setPerfMenuOpen((prev) => !prev)}
-                      className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs font-semibold transition"
-                      style={{
-                        background: groupActive ? "rgba(37, 99, 235, 0.12)" : "transparent",
-                        color: groupActive ? "var(--bi-primary)" : "var(--bi-text)",
-                      }}
+                      data-help-key="sidebar_accordion_group"
+                      onClick={() => toggleGroup(group.key)}
+                      className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-[11px] font-bold hover:bg-slate-500/10 transition"
+                      style={{ color: "var(--bi-muted)" }}
                     >
-                      <span className="flex items-center gap-2.5 min-w-0">
-                        <Icon className="w-4 h-4 shrink-0" />
-                        <span className="truncate">{item.label}</span>
-                      </span>
+                      <span className="truncate">{group.label}</span>
                       <ChevronDown
-                        className={`w-3.5 h-3.5 shrink-0 transition-transform ${perfMenuOpen ? "rotate-180" : ""}`}
+                        className={`w-3.5 h-3.5 shrink-0 transition-transform duration-150 ${isGroupOpen ? "rotate-180" : ""}`}
                       />
                     </button>
-                    {(perfMenuOpen || groupActive) && (
-                      <div className="ps-4 space-y-0.5 border-s ms-4" style={{ borderColor: "var(--bi-border)" }}>
-                        {item.children.map((sub: any) => {
-                          const SubIcon = sub.icon;
-                          const subActive = pathname === sub.href || pathname?.startsWith(`${sub.href}/`);
-                          return (
-                            <Link
-                              key={sub.href}
-                              href={sub.href}
-                              onClick={() => setSidebarOpen(false)}
-                              className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11px] font-medium transition"
-                              style={{
-                                background: subActive ? "var(--bi-primary)" : "transparent",
-                                color: subActive ? "#ffffff" : "var(--bi-text)",
-                              }}
-                            >
-                              <SubIcon className="w-3.5 h-3.5 shrink-0" />
-                              <span className="truncate">{sub.label}</span>
-                            </Link>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                );
-              }
+                  )}
 
-              const active =
-                item.href === "/" ? pathname === "/" : pathname?.startsWith(item.href);
-              return (
-                <Link
-                  key={item.href}
-                  href={item.href}
-                  onClick={() => setSidebarOpen(false)}
-                  className="flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition"
-                  style={{
-                    background: active ? "var(--bi-primary)" : "transparent",
-                    color: active ? "#ffffff" : "var(--bi-text)",
-                  }}
-                >
-                  <Icon className="w-4 h-4 shrink-0" />
-                  <span className="truncate">{item.label}</span>
-                </Link>
+                  {isGroupOpen && (
+                    <div className="space-y-0.5">
+                      {group.items.map((item) => {
+                        const Icon = item.icon;
+
+                        // Performance Evaluation accordion submenu
+                        if (item.children && item.children.length > 0) {
+                          const groupActive = pathname?.startsWith("/performance-evaluation");
+                          return (
+                            <div key={item.href} className="space-y-0.5">
+                              <button
+                                type="button"
+                                data-help-key="sidebar_accordion_group"
+                                onClick={() => setPerfMenuOpen((prev) => !prev)}
+                                className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs font-semibold transition"
+                                style={{
+                                  background: groupActive ? "rgba(37, 99, 235, 0.12)" : "transparent",
+                                  color: groupActive ? "var(--bi-primary)" : "var(--bi-text)",
+                                }}
+                              >
+                                <span className="flex items-center gap-2.5 min-w-0">
+                                  <Icon className="w-4 h-4 shrink-0" />
+                                  <span className="truncate">{item.label}</span>
+                                </span>
+                                <ChevronDown
+                                  className={`w-3.5 h-3.5 shrink-0 transition-transform ${perfMenuOpen ? "rotate-180" : ""}`}
+                                />
+                              </button>
+                              {(perfMenuOpen || groupActive) && (
+                                <div className="ps-4 space-y-0.5 border-s ms-4" style={{ borderColor: "var(--bi-border)" }}>
+                                  {item.children.map((sub) => {
+                                    const SubIcon = sub.icon;
+                                    const subActive = pathname === sub.href || pathname?.startsWith(`${sub.href}/`);
+                                    return (
+                                      <Link
+                                        key={sub.href}
+                                        href={sub.href}
+                                        onClick={() => setSidebarOpen(false)}
+                                        className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11px] font-medium transition"
+                                        style={{
+                                          background: subActive ? "var(--bi-primary)" : "transparent",
+                                          color: subActive ? "#ffffff" : "var(--bi-text)",
+                                        }}
+                                      >
+                                        <SubIcon className="w-3.5 h-3.5 shrink-0" />
+                                        <span className="truncate">{sub.label}</span>
+                                      </Link>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        }
+
+                        // Dashboards item with collapsible list of authorized dashboards
+                        if (item.href === "/dashboards" && item.dashboardsSublist && item.dashboardsSublist.length > 0) {
+                          const listRouteActive = pathname === "/dashboards";
+                          const insideAnyDash = pathname?.startsWith("/dashboards/");
+                          return (
+                            <div key={item.href} className="space-y-0.5">
+                              <div className="flex items-center gap-1">
+                                <Link
+                                  href="/dashboards"
+                                  data-help-key="nav_dashboards"
+                                  onClick={() => setSidebarOpen(false)}
+                                  className="flex-1 flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition min-w-0"
+                                  style={{
+                                    background: listRouteActive
+                                      ? "var(--bi-primary)"
+                                      : insideAnyDash
+                                      ? "rgba(37, 99, 235, 0.12)"
+                                      : "transparent",
+                                    color: listRouteActive
+                                      ? "#ffffff"
+                                      : insideAnyDash
+                                      ? "var(--bi-primary)"
+                                      : "var(--bi-text)",
+                                  }}
+                                >
+                                  <Icon className="w-4 h-4 shrink-0" />
+                                  <span className="truncate">{item.label}</span>
+                                </Link>
+                                <button
+                                  type="button"
+                                  data-help-key="sidebar_accordion_group"
+                                  onClick={() => setDashListOpen((p) => !p)}
+                                  title={isFa ? "باز/بستن لیست داشبوردها" : "Toggle dashboards list"}
+                                  className="p-1.5 rounded-lg hover:bg-slate-500/10 shrink-0"
+                                >
+                                  <ChevronDown
+                                    className={`w-3.5 h-3.5 transition-transform ${dashListOpen ? "rotate-180" : ""}`}
+                                  />
+                                </button>
+                              </div>
+                              {(dashListOpen || insideAnyDash) && (
+                                <div className="ps-3 space-y-0.5 border-s ms-4" style={{ borderColor: "var(--bi-border)" }}>
+                                  {item.dashboardsSublist.map((d) => {
+                                    const dHref = `/dashboards/${d.id}`;
+                                    const dActive = pathname === dHref;
+                                    return (
+                                      <Link
+                                        key={d.id}
+                                        href={dHref}
+                                        data-help-key="nav_dashboards"
+                                        onClick={() => setSidebarOpen(false)}
+                                        className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11px] font-medium transition"
+                                        style={{
+                                          background: dActive ? "var(--bi-primary)" : "transparent",
+                                          color: dActive ? "#ffffff" : "var(--bi-text)",
+                                        }}
+                                      >
+                                        <LayoutDashboard className="w-3.5 h-3.5 shrink-0 opacity-80" />
+                                        <span className="truncate">{d.title}</span>
+                                      </Link>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        }
+
+                        const active =
+                          item.href === "/" ? pathname === "/" : pathname?.startsWith(item.href);
+                        return (
+                          <Link
+                            key={item.href}
+                            href={item.href}
+                            onClick={() => setSidebarOpen(false)}
+                            className="flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition"
+                            style={{
+                              background: active ? "var(--bi-primary)" : "transparent",
+                              color: active ? "#ffffff" : "var(--bi-text)",
+                            }}
+                          >
+                            <Icon className="w-4 h-4 shrink-0" />
+                            <span className="truncate">{item.label}</span>
+                          </Link>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               );
             })}
           </nav>
         </div>
 
-        <div className="p-3 border-t space-y-2" style={{ borderColor: "var(--bi-border)" }}>
+        <div className="min-w-[16rem] p-3 border-t space-y-2 shrink-0" style={{ borderColor: "var(--bi-border)" }}>
           <div className="px-2 py-1.5 rounded-lg text-xs" style={{ background: "rgba(100,116,139,0.08)" }}>
             <div className="font-semibold truncate">{user.profile?.full_name || user.username}</div>
             <div className="text-[11px] truncate" style={{ color: "var(--bi-muted)" }}>
@@ -744,18 +1059,20 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
               <Languages className="w-3.5 h-3.5" />
               {locale === "en" ? "فارسی (RTL)" : "English (LTR)"}
             </button>
-            <button
-              onClick={() =>
-                updatePreferences({
-                  density: preferences.density === "compact" ? "comfortable" : "compact",
-                })
-              }
-              title={locale === "fa" ? "تغییر تراکم نمایش" : "Toggle compact density"}
-              className="py-1.5 px-2 rounded-lg border text-[11px] font-medium hover:opacity-80"
-              style={{ borderColor: "var(--bi-border)" }}
-            >
-              {preferences.density === "compact" ? (locale === "fa" ? "فشرده" : "Compact") : (locale === "fa" ? "استاندارد" : "Normal")}
-            </button>
+            {!dashboardViewerOnly && (
+              <button
+                onClick={() =>
+                  updatePreferences({
+                    density: preferences.density === "compact" ? "comfortable" : "compact",
+                  })
+                }
+                title={isFa ? "تغییر تراکم نمایش" : "Toggle compact density"}
+                className="py-1.5 px-2 rounded-lg border text-[11px] font-medium hover:opacity-80"
+                style={{ borderColor: "var(--bi-border)" }}
+              >
+                {preferences.density === "compact" ? (isFa ? "فشرده" : "Compact") : (isFa ? "استاندارد" : "Normal")}
+              </button>
+            )}
             <button
               onClick={logout}
               title={t("logout")}
@@ -766,55 +1083,158 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
             </button>
           </div>
           <div className="flex items-center justify-between px-2 py-0.5 rounded text-[10px]" style={{ color: "var(--bi-muted)" }}>
-            <span>{locale === "fa" ? "مهلت عدم فعالیت نشست" : "Idle Session Policy"}</span>
+            <span>{isFa ? "مهلت عدم فعالیت نشست" : "Idle Session Policy"}</span>
             <span className="font-mono font-semibold">
               {sessionRemainingSec !== null
                 ? `${Math.ceil(sessionRemainingSec / 60)}m`
                 : `${sessionIdleMinutes}m`}
             </span>
           </div>
-          <Link
-            href="/settings#about"
-            className="flex items-center justify-between px-2 py-1 rounded text-[10px] opacity-75 hover:opacity-100 transition"
-            style={{ color: "var(--bi-muted)" }}
-            title={locale === "fa" ? "درباره سامانه و یادداشت انتشار" : "About & Release Notes"}
-          >
-            <span>{locale === "fa" ? "نسخه سامانه" : "Platform Version"}</span>
-            <span className="font-mono font-bold">v{APP_VERSION}</span>
-          </Link>
+          {!dashboardViewerOnly && (
+            <Link
+              href="/settings#about"
+              className="flex items-center justify-between px-2 py-1 rounded text-[10px] opacity-75 hover:opacity-100 transition"
+              style={{ color: "var(--bi-muted)" }}
+              title={isFa ? "درباره سامانه و یادداشت انتشار" : "About & Release Notes"}
+            >
+              <span>{isFa ? "نسخه سامانه" : "Platform Version"}</span>
+              <span className="font-mono font-bold">v{APP_VERSION}</span>
+            </Link>
+          )}
         </div>
       </aside>
 
       {/* Main Content */}
       <div className="flex-1 min-w-0 flex flex-col">
+        {/* Persistent Top Utility Bar (Desktop Sidebar Open/Close + Mobile Drawer + Interactive Help Toggle) */}
         <header
-          className="h-14 px-3 sm:px-4 lg:hidden flex items-center justify-between gap-2 border-b bi-surface sticky top-0 z-20"
+          className="h-12 px-3 sm:px-5 flex items-center justify-between gap-2 border-b bi-surface sticky top-0 z-20"
           style={{ borderColor: "var(--bi-border)" }}
         >
-          <button
-            onClick={() => setSidebarOpen(true)}
-            aria-label={locale === "fa" ? "منو" : "Open menu"}
-            className="p-2 rounded-lg border min-w-[36px] min-h-[36px] flex items-center justify-center"
-            style={{ borderColor: "var(--bi-border)" }}
-          >
-            <Menu className="w-4 h-4" />
-          </button>
-          <span className="font-bold text-sm truncate">{t("brand")}</span>
-          <button
-            onClick={() => setLocale(locale === "en" ? "fa" : "en")}
-            className="px-2.5 py-1.5 rounded-lg border text-xs font-semibold shrink-0"
-            style={{ borderColor: "var(--bi-border)" }}
-          >
-            {locale === "en" ? "فارسی" : "EN"}
-          </button>
+          <div className="flex items-center gap-2 min-w-0">
+            {/* Mobile Menu Drawer Button */}
+            <button
+              onClick={() => setSidebarOpen(true)}
+              aria-label={isFa ? "منو" : "Open menu"}
+              className="lg:hidden p-1.5 rounded-lg border min-w-[34px] min-h-[34px] flex items-center justify-center"
+              style={{ borderColor: "var(--bi-border)" }}
+            >
+              <Menu className="w-4 h-4" />
+            </button>
+
+            {/* Desktop Expand/Collapse Sidebar Button */}
+            <button
+              type="button"
+              data-help-key="sidebar_collapse"
+              onClick={() => updatePreferences({ sidebar_collapsed: !desktopCollapsed })}
+              title={
+                desktopCollapsed
+                  ? isFa
+                    ? "باز کردن منوی کناری"
+                    : "Open sidebar menu"
+                  : isFa
+                  ? "بستن منوی کناری (فضای بیشتر داشبورد)"
+                  : "Collapse sidebar for wider workspace"
+              }
+              className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium hover:opacity-80 shrink-0"
+              style={{ borderColor: "var(--bi-border)" }}
+            >
+              {desktopCollapsed ? (
+                isFa ? <PanelRightOpen className="w-4 h-4 text-blue-500" /> : <PanelLeftOpen className="w-4 h-4 text-blue-500" />
+              ) : isFa ? (
+                <PanelRightClose className="w-4 h-4" />
+              ) : (
+                <PanelLeftClose className="w-4 h-4" />
+              )}
+              <span>{desktopCollapsed ? (isFa ? "نمایش منو" : "Show Menu") : (isFa ? "بستن منو" : "Hide Menu")}</span>
+            </button>
+
+            {desktopCollapsed && (
+              <Link
+                href={dashboardViewerOnly ? "/dashboards" : "/"}
+                className="hidden lg:flex items-center gap-2 font-bold text-xs min-w-0"
+              >
+                <div
+                  className="w-6 h-6 rounded-md flex items-center justify-center text-white shrink-0"
+                  style={{ background: "linear-gradient(135deg, var(--bi-primary), var(--bi-secondary, #0ea5e9))" }}
+                >
+                  <BrandIcon className="w-3.5 h-3.5" />
+                </div>
+                <span className="truncate">{t("brand")}</span>
+              </Link>
+            )}
+            <span className="lg:hidden font-bold text-sm truncate">{t("brand")}</span>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {/* Interactive Help Mode Toggle Button */}
+            <button
+              type="button"
+              data-help-exempt="true"
+              data-help-key="help_toggle"
+              onClick={toggleHelpMode}
+              className={`px-2.5 py-1 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition ${
+                helpMode
+                  ? "bg-amber-500 text-white border-amber-500 shadow-sm"
+                  : "hover:opacity-80"
+              }`}
+              style={!helpMode ? { borderColor: "var(--bi-border)" } : undefined}
+              title={
+                isFa
+                  ? "فعال/غیرفعال‌سازی راهنمای تعاملی (کلیک روی هر بخش)"
+                  : "Toggle Interactive Help Mode"
+              }
+            >
+              <HelpCircle className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                {helpMode
+                  ? isFa
+                    ? "راهنما فعال است"
+                    : "Help Active"
+                  : isFa
+                  ? "راهنما"
+                  : "Help"}
+              </span>
+            </button>
+
+            {desktopCollapsed && (
+              <>
+                <button
+                  onClick={() => updatePreferences({ locale: locale === "en" ? "fa" : "en" })}
+                  className="hidden lg:inline-flex px-2 py-1 rounded-lg border text-xs font-medium items-center gap-1 hover:opacity-80"
+                  style={{ borderColor: "var(--bi-border)" }}
+                >
+                  <Languages className="w-3.5 h-3.5" />
+                  {locale === "en" ? "فارسی" : "EN"}
+                </button>
+                <button
+                  onClick={logout}
+                  title={t("logout")}
+                  className="hidden lg:inline-flex p-1.5 rounded-lg border text-xs text-red-500 hover:bg-red-500/10"
+                  style={{ borderColor: "var(--bi-border)" }}
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                </button>
+              </>
+            )}
+
+            <button
+              onClick={() => setLocale(locale === "en" ? "fa" : "en")}
+              className="lg:hidden px-2 py-1 rounded-lg border text-xs font-semibold shrink-0"
+              style={{ borderColor: "var(--bi-border)" }}
+            >
+              {locale === "en" ? "فارسی" : "EN"}
+            </button>
+          </div>
         </header>
+
         <main className="flex-1 min-w-0 p-3 sm:p-4 lg:p-6">
-          {authStatus?.environment === "vercel-preview-demo" && (
+          {authStatus?.environment === "vercel-preview-demo" && !dashboardViewerOnly && (
             <div
               className="mb-3 sm:mb-4 px-3 py-2 rounded-lg border text-[11px] sm:text-xs flex flex-wrap items-center justify-between gap-2"
               style={{ borderColor: "var(--bi-border)", background: "rgba(37, 99, 235, 0.08)", color: "var(--bi-text)" }}
             >
-              {locale === "fa" ? (
+              {isFa ? (
                 <>
                   <span>
                     <strong>پیش‌نمایش ابری (داده نمونه):</strong> انبار داده تعاملی با RLS، دریل‌داون، تبدیل نمودار و SQL فعال است.
@@ -840,6 +1260,9 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
           </ErrorBoundary>
         </main>
       </div>
+
+      {/* Global Interactive Help Mode Overlay */}
+      <InteractiveHelpOverlay />
 
       {/* Axis 9: Session Idle Expiry Countdown Modal */}
       {sessionWarningActive && sessionRemainingSec !== null && (

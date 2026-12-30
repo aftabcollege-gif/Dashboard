@@ -601,6 +601,22 @@ def seed_core_catalog(db: Session) -> tuple[Organization, dict[str, Role], dict[
         db, org.id, "Scoped Custom Role", "custom_scoped", "Zero blanket allows; requires explicit resource grants",
         perm_map, [("workspace", "view")]
     )
+    roles["dashboard_viewer"] = _create_role_with_perms(
+        db,
+        org.id,
+        "Dashboard Only Viewer",
+        "dashboard_viewer",
+        "مشاهده‌گر صرف داشبورد — فقط مشاهده داشبوردهای مجاز بدون دسترسی به هیچ صفحه دیگر",
+        perm_map,
+        [
+            ("workspace", "view"),
+            ("dashboard", "view"),
+            ("dashboard_page", "view"),
+            ("widget", "view"),
+            ("filter", "view"),
+            ("filter", "edit"),
+        ],
+    )
 
     # Built-in 8 Themes
     theme_objs: dict[str, DashboardTheme] = {}
@@ -2080,7 +2096,9 @@ def seed_database(db: Session) -> None:
             if (rt, act) not in existing_perms:
                 db.add(Permission(resource_type=rt, action=act, description=desc))
                 added_perm = True
-        if added_perm:
+        if added_perm or not db.query(Role).filter(
+            Role.organization_id == existing_org.id, Role.slug == "dashboard_viewer"
+        ).first():
             db.commit()
             seed_core_catalog(db)
             db.commit()

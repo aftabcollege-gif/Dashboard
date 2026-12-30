@@ -5,16 +5,22 @@ import tempfile
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Optional
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from app.api.deps import enforce_permission, enforce_scoped_rate_limit, get_client_ip, get_current_user
 from app.config import settings
 from app.core.audit import record_audit
+from app.core.permissions import permission_resolver
 from app.core.security import decrypt_secret, encrypt_secret
 from app.core.tenant import get_data_source_for_org
 from app.database import db_session_scope, get_db
 from app.engines.composite_engine import materialize_composite_dataset
+from app.engines.purge_engine import (
+    delete_dashboards_for_data_source,
+    inspect_data_source_dependencies,
+    purge_data_source_completely,
+)
 from app.engines.connectors import (
     SUPPORTED_DB_TYPES,
     DataConnectorEngine,
@@ -163,8 +169,10 @@ def get_supported_types():
 def list_data_sources(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     enforce_permission(db, user, "data_source", "*", "view")
     rows = db.query(DataSource).filter(DataSource.organization_id == user.organization_id).all()
-    return [
-        {
+    results = []
+    for ds in rows:
+        deps = inspect_data_source_dependencies(db, user.organization_id, ds.id)
+        results.append({
             "id": ds.id,
             "name": ds.name,
             "source_type": ds.source_type,
@@ -176,9 +184,20 @@ def list_data_sources(user: User = Depends(get_current_user), db: Session = Depe
             "last_error": ds.last_error,
             "driver_capabilities": DataConnectorEngine.get_driver_capabilities(ds.source_type),
             "created_at": ds.created_at,
-        }
-        for ds in rows
-    ]
+            "datasets": deps["datasets"],
+            "linked_datasets": deps["datasets"],
+            "dataset_count": len(deps["datasets"]),
+            "datasets_count": len(deps["datasets"]),
+            "dashboards": deps["dashboards"],
+            "linked_dashboards": deps["dashboards"],
+            "dashboard_count": len(deps["dashboards"]),
+            "dashboards_count": len(deps["dashboards"]),
+            "etl_pipeline_count": deps["etl_pipelines_count"],
+            "etl_pipelines_count": deps["etl_pipelines_count"],
+            "linked_form_count": deps["forms_count"],
+            "forms_count": deps["forms_count"],
+        })
+    return results
 
 
 @router.post("")
@@ -385,23 +404,105 @@ def delete_composite_dataset(
     return {"status": "deleted"}
 
 
-@router.delete("/{source_id}")
-def delete_data_source(
-    source_id: str, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+@router.get("/{source_id}/dependencies")
+def get_data_source_dependencies(
+    source_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
     src = get_data_source_for_org(db, source_id, user.organization_id)
-    enforce_permission(db, user, "data_source", src.id, "delete", ip_address=get_client_ip(request))
-    fpath = (src.config_json or {}).get("file_path")
-    if fpath and os.path.exists(fpath):
-        org_dir = os.path.realpath(_org_upload_dir(user.organization_id))
-        if os.path.realpath(fpath).startswith(org_dir + os.sep):
-            try:
-                os.remove(fpath)
-            except OSError:
-                pass
-    db.delete(src)
+    enforce_permission(db, user, "data_source", src.id, "view")
+    return inspect_data_source_dependencies(db, user.organization_id, src.id)
+
+
+@router.delete("/{source_id}/dashboards")
+def delete_source_dashboards(
+    source_id: str,
+    request: Request,
+    dashboard_id: Optional[str] = Query(default=None),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    src = get_data_source_for_org(db, source_id, user.organization_id)
+    enforce_permission(db, user, "data_source", src.id, "view")
+    ip = get_client_ip(request)
+    if dashboard_id:
+        enforce_permission(db, user, "dashboard", dashboard_id, "delete", ip_address=ip)
+        target_ids = [dashboard_id]
+    else:
+        deps = inspect_data_source_dependencies(db, user.organization_id, src.id)
+        target_ids = [d["id"] for d in deps["dashboards"]]
+        if not target_ids:
+            enforce_permission(db, user, "dashboard", "*", "delete", ip_address=ip)
+        else:
+            for did in target_ids:
+                enforce_permission(db, user, "dashboard", did, "delete", ip_address=ip)
+    res = delete_dashboards_for_data_source(
+        db,
+        user.organization_id,
+        src.id,
+        dashboard_ids=target_ids if dashboard_id else None,
+    )
+    record_audit(
+        db,
+        organization_id=user.organization_id,
+        user_id=user.id,
+        username=user.username,
+        action="data_source_dashboards_deleted",
+        resource_type="data_source",
+        resource_id=src.id,
+        ip_address=ip,
+        after_state=res,
+    )
     db.commit()
-    return {"status": "deleted"}
+    return res
+
+
+@router.delete("/{source_id}")
+def delete_data_source(
+    source_id: str,
+    request: Request,
+    delete_dashboards: bool = Query(default=True),
+    delete_all_referencing_dashboards: bool = Query(default=False),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    src = get_data_source_for_org(db, source_id, user.organization_id)
+    ip = get_client_ip(request)
+    enforce_permission(db, user, "data_source", src.id, "delete", ip_address=ip)
+
+    # Only delete dependent dashboards when caller also holds dashboard:delete permission
+    can_del_dash = True
+    if delete_dashboards:
+        deps = inspect_data_source_dependencies(db, user.organization_id, src.id)
+        for d in deps["dashboards"]:
+            if (delete_all_referencing_dashboards or d["exclusive"]) and not permission_resolver.resolve(
+                db, user, "dashboard", d["id"], "delete"
+            ).allowed:
+                can_del_dash = False
+                break
+
+    src_name = src.name
+    summary = purge_data_source_completely(
+        db,
+        user.organization_id,
+        src.id,
+        delete_dashboards=bool(delete_dashboards and can_del_dash),
+        delete_all_referencing_dashboards=bool(delete_all_referencing_dashboards and can_del_dash),
+    )
+    record_audit(
+        db,
+        organization_id=user.organization_id,
+        user_id=user.id,
+        username=user.username,
+        action="data_source_purged",
+        resource_type="data_source",
+        resource_id=source_id,
+        ip_address=ip,
+        after_state={"name": src_name, **summary},
+    )
+    db.commit()
+    return summary
 
 
 @router.post("/{source_id}/test")

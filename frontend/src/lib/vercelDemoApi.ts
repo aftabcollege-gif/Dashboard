@@ -11,19 +11,108 @@ import { APP_VERSION, PREVIOUS_VERSION, RELEASE_NOTES, SCHEMA_VERSION } from "@/
 
 const demoData = rawDemoData as any;
 
+// In-session mutable demo state so deletions, purges & perf-eval dataset additions reflect cleanly across UI screens
+const demoRuntime = {
+  deletedSourceIds: new Set<string>(),
+  deletedDatasetIds: new Set<string>(),
+  deletedDashboardIds: new Set<string>(),
+  perfEnabledDatasetIds: new Set<string>(),
+  uploadedDatasets: new Map<string, any>(),
+};
+
+const DASHBOARD_VIEWER_ACCOUNT = {
+  password: "Viewer!2026",
+  login_response: {
+    user: {
+      id: "demo-user-dash-viewer",
+      username: "dash_viewer",
+      full_name: "کاربر مشاهده‌گر داشبورد",
+      region: "All",
+    },
+  },
+  me: {
+    id: "demo-user-dash-viewer",
+    username: "dash_viewer",
+    email: "viewer@org.local",
+    is_active: true,
+    profile: { full_name: "کاربر مشاهده‌گر داشبورد", region: "All", department: "سازمان" },
+    preferences: { locale: "fa", theme: "light", density: "comfortable", sidebar_collapsed: false },
+    effective_permissions: {
+      roles: ["dashboard_viewer"],
+      permissions: [
+        { resource_type: "workspace", resource_id: "*", action: "view", effect: "allow" },
+        { resource_type: "dashboard", resource_id: "*", action: "view", effect: "allow" },
+        { resource_type: "dashboard_page", resource_id: "*", action: "view", effect: "allow" },
+        { resource_type: "widget", resource_id: "*", action: "view", effect: "allow" },
+        { resource_type: "filter", resource_id: "*", action: "view", effect: "allow" },
+        { resource_type: "filter", resource_id: "*", action: "edit", effect: "allow" },
+      ],
+    },
+  },
+};
+
+function getDemoAccount(uname: string): any | null {
+  if (uname === "dash_viewer") return DASHBOARD_VIEWER_ACCOUNT;
+  return demoData.demo_accounts?.[uname] || null;
+}
+
+function getDemoSourceDeps(sourceId: string, extraDatasets: any[] = []) {
+  const allDs = getEffectiveDatasets(extraDatasets);
+  const linkedDatasets = allDs.filter((d: any) => d.data_source_id === sourceId);
+  const linkedDsIds = new Set(linkedDatasets.map((d: any) => d.id));
+  const linkedDashboards: any[] = [];
+  for (const d of demoData.dashboards_list || []) {
+    if (demoRuntime.deletedDashboardIds.has(d.id)) continue;
+    const det = demoData.dashboards_detail?.[d.id];
+    const widgets = det?.widgets || [];
+    const widgetDsIds = widgets.map((w: any) => w.dataset_id).filter(Boolean);
+    if (widgetDsIds.some((did: string) => linkedDsIds.has(did))) {
+      const exclusive = widgetDsIds.length > 0 && widgetDsIds.every((did: string) => linkedDsIds.has(did));
+      linkedDashboards.push({ id: d.id, title: d.title, exclusive });
+    }
+  }
+  return {
+    source_id: sourceId,
+    datasets: linkedDatasets.map((d: any) => ({
+      id: d.id,
+      name: d.name,
+      warehouse_table: d.warehouse_table,
+      row_count: d.row_count,
+    })),
+    dashboards: linkedDashboards,
+    dataset_count: linkedDatasets.length,
+    dashboard_count: linkedDashboards.length,
+    etl_pipeline_count: 0,
+    linked_form_count: 0,
+  };
+}
+
 type Row = Record<string, any>;
 
 function getExtraDatasets(body?: any): any[] {
-  if (Array.isArray(body?.demo_uploaded_datasets)) return body.demo_uploaded_datasets;
-  if (Array.isArray(body?.demo_context?.uploaded_datasets)) return body.demo_context.uploaded_datasets;
-  return [];
+  const fromBody = Array.isArray(body?.demo_uploaded_datasets)
+    ? body.demo_uploaded_datasets
+    : Array.isArray(body?.demo_context?.uploaded_datasets)
+    ? body.demo_context.uploaded_datasets
+    : [];
+  const runtimeList = Array.from(demoRuntime.uploadedDatasets.values());
+  const seen = new Set<string>();
+  const out: any[] = [];
+  for (const d of [...runtimeList, ...fromBody]) {
+    if (d?.id && !seen.has(d.id) && !demoRuntime.deletedDatasetIds.has(d.id)) {
+      seen.add(d.id);
+      out.push(d);
+    }
+  }
+  return out;
 }
 
 function getEffectiveDatasets(extraDatasets: any[] = []): any[] {
-  const base: any[] = demoData.datasets || [];
-  if (!extraDatasets.length) return base;
-  const ids = new Set(extraDatasets.map((d) => d.id));
-  return [...extraDatasets, ...base.filter((b) => !ids.has(b.id))];
+  const base: any[] = (demoData.datasets || []).filter((b: any) => !demoRuntime.deletedDatasetIds.has(b.id));
+  const mergedExtras = getExtraDatasets({ demo_uploaded_datasets: extraDatasets });
+  if (!mergedExtras.length) return base;
+  const ids = new Set(mergedExtras.map((d) => d.id));
+  return [...mergedExtras, ...base.filter((b) => !ids.has(b.id))];
 }
 
 function getTableForDataset(
@@ -53,7 +142,7 @@ function resolveDemoUser(authHeader: string | null): { username: string; account
   const tok = authHeader.slice(7).trim();
   if (!tok.startsWith("demo:")) return null;
   const username = tok.slice(5);
-  const account = demoData.demo_accounts?.[username];
+  const account = getDemoAccount(username);
   if (!account) return null;
   return { username, account };
 }
@@ -2024,7 +2113,7 @@ export async function handleVercelDemoApi(
   if (method === "POST" && path === "/auth/login") {
     const uname = String(body?.username || "").trim();
     const pwd = String(body?.password || "");
-    const acc = demoData.demo_accounts?.[uname];
+    const acc = getDemoAccount(uname);
     if (!acc || acc.password !== pwd) {
       return { status: 401, body: { detail: "Invalid username or password. Try admin / Admin!2026." } };
     }
@@ -2158,10 +2247,17 @@ export async function handleVercelDemoApi(
 
   // Dashboards
   if (method === "GET" && path === "/dashboards") {
-    return { status: 200, body: demoData.dashboards_list || [] };
+    const all = (demoData.dashboards_list || []).filter((d: any) => !demoRuntime.deletedDashboardIds.has(d.id));
+    if (username === "dash_viewer") {
+      // Strictly show only the dashboards permitted to this viewer
+      return { status: 200, body: all.slice(0, 2) };
+    }
+    return { status: 200, body: all };
   }
   if (method === "GET" && path === "/dashboards/templates") {
-    const tpls = (demoData.dashboards_list || []).filter((d: any) => d.is_template);
+    const tpls = (demoData.dashboards_list || []).filter(
+      (d: any) => d.is_template && !demoRuntime.deletedDashboardIds.has(d.id)
+    );
     return { status: 200, body: tpls };
   }
   if (method === "POST" && path === "/dashboards") {
@@ -2169,7 +2265,14 @@ export async function handleVercelDemoApi(
     const newId = `clone__${firstId}__${Date.now()}`;
     return { status: 200, body: { id: newId, title: body?.title || "New Dashboard" } };
   }
+  if (method === "DELETE" && segments[0] === "dashboards" && segments.length === 2) {
+    demoRuntime.deletedDashboardIds.add(segments[1]);
+    return { status: 200, body: { status: "deleted", dashboard_id: segments[1] } };
+  }
   if (method === "GET" && segments[0] === "dashboards" && segments.length === 2) {
+    if (demoRuntime.deletedDashboardIds.has(segments[1])) {
+      return { status: 404, body: { detail: "Dashboard not found" } };
+    }
     const det = findDashboard(segments[1]);
     return det ? { status: 200, body: det } : { status: 404, body: { detail: "Dashboard not found" } };
   }
@@ -2389,7 +2492,22 @@ export async function handleVercelDemoApi(
     return { status: 200, body: { id: segments[1], status: "completed", progress_pct: 100, stage_label: "تکمیل‌شده" } };
   }
   if (method === "GET" && path === "/datasets") {
-    return { status: 200, body: demoData.datasets || [] };
+    return { status: 200, body: getEffectiveDatasets(extraDatasets) };
+  }
+  if (method === "DELETE" && segments[0] === "datasets" && segments.length === 2) {
+    const dsId = segments[1];
+    demoRuntime.deletedDatasetIds.add(dsId);
+    demoRuntime.uploadedDatasets.delete(dsId);
+    return {
+      status: 200,
+      body: {
+        status: "purged",
+        dataset_id: dsId,
+        deleted_datasets: 1,
+        deleted_widgets: 0,
+        deleted_dashboards: 0,
+      },
+    };
   }
   if (method === "GET" && path === "/datasets/semantic-metrics") {
     return { status: 200, body: demoData.semantic_metrics || [] };
@@ -2485,28 +2603,28 @@ export async function handleVercelDemoApi(
     const dsName = String(body.dataset_name || f.name.replace(/\.[^.]+$/, "")).trim() || "Excel Dataset";
     const dsId = `ds_xl_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
     const whTable = `wh_upload_${Date.now()}`;
-    return {
-      status: 200,
-      body: {
-        id: dsId,
-        dataset_id: dsId,
-        name: dsName,
-        warehouse_table: whTable,
-        row_count: parsed.total_rows,
-        columns_count: parsed.columns.length,
-        columns: parsed.columns.map((c) => c.field_name),
-        fields: parsed.columns.map((c, idx) => ({
-          id: `${dsId}_f_${idx + 1}`,
-          field_name: c.field_name,
-          display_name: c.display_name,
-          data_type: c.data_type,
-          semantic_role: c.semantic_role,
-          nullable: c.nullable,
-        })),
-        rows: parsed.all_rows,
-        created_at: new Date().toISOString(),
-      },
+    const newDs = {
+      id: dsId,
+      dataset_id: dsId,
+      data_source_id: "src_demo_uploads",
+      name: dsName,
+      warehouse_table: whTable,
+      row_count: parsed.total_rows,
+      columns_count: parsed.columns.length,
+      columns: parsed.columns.map((c) => c.field_name),
+      fields: parsed.columns.map((c, idx) => ({
+        id: `${dsId}_f_${idx + 1}`,
+        field_name: c.field_name,
+        display_name: c.display_name,
+        data_type: c.data_type,
+        semantic_role: c.semantic_role,
+        nullable: c.nullable,
+      })),
+      rows: parsed.all_rows,
+      created_at: new Date().toISOString(),
     };
+    demoRuntime.uploadedDatasets.set(dsId, newDs);
+    return { status: 200, body: newDs };
   }
   if (method === "GET" && path === "/data-sources/composite-datasets") {
     return { status: 200, body: [] };
@@ -2515,7 +2633,60 @@ export async function handleVercelDemoApi(
     return { status: 200, body: { composite_id: `comp_${Date.now()}`, total_rows: 0, status: "completed" } };
   }
   if (method === "GET" && path === "/data-sources") {
-    return { status: 200, body: demoData.data_sources || [] };
+    const activeSources = (demoData.data_sources || []).filter((s: any) => !demoRuntime.deletedSourceIds.has(s.id));
+    const enriched = activeSources.map((s: any) => {
+      const deps = getDemoSourceDeps(s.id, extraDatasets);
+      return {
+        ...s,
+        dataset_count: deps.dataset_count,
+        dashboard_count: deps.dashboard_count,
+        linked_datasets: deps.datasets,
+        linked_dashboards: deps.dashboards,
+      };
+    });
+    return { status: 200, body: enriched };
+  }
+  if (method === "GET" && segments[0] === "data-sources" && segments[2] === "dependencies" && segments.length === 3) {
+    return { status: 200, body: getDemoSourceDeps(segments[1], extraDatasets) };
+  }
+  if (method === "DELETE" && segments[0] === "data-sources" && segments[2] === "dashboards" && segments.length === 3) {
+    const specificDashId = searchParams.get("dashboard_id");
+    const deps = getDemoSourceDeps(segments[1], extraDatasets);
+    const toDelete = specificDashId
+      ? deps.dashboards.filter((d: any) => d.id === specificDashId).map((d: any) => d.id)
+      : deps.dashboards.map((d: any) => d.id);
+    for (const did of toDelete) demoRuntime.deletedDashboardIds.add(did);
+    return {
+      status: 200,
+      body: { status: "deleted", source_id: segments[1], deleted_dashboards: toDelete.length, dashboard_ids: toDelete },
+    };
+  }
+  if (method === "DELETE" && segments[0] === "data-sources" && segments.length === 2) {
+    const sid = segments[1];
+    const deleteDash = searchParams.get("delete_dashboards") !== "false";
+    const deps = getDemoSourceDeps(sid, extraDatasets);
+    demoRuntime.deletedSourceIds.add(sid);
+    for (const d of deps.datasets) {
+      demoRuntime.deletedDatasetIds.add(d.id);
+      demoRuntime.uploadedDatasets.delete(d.id);
+    }
+    let delDashCount = 0;
+    if (deleteDash) {
+      for (const dash of deps.dashboards) {
+        demoRuntime.deletedDashboardIds.add(dash.id);
+        delDashCount++;
+      }
+    }
+    return {
+      status: 200,
+      body: {
+        status: "purged",
+        source_id: sid,
+        deleted_datasets: deps.datasets.length,
+        removed_dataset_ids: deps.datasets.map((d: any) => d.id),
+        deleted_dashboards: delDashCount,
+      },
+    };
   }
   if (method === "GET" && path === "/data-sources/supported-types") {
     const base = demoData.supported_types || { databases: [], files: [] };
@@ -3360,6 +3531,73 @@ export async function handleVercelDemoApi(
 
   if (segments[0] === "correlation" && segments[1] === "analyze") {
     return { status: 200, body: { status: "no_security_events", error_fa: "در پیش‌نمایش ابری رویداد امنیتی ذخیره نمی‌شود؛ برای همبستگی زنده به سرور FastAPI متصل شوید." } };
+  }
+
+  // Performance Evaluation Dataset Management (Demo Parity)
+  if (segments[0] === "performance-evaluation") {
+    const allDs = getEffectiveDatasets(extraDatasets);
+    if (method === "GET" && segments[1] === "datasets") {
+      const enriched = allDs.map((d: any) => {
+        const isPerf =
+          demoRuntime.perfEnabledDatasetIds.has(d.id) ||
+          /bpmn|process|workflow|perf|ارزیابی|کارتابل|فرآیند|فرایند/i.test(`${d.name} ${d.warehouse_table}`);
+        return {
+          id: d.id,
+          name: d.name,
+          warehouse_table: d.warehouse_table,
+          row_count: d.row_count || 0,
+          perf_enabled: isPerf,
+        };
+      });
+      return {
+        status: 200,
+        body: {
+          available_datasets: enriched.filter((d) => d.perf_enabled),
+          all_datasets: enriched,
+        },
+      };
+    }
+    if (method === "POST" && segments[1] === "datasets" && segments[2] === "attach") {
+      const dsId = String(body?.dataset_id || "");
+      const ds = allDs.find((d: any) => d.id === dsId);
+      if (!ds) return { status: 404, body: { detail: "Dataset not found" } };
+      demoRuntime.perfEnabledDatasetIds.add(ds.id);
+      return { status: 200, body: { status: "attached", dataset: { id: ds.id, name: ds.name } } };
+    }
+    if (method === "POST" && segments[1] === "datasets" && segments[2] === "import") {
+      const f = body?.__file;
+      if (!f?.buffer) return { status: 400, body: { detail: "No file uploaded" } };
+      const parsed = await parseSpreadsheetBuffer(f.buffer, f.name, {
+        sheetName: body.sheet_name || undefined,
+        hasHeader: String(body.has_header ?? "true") !== "false",
+        deduplicate: String(body.deduplicate ?? "false") === "true",
+      });
+      const dsName = String(body.dataset_name || f.name.replace(/\.[^.]+$/, "")).trim() || "Perf Dataset";
+      const dsId = `ds_perf_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+      const newDs = {
+        id: dsId,
+        dataset_id: dsId,
+        data_source_id: "src_demo_uploads",
+        name: dsName,
+        warehouse_table: `wh_perf_${Date.now()}`,
+        row_count: parsed.total_rows,
+        columns_count: parsed.columns.length,
+        columns: parsed.columns.map((c) => c.field_name),
+        fields: parsed.columns.map((c, idx) => ({
+          id: `${dsId}_f_${idx + 1}`,
+          field_name: c.field_name,
+          display_name: c.display_name,
+          data_type: c.data_type,
+          semantic_role: c.semantic_role,
+          nullable: c.nullable,
+        })),
+        rows: parsed.all_rows,
+        created_at: new Date().toISOString(),
+      };
+      demoRuntime.uploadedDatasets.set(dsId, newDs);
+      demoRuntime.perfEnabledDatasetIds.add(dsId);
+      return { status: 200, body: { status: "imported", dataset_id: dsId, dataset: newDs } };
+    }
   }
 
   // Fallback for preview demo mutations (read-only preview note)

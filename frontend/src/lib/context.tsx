@@ -70,6 +70,11 @@ interface BiContextType {
   sessionWarningActive: boolean;
   sessionExpiredReason: string | null;
   extendSession: () => Promise<void>;
+  helpMode: boolean;
+  setHelpMode: (enabled: boolean) => void;
+  toggleHelpMode: () => void;
+  dataRevision: number;
+  bumpDataRevision: () => void;
   toast: string | null;
   showToast: (msg: string) => void;
 }
@@ -91,6 +96,23 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
   const [sessionAllowExtend, setSessionAllowExtend] = useState<boolean>(true);
   const [sessionWarningThresholdSec, setSessionWarningThresholdSec] = useState<number>(300);
   const [sessionExpiredReason, setSessionExpiredReason] = useState<string | null>(null);
+  const [helpMode, setHelpMode] = useState<boolean>(false);
+  const [dataRevision, setDataRevision] = useState<number>(0);
+
+  const toggleHelpMode = useCallback(() => {
+    setHelpMode((prev) => !prev);
+  }, []);
+
+  const bumpDataRevision = useCallback(() => {
+    setDataRevision((r) => r + 1);
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onPurged = () => setDataRevision((r) => r + 1);
+    window.addEventListener("bi:datasource-purged", onPurged);
+    return () => window.removeEventListener("bi:datasource-purged", onPurged);
+  }, []);
 
   const localeRef = useRef<Locale>(locale);
   localeRef.current = locale;
@@ -432,6 +454,11 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
       sessionWarningActive,
       sessionExpiredReason,
       extendSession,
+      helpMode,
+      setHelpMode,
+      toggleHelpMode,
+      dataRevision,
+      bumpDataRevision,
       toast,
       showToast,
     }),
@@ -457,6 +484,10 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
       sessionWarningActive,
       sessionExpiredReason,
       extendSession,
+      helpMode,
+      toggleHelpMode,
+      dataRevision,
+      bumpDataRevision,
       toast,
       showToast,
     ]

@@ -1,15 +1,17 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { BarChart2, GitBranch, Layers, Plus, Sparkles } from "lucide-react";
+import { BarChart2, GitBranch, Layers, Plus, Sparkles, Trash2 } from "lucide-react";
 import AppShell from "@/components/layout/AppShell";
 import PermissionGuard from "@/components/common/PermissionGuard";
 import { IntelligentDashboardStudio } from "@/components/ai/IntelligentDashboardStudio";
 import { apiFetch } from "@/lib/api";
 import { useBi } from "@/lib/context";
+import { hasAnyPermission } from "@/lib/permissions";
 
 export default function DatasetsPage() {
-  const { user, locale, showToast } = useBi();
+  const { user, locale, showToast, dataRevision, bumpDataRevision } = useBi();
+  const canDeleteDataset = hasAnyPermission(user, [["dataset", "delete"], ["dataset", "edit"]]);
   const [datasets, setDatasets] = useState<any[]>([]);
   const [selected, setSelected] = useState<any>(null);
   const [preview, setPreview] = useState<any>(null);
@@ -40,14 +42,52 @@ export default function DatasetsPage() {
   const [relJoinType, setRelJoinType] = useState("left");
 
   const load = () => {
-    apiFetch("/datasets").then((ds) => { setDatasets(ds); if (!selected && ds[0]) selectDs(ds[0]); }).catch((err: any) => showToast(err?.message || "خطا در بارگذاری دیتاست‌ها"));
+    apiFetch<any[]>("/datasets")
+      .then((ds) => {
+        setDatasets(ds);
+        if (selected && !ds.some((d) => d.id === selected.id)) {
+          setSelected(ds[0] || null);
+          setPreview(null);
+          setProfile(null);
+          setLineage(null);
+          setDiagnostics(null);
+          if (ds[0]) selectDs(ds[0]);
+        } else if (!selected && ds[0]) {
+          selectDs(ds[0]);
+        }
+      })
+      .catch((err: any) => showToast(err?.message || "خطا در بارگذاری دیتاست‌ها"));
     apiFetch("/datasets/semantic-metrics").then(setMetrics).catch(() => {});
     apiFetch("/datasets/relationships").then(setRelationships).catch(() => {});
   };
 
   useEffect(() => {
     if (user) load();
-  }, [user]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, dataRevision]);
+
+  const handleDeleteDataset = async (ds: any) => {
+    if (!ds) return;
+    if (!window.confirm(locale === "fa" ? `دیتاست «${ds.name}» و تمامی ویجت‌ها و آثار متصل به آن حذف شود؟` : `Purge dataset "${ds.name}" and all linked artifacts?`)) {
+      return;
+    }
+    try {
+      await apiFetch(`/datasets/${ds.id}`, { method: "DELETE" });
+      showToast(locale === "fa" ? `دیتاست «${ds.name}» و آثار مرتبط پاکسازی شد.` : `Dataset "${ds.name}" purged.`);
+      if (selected?.id === ds.id) {
+        setSelected(null);
+        setPreview(null);
+        setProfile(null);
+        setLineage(null);
+        setDiagnostics(null);
+        setShowSmartStudio(false);
+      }
+      bumpDataRevision();
+      load();
+    } catch (err: any) {
+      showToast(err?.message || "خطا در حذف دیتاست");
+    }
+  };
 
   const selectDs = async (ds: any) => {
     setSelected(ds);
@@ -211,6 +251,17 @@ export default function DatasetsPage() {
                     <span className="text-[11px] px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-500 font-semibold">
                       {selected.freshness_status || "fresh"} · v{selected.data_version ?? 1}
                     </span>
+                    {canDeleteDataset && (
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteDataset(selected)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-semibold hover:bg-rose-700"
+                        title={locale === "fa" ? "حذف کامل دیتاست و تمام آثار مرتبط" : "Purge dataset"}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>{locale === "fa" ? "حذف دیتاست" : "Delete"}</span>
+                      </button>
+                    )}
                   </div>
                 </div>
                 {showSmartStudio && (

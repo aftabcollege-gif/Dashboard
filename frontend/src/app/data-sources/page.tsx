@@ -1,24 +1,55 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { CheckCircle2, Database, FileSpreadsheet, Play, Plus, Sparkles, Trash2, UploadCloud, XCircle } from "lucide-react";
+import Link from "next/link";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Database,
+  FileSpreadsheet,
+  LayoutDashboard,
+  Play,
+  Plus,
+  Sparkles,
+  Trash2,
+  UploadCloud,
+  X,
+  XCircle,
+} from "lucide-react";
 import AppShell from "@/components/layout/AppShell";
 import PermissionGuard from "@/components/common/PermissionGuard";
 import { IntelligentDashboardStudio } from "@/components/ai/IntelligentDashboardStudio";
 import { apiFetch } from "@/lib/api";
 import { useBi } from "@/lib/context";
-import { hasPermission } from "@/lib/permissions";
+import { hasAnyPermission, hasPermission } from "@/lib/permissions";
 
 export default function DataSourcesPage() {
-  const { user, locale, showToast } = useBi();
+  const { user, locale, showToast, dataRevision, bumpDataRevision } = useBi();
   const isFa = locale === "fa";
   const [sources, setSources] = useState<any[]>([]);
   const [datasets, setDatasets] = useState<any[]>([]);
   const [supported, setSupported] = useState<{ databases: string[]; files: string[]; capabilities?: Record<string, any> }>({ databases: [], files: [], capabilities: {} });
   const [materializeBusy, setMaterializeBusy] = useState<string | null>(null);
   const canEditSources = hasPermission(user, "data_source", "edit");
+  const canDeleteSources = hasAnyPermission(user, [
+    ["data_source", "delete"],
+    ["data_source", "edit"],
+  ]);
+  const canDeleteDashboards = hasPermission(user, "dashboard", "delete");
   const [lastImported, setLastImported] = useState<any>(null);
   const [studioDatasetId, setStudioDatasetId] = useState<string>("");
+
+  // Source dashboard management & full purge modals
+  const [dashDeleteTarget, setDashDeleteTarget] = useState<any>(null);
+  const [dashDeps, setDashDeps] = useState<any>(null);
+  const [selectedDashIds, setSelectedDashIds] = useState<string[]>([]);
+  const [dashDeleteBusy, setDashDeleteBusy] = useState(false);
+
+  const [purgeTarget, setPurgeTarget] = useState<any>(null);
+  const [purgeDeps, setPurgeDeps] = useState<any>(null);
+  const [purgeDeleteDashboards, setPurgeDeleteDashboards] = useState(true);
+  const [purgeDeleteAllReferencing, setPurgeDeleteAllReferencing] = useState(false);
+  const [purgeBusy, setPurgeBusy] = useState(false);
 
   // New DB Connector form
   const [name, setName] = useState("");
@@ -79,7 +110,143 @@ export default function DataSourcesPage() {
 
   useEffect(() => {
     if (user && canViewSources) load();
-  }, [user, canViewSources]);
+  }, [user, canViewSources, dataRevision]);
+
+  const clearClientArtifactsAfterPurge = (purgedSourceId: string, removedDatasetIds: string[] = [], removedTableNames: string[] = []) => {
+    if (selectedSchema?.source_id === purgedSourceId) {
+      setSelectedSchema(null);
+      setDirectQueryRes(null);
+    }
+    if (lastImported && removedDatasetIds.includes(lastImported.dataset_id)) {
+      setLastImported(null);
+    }
+    if (studioDatasetId && removedDatasetIds.includes(studioDatasetId)) {
+      setStudioDatasetId("");
+    }
+    if (removedTableNames.includes(compBaseTable)) setCompBaseTable("");
+    if (removedTableNames.includes(compJoinTable)) setCompJoinTable("");
+    if (typeof window !== "undefined") {
+      try {
+        // Clear any per-source / per-dataset browser caches
+        Object.keys(localStorage).forEach((k) => {
+          if (removedDatasetIds.some((did) => k.includes(did)) || k.includes(purgedSourceId)) {
+            localStorage.removeItem(k);
+          }
+        });
+        window.dispatchEvent(
+          new CustomEvent("bi:datasource-purged", {
+            detail: { sourceId: purgedSourceId, datasetIds: removedDatasetIds },
+          })
+        );
+      } catch {
+        // ignore storage restrictions
+      }
+    }
+    bumpDataRevision();
+    load();
+  };
+
+  const openDashboardsModal = async (source: any) => {
+    setDashDeleteTarget(source);
+    setDashDeps(null);
+    setSelectedDashIds([]);
+    try {
+      const deps = await apiFetch<any>(`/data-sources/${source.id}/dependencies`);
+      setDashDeps(deps);
+      const list = deps?.dashboards || [];
+      setSelectedDashIds(list.map((d: any) => d.id));
+    } catch (err: any) {
+      setDashDeps({ dashboards: source.linked_dashboards || [] });
+      setSelectedDashIds((source.linked_dashboards || []).map((d: any) => d.id));
+      if (err?.message) showToast(err.message);
+    }
+  };
+
+  const handleDeleteSourceDashboards = async (deleteAll: boolean) => {
+    if (!dashDeleteTarget) return;
+    const targets = deleteAll
+      ? (dashDeps?.dashboards || []).map((d: any) => d.id)
+      : selectedDashIds;
+    if (!targets.length) {
+      showToast(isFa ? "هیچ داشبوردی برای حذف انتخاب نشده است." : "No dashboards selected.");
+      return;
+    }
+    setDashDeleteBusy(true);
+    try {
+      let deletedCount = 0;
+      if (deleteAll || targets.length === (dashDeps?.dashboards || []).length) {
+        const res: any = await apiFetch(`/data-sources/${dashDeleteTarget.id}/dashboards`, {
+          method: "DELETE",
+        });
+        deletedCount = res?.deleted_dashboards || targets.length;
+      } else {
+        for (const dashId of targets) {
+          const res: any = await apiFetch(
+            `/data-sources/${dashDeleteTarget.id}/dashboards?dashboard_id=${encodeURIComponent(dashId)}`,
+            { method: "DELETE" }
+          );
+          deletedCount += res?.deleted_dashboards || 1;
+        }
+      }
+      showToast(
+        isFa
+          ? `${deletedCount} داشبورد مرتبط با منبع «${dashDeleteTarget.name}» حذف شد.`
+          : `Deleted ${deletedCount} dashboard(s) linked to "${dashDeleteTarget.name}".`
+      );
+      setDashDeleteTarget(null);
+      setDashDeps(null);
+      bumpDataRevision();
+      load();
+    } catch (err: any) {
+      showToast(err?.message || (isFa ? "خطا در حذف داشبوردها" : "Failed to delete dashboards"));
+    } finally {
+      setDashDeleteBusy(false);
+    }
+  };
+
+  const openPurgeModal = async (source: any) => {
+    setPurgeTarget(source);
+    setPurgeDeps(null);
+    setPurgeDeleteDashboards(true);
+    setPurgeDeleteAllReferencing(false);
+    try {
+      const deps = await apiFetch<any>(`/data-sources/${source.id}/dependencies`);
+      setPurgeDeps(deps);
+    } catch {
+      setPurgeDeps({
+        datasets: source.linked_datasets || [],
+        dashboards: source.linked_dashboards || [],
+      });
+    }
+  };
+
+  const handleConfirmPurgeSource = async () => {
+    if (!purgeTarget) return;
+    setPurgeBusy(true);
+    try {
+      const tableNames = (purgeDeps?.datasets || []).map((d: any) => d.warehouse_table).filter(Boolean);
+      const res: any = await apiFetch(
+        `/data-sources/${purgeTarget.id}?delete_dashboards=${purgeDeleteDashboards}&delete_all_referencing_dashboards=${purgeDeleteAllReferencing}`,
+        { method: "DELETE" }
+      );
+      const removedDsIds = (res?.removed_dataset_ids || []) as string[];
+      const delDash = res?.deleted_dashboards ?? 0;
+      const delDs = res?.deleted_datasets ?? removedDsIds.length;
+      showToast(
+        isFa
+          ? `منبع «${purgeTarget.name}» و آثار آن پاکسازی شد (${delDs} دیتاست، ${delDash} داشبورد حذف و فرم‌ها پاکسازی شدند).`
+          : `Purged "${purgeTarget.name}" (${delDs} dataset(s), ${delDash} dashboard(s) removed).`
+      );
+      const purgedId = purgeTarget.id;
+      setPurgeTarget(null);
+      setPurgeDeps(null);
+      clearClientArtifactsAfterPurge(purgedId, removedDsIds, tableNames);
+    } catch (err: any) {
+      showToast(err?.message || (isFa ? "خطا در حذف منبع داده" : "Purge failed"));
+    } finally {
+      setPurgeBusy(false);
+    }
+  };
 
   const handleCreateSource = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -708,35 +875,136 @@ export default function DataSourcesPage() {
           </form>
 
           <div className="lg:col-span-2 bi-card p-5 space-y-3">
-            <h2 className="text-sm font-bold">Configured Data Sources ({sources.length})</h2>
-            <div className="space-y-2 text-xs">
-              {sources.map((s) => (
-                <div key={s.id} className="p-3 rounded-lg border flex flex-wrap items-center justify-between gap-2" style={{ borderColor: "var(--bi-border)" }}>
-                  <div>
-                    <div className="font-bold flex items-center gap-2 flex-wrap">
-                      {s.name}
-                      <span className="px-2 py-0.5 rounded bg-slate-500/15 text-[10px] uppercase">{s.source_type}</span>
-                      {s.read_only && <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-500 text-[10px]">READ-ONLY</span>}
-                      {s.driver_capabilities && !s.driver_capabilities.full_extraction && (
-                        <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-500 text-[10px]" title={s.driver_capabilities.note || ""}>
-                          {isFa ? "محدود (TCP-only)" : "TCP-only"}
+            <h2 className="text-sm font-bold">
+              {isFa ? `منابع داده پیکربندی‌شده (${sources.length})` : `Configured Data Sources (${sources.length})`}
+            </h2>
+            <div className="space-y-2.5 text-xs">
+              {sources.map((s) => {
+                const dsCount = s.dataset_count ?? (s.linked_datasets?.length || 0);
+                const dashCount = s.dashboard_count ?? (s.linked_dashboards?.length || 0);
+                return (
+                  <div
+                    key={s.id}
+                    className="p-3.5 rounded-lg border flex flex-wrap items-center justify-between gap-2.5"
+                    style={{ borderColor: "var(--bi-border)" }}
+                  >
+                    <div className="space-y-1 min-w-0">
+                      <div className="font-bold flex items-center gap-2 flex-wrap">
+                        <span>{s.name}</span>
+                        <span className="px-2 py-0.5 rounded bg-slate-500/15 text-[10px] uppercase">{s.source_type}</span>
+                        {s.read_only && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-500 text-[10px]">
+                            READ-ONLY
+                          </span>
+                        )}
+                        {s.driver_capabilities && !s.driver_capabilities.full_extraction && (
+                          <span
+                            className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-500 text-[10px]"
+                            title={s.driver_capabilities.note || ""}
+                          >
+                            {isFa ? "محدود (TCP-only)" : "TCP-only"}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] flex flex-wrap items-center gap-2" style={{ color: "var(--bi-muted)" }}>
+                        <span className="inline-flex items-center gap-1">
+                          {s.health_status === "healthy" ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
+                          ) : (
+                            <XCircle className="w-3.5 h-3.5 text-amber-500" />
+                          )}
+                          {isFa ? `وضعیت: ${s.health_status}` : `Status: ${s.health_status}`}
+                          {s.last_error ? ` · ${s.last_error}` : ""}
                         </span>
+                        <span className="px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-500 font-semibold text-[10px]">
+                          {isFa ? `${dsCount} دیتاست` : `${dsCount} datasets`}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-purple-500/10 text-purple-500 font-semibold text-[10px]">
+                          {isFa ? `${dashCount} داشبورد متصل` : `${dashCount} linked dashboards`}
+                        </span>
+                      </div>
+                      {Array.isArray(s.linked_dashboards) && s.linked_dashboards.length > 0 && (
+                        <div className="flex flex-wrap gap-1 pt-0.5">
+                          {s.linked_dashboards.map((d: any) => (
+                            <Link
+                              key={d.id}
+                              href={`/dashboards/${d.id}`}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] hover:opacity-80"
+                              style={{ borderColor: "var(--bi-border)" }}
+                            >
+                              <LayoutDashboard className="w-2.5 h-2.5 text-purple-500" />
+                              {d.title}
+                            </Link>
+                          ))}
+                        </div>
                       )}
                     </div>
-                    <div className="text-[11px] flex items-center gap-1.5 mt-0.5" style={{ color: "var(--bi-muted)" }}>
-                      {s.health_status === "healthy" ? <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" /> : <XCircle className="w-3.5 h-3.5 text-amber-500" />}
-                      Status: {s.health_status} {s.last_error ? `· ${s.last_error}` : ""}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleTest(s.id)}
+                        className="px-2.5 py-1 rounded border hover:opacity-80"
+                        style={{ borderColor: "var(--bi-border)" }}
+                      >
+                        {isFa ? "تست اتصال" : "Test"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleInspectSchema(s.id)}
+                        className="px-2.5 py-1 rounded border hover:opacity-80"
+                        style={{ borderColor: "var(--bi-border)" }}
+                      >
+                        {isFa ? "اسکیما و کوئری" : "Schema & Query"}
+                      </button>
+                      {canDeleteDashboards && (
+                        <button
+                          type="button"
+                          data-help-key="ds_delete_dashboards_btn"
+                          disabled={dashCount === 0}
+                          onClick={() => openDashboardsModal(s)}
+                          title={
+                            dashCount === 0
+                              ? isFa
+                                ? "داشبوردی به این منبع متصل نیست"
+                                : "No linked dashboards"
+                              : isFa
+                              ? "حذف داشبورد یا داشبوردهای مرتبط با این منبع"
+                              : "Delete dashboards built from this source"
+                          }
+                          className="px-2.5 py-1 rounded border border-amber-500/50 text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 disabled:opacity-40 inline-flex items-center gap-1 font-semibold"
+                        >
+                          <LayoutDashboard className="w-3 h-3" />
+                          <span>
+                            {dashCount <= 1
+                              ? isFa
+                                ? "حذف داشبورد منبع"
+                                : "Delete Dashboard"
+                              : isFa
+                              ? `حذف داشبوردها (${dashCount})`
+                              : `Delete Dashboards (${dashCount})`}
+                          </span>
+                        </button>
+                      )}
+                      {canDeleteSources && (
+                        <button
+                          type="button"
+                          data-help-key="ds_delete_source_btn"
+                          onClick={() => openPurgeModal(s)}
+                          title={
+                            isFa
+                              ? "حذف کامل منبع داده و پاکسازی تمامی آثار و وابستگی‌ها"
+                              : "Purge data source & all dependencies"
+                          }
+                          className="px-2.5 py-1 rounded bg-rose-600 text-white hover:bg-rose-700 inline-flex items-center gap-1 font-semibold"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>{isFa ? "حذف منبع" : "Delete Source"}</span>
+                        </button>
+                      )}
                     </div>
                   </div>
-                  <div className="flex items-center gap-1.5">
-                    <button onClick={() => handleTest(s.id)} className="px-2.5 py-1 rounded border hover:opacity-80" style={{ borderColor: "var(--bi-border)" }}>Test</button>
-                    <button onClick={() => handleInspectSchema(s.id)} className="px-2.5 py-1 rounded border hover:opacity-80" style={{ borderColor: "var(--bi-border)" }}>Schema & Query</button>
-                    {canEditSources && (
-                      <button onClick={() => apiFetch(`/data-sources/${s.id}`, { method: "DELETE" }).then(load)} className="p-1 text-red-500"><Trash2 className="w-3.5 h-3.5" /></button>
-                    )}
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         </div>
@@ -927,6 +1195,242 @@ export default function DataSourcesPage() {
                   </div>
                 </div>
               ))}
+            </div>
+          </div>
+        )}
+        {/* Modal: Delete Dashboards Linked to Data Source */}
+        {dashDeleteTarget && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="fixed inset-0 z-[130] bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+          >
+            <div className="bi-card max-w-lg w-full p-5 space-y-4 shadow-2xl">
+              <div className="flex items-center justify-between border-b pb-3" style={{ borderColor: "var(--bi-border)" }}>
+                <h3 className="text-sm font-bold flex items-center gap-2 text-amber-600 dark:text-amber-400">
+                  <LayoutDashboard className="w-4 h-4" />
+                  {isFa
+                    ? `حذف داشبوردهای مرتبط با «${dashDeleteTarget.name}»`
+                    : `Delete Dashboards for "${dashDeleteTarget.name}"`}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDashDeleteTarget(null);
+                    setDashDeps(null);
+                  }}
+                  className="p-1 rounded-lg hover:bg-slate-500/10"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {!dashDeps ? (
+                <div className="text-xs py-6 text-center opacity-70">
+                  {isFa ? "در حال بررسی داشبوردهای متصل..." : "Inspecting linked dashboards..."}
+                </div>
+              ) : (dashDeps.dashboards || []).length === 0 ? (
+                <div className="text-xs py-4 text-center opacity-75">
+                  {isFa ? "هیچ داشبوردی به این منبع داده متصل نیست." : "No dashboards linked to this source."}
+                </div>
+              ) : (
+                <div className="space-y-3 text-xs">
+                  <p style={{ color: "var(--bi-muted)" }}>
+                    {isFa
+                      ? "داشبوردهای زیر از دیتاست‌های این منبع داده تغذیه می‌کنند. می‌توانید همه یا تعدادی از آن‌ها را بدون حذف منبع داده پاک کنید:"
+                      : "Select which linked dashboards to permanently delete (the data source itself stays intact):"}
+                  </p>
+                  <div className="max-h-56 overflow-y-auto space-y-1.5 border rounded-lg p-2.5" style={{ borderColor: "var(--bi-border)" }}>
+                    {(dashDeps.dashboards || []).map((d: any) => {
+                      const checked = selectedDashIds.includes(d.id);
+                      return (
+                        <label
+                          key={d.id}
+                          className="flex items-center justify-between gap-2 p-2 rounded hover:bg-slate-500/10 cursor-pointer"
+                        >
+                          <span className="flex items-center gap-2 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) => {
+                                if (e.target.checked) setSelectedDashIds((p) => [...p, d.id]);
+                                else setSelectedDashIds((p) => p.filter((x) => x !== d.id));
+                              }}
+                            />
+                            <span className="font-semibold truncate">{d.title}</span>
+                          </span>
+                          <span className="text-[10px] shrink-0 px-1.5 py-0.5 rounded bg-slate-500/10">
+                            {d.exclusive
+                              ? isFa
+                                ? "انحصاری همین منبع"
+                                : "Exclusive"
+                              : isFa
+                              ? "چندمنبعی"
+                              : "Shared"}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                  <div className="flex flex-wrap justify-end gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDashDeleteTarget(null);
+                        setDashDeps(null);
+                      }}
+                      className="px-3 py-1.5 rounded-lg border font-semibold"
+                      style={{ borderColor: "var(--bi-border)" }}
+                    >
+                      {isFa ? "انصراف" : "Cancel"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={dashDeleteBusy || selectedDashIds.length === 0}
+                      onClick={() => handleDeleteSourceDashboards(false)}
+                      className="px-3 py-1.5 rounded-lg bg-amber-600 text-white font-semibold hover:bg-amber-700 disabled:opacity-50"
+                    >
+                      {dashDeleteBusy
+                        ? isFa
+                          ? "در حال حذف..."
+                          : "Deleting..."
+                        : isFa
+                        ? `حذف موارد انتخاب‌شده (${selectedDashIds.length})`
+                        : `Delete Selected (${selectedDashIds.length})`}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={dashDeleteBusy}
+                      onClick={() => handleDeleteSourceDashboards(true)}
+                      className="px-3 py-1.5 rounded-lg bg-rose-600 text-white font-semibold hover:bg-rose-700 disabled:opacity-50"
+                    >
+                      {isFa ? "حذف همه داشبوردهای منبع" : "Delete All Linked Dashboards"}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Modal: Complete Cascade Purge of Data Source */}
+        {purgeTarget && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="fixed inset-0 z-[130] bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+          >
+            <div className="bi-card max-w-lg w-full p-5 space-y-4 shadow-2xl border border-rose-500/40">
+              <div className="flex items-center justify-between border-b pb-3" style={{ borderColor: "var(--bi-border)" }}>
+                <h3 className="text-sm font-bold flex items-center gap-2 text-rose-600 dark:text-rose-400">
+                  <AlertTriangle className="w-4 h-4" />
+                  {isFa
+                    ? `حذف کامل منبع داده «${purgeTarget.name}» و پاکسازی آثار`
+                    : `Full Purge: "${purgeTarget.name}"`}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPurgeTarget(null);
+                    setPurgeDeps(null);
+                  }}
+                  className="p-1 rounded-lg hover:bg-slate-500/10"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="space-y-3 text-xs">
+                <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-700 dark:text-rose-300 leading-relaxed">
+                  {isFa
+                    ? "این عملیات علاوه بر حذف منبع داده، تمام دیتاست‌ها، جداول انبار داده (DuckDB)، پایپ‌لاین‌های ETL، نگاشت‌های فرآیندی، فیلدهای فرم متصل، کوئری‌های ذخیره‌شده، تنظیمات ارزیابی عملکرد، داده‌های چارت سازمانی و کش‌ها را به‌طور کامل پاکسازی می‌کند."
+                    : "This operation completely purges the data source along with all datasets, DuckDB tables, ETL jobs, process mappings, form field bindings, saved queries, performance configs, org-chart sync records, and caches."}
+                </div>
+
+                {purgeDeps && (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
+                    <div className="p-2 rounded border" style={{ borderColor: "var(--bi-border)" }}>
+                      <div className="text-base font-extrabold text-blue-500">{purgeDeps.dataset_count ?? (purgeDeps.datasets?.length || 0)}</div>
+                      <div className="text-[10px]" style={{ color: "var(--bi-muted)" }}>{isFa ? "دیتاست" : "Datasets"}</div>
+                    </div>
+                    <div className="p-2 rounded border" style={{ borderColor: "var(--bi-border)" }}>
+                      <div className="text-base font-extrabold text-purple-500">{purgeDeps.dashboard_count ?? (purgeDeps.dashboards?.length || 0)}</div>
+                      <div className="text-[10px]" style={{ color: "var(--bi-muted)" }}>{isFa ? "داشبورد متصل" : "Dashboards"}</div>
+                    </div>
+                    <div className="p-2 rounded border" style={{ borderColor: "var(--bi-border)" }}>
+                      <div className="text-base font-extrabold text-amber-500">{purgeDeps.etl_pipeline_count ?? 0}</div>
+                      <div className="text-[10px]" style={{ color: "var(--bi-muted)" }}>{isFa ? "پایپ‌لاین ETL" : "ETL Jobs"}</div>
+                    </div>
+                    <div className="p-2 rounded border" style={{ borderColor: "var(--bi-border)" }}>
+                      <div className="text-base font-extrabold text-emerald-500">{purgeDeps.linked_form_count ?? 0}</div>
+                      <div className="text-[10px]" style={{ color: "var(--bi-muted)" }}>{isFa ? "فرم متصل" : "Linked Forms"}</div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="space-y-2 pt-1">
+                  <label className="flex items-start gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={purgeDeleteDashboards}
+                      onChange={(e) => setPurgeDeleteDashboards(e.target.checked)}
+                      className="mt-0.5"
+                    />
+                    <span>
+                      <strong>{isFa ? "حذف کامل داشبوردهای ساخته‌شده از این منبع" : "Delete dashboards exclusively built from this source"}</strong>
+                      <span className="block text-[10px]" style={{ color: "var(--bi-muted)" }}>
+                        {isFa
+                          ? "ویجت‌های متعلق به این منبع در داشبوردهای ترکیبی نیز به‌صورت خودکار پاک می‌شوند."
+                          : "Widgets referencing this source in multi-source dashboards are also cleaned automatically."}
+                      </span>
+                    </span>
+                  </label>
+                  {purgeDeleteDashboards && (
+                    <label className="flex items-start gap-2 cursor-pointer ps-4">
+                      <input
+                        type="checkbox"
+                        checked={purgeDeleteAllReferencing}
+                        onChange={(e) => setPurgeDeleteAllReferencing(e.target.checked)}
+                        className="mt-0.5"
+                      />
+                      <span className="text-[11px]">
+                        {isFa
+                          ? "حذف داشبوردهای ترکیبی که حتی یک ویجت از این منبع دارند"
+                          : "Also delete shared/multi-source dashboards referencing this source"}
+                      </span>
+                    </label>
+                  )}
+                </div>
+
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPurgeTarget(null);
+                      setPurgeDeps(null);
+                    }}
+                    className="px-3.5 py-2 rounded-lg border font-semibold"
+                    style={{ borderColor: "var(--bi-border)" }}
+                  >
+                    {isFa ? "انصراف" : "Cancel"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={purgeBusy}
+                    onClick={handleConfirmPurgeSource}
+                    className="px-4 py-2 rounded-lg bg-rose-600 text-white font-semibold hover:bg-rose-700 disabled:opacity-50 inline-flex items-center gap-1.5"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    {purgeBusy
+                      ? isFa
+                        ? "در حال پاکسازی کامل..."
+                        : "Purging..."
+                      : isFa
+                      ? "تایید حذف کامل و پاکسازی آثار"
+                      : "Confirm Full Purge"}
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
         )}

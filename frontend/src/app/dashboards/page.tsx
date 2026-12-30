@@ -14,7 +14,7 @@ import { buildAriaProps, parseApiFieldErrors, reportValidationTelemetry } from "
 import { hasAnyPermission, hasPermission } from "@/lib/permissions";
 
 export default function DashboardsListPage() {
-  const { user, locale, showToast, authStatus } = useBi();
+  const { user, locale, showToast, authStatus, dataRevision } = useBi();
   const isFa = locale === "fa";
   const [dashboards, setDashboards] = useState<any[]>([]);
   const [datasets, setDatasets] = useState<any[]>([]);
@@ -31,6 +31,7 @@ export default function DashboardsListPage() {
   const canEdit = hasAnyPermission(user, [["dashboard", "add"], ["dashboard", "edit"]]);
   const canDelete = hasPermission(user, "dashboard", "delete");
   const canViewDatasets = hasPermission(user, "dataset", "view");
+  const canViewReports = hasAnyPermission(user, [["export", "view"], ["dashboard", "export"], ["dashboard", "add"]]);
 
   const load = useCallback(() => {
     apiFetch<any[]>("/dashboards")
@@ -46,7 +47,7 @@ export default function DashboardsListPage() {
 
   useEffect(() => {
     if (user) load();
-  }, [user, load]);
+  }, [user, load, dataRevision]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -142,13 +143,15 @@ export default function DashboardsListPage() {
                   {showAssistant ? "بستن دستیار فارسی" : "ساخت و ویرایش با دستیار فارسی"}
                 </button>
               )}
-              <Link
-                href="/reports"
-                className="px-3.5 py-2 rounded-lg border text-xs font-semibold flex items-center gap-1.5"
-                style={{ borderColor: "var(--bi-border)", background: "var(--bi-card)" }}
-              >
-                {isFa ? "گالری قالب‌ها" : "Templates Gallery"}
-              </Link>
+              {canViewReports && (
+                <Link
+                  href="/reports"
+                  className="px-3.5 py-2 rounded-lg border text-xs font-semibold flex items-center gap-1.5"
+                  style={{ borderColor: "var(--bi-border)", background: "var(--bi-card)" }}
+                >
+                  {isFa ? "گالری قالب‌ها" : "Templates Gallery"}
+                </Link>
+              )}
               {canCreate && (
                 <button
                   onClick={() => setShowCreate((s) => !s)}
