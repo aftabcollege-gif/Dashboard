@@ -9,6 +9,7 @@ from app.core.audit import record_audit
 from app.core.cache import cache_manager
 from app.core.permissions import permission_resolver
 from app.core.security import encrypt_secret, hash_password, validate_password_strength
+from app.core.session_policy import get_effective_session_policy, upsert_org_session_policy
 from app.core.tenant import (
     get_dashboard_for_org,
     get_dataset_for_org,
@@ -1274,3 +1275,84 @@ def mutate_mock_ad_user(
         return {"status": "created", "user": {k: v for k, v in new_u.items() if k != "password"}}
 
     raise HTTPException(status_code=404, detail="AD user not found in directory")
+
+
+class SessionPolicyUpdate(BaseModel):
+    idle_timeout_minutes: Optional[int] = None
+    warning_before_seconds: Optional[int] = None
+    allow_session_extend: Optional[bool] = None
+    enforce_org_chart_rls: Optional[bool] = None
+    reason: str = ""
+
+
+@router.get("/session-policy")
+def get_session_policy(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    enforce_permission(db, user, "admin", "*", "view")
+    policy = get_effective_session_policy(db, user.organization_id)
+    return {
+        "idle_timeout_minutes": policy.idle_timeout_minutes,
+        "idle_timeout_seconds": policy.idle_timeout_seconds,
+        "warning_before_seconds": policy.warning_before_seconds,
+        "allow_session_extend": policy.allow_session_extend,
+        "enforce_org_chart_rls": policy.enforce_org_chart_rls,
+        "policy_source": policy.source,
+    }
+
+
+@router.put("/session-policy")
+def update_session_policy(
+    body: SessionPolicyUpdate,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    enforce_permission(db, user, "admin", "*", "edit", ip_address=get_client_ip(request))
+    before_pol = get_effective_session_policy(db, user.organization_id)
+    try:
+        upsert_org_session_policy(
+            db,
+            user.organization_id,
+            idle_timeout_minutes=body.idle_timeout_minutes,
+            warning_before_seconds=body.warning_before_seconds,
+            allow_session_extend=body.allow_session_extend,
+            enforce_org_chart_rls=body.enforce_org_chart_rls,
+            updated_by=user.id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    after_pol = get_effective_session_policy(db, user.organization_id)
+    record_audit(
+        db,
+        user.organization_id,
+        "session_policy_updated",
+        "org_security_settings",
+        resource_id=user.organization_id,
+        user_id=user.id,
+        username=user.username,
+        ip_address=get_client_ip(request),
+        before_state={
+            "idle_timeout_minutes": before_pol.idle_timeout_minutes,
+            "warning_before_seconds": before_pol.warning_before_seconds,
+            "allow_session_extend": before_pol.allow_session_extend,
+            "enforce_org_chart_rls": before_pol.enforce_org_chart_rls,
+        },
+        after_state={
+            "idle_timeout_minutes": after_pol.idle_timeout_minutes,
+            "warning_before_seconds": after_pol.warning_before_seconds,
+            "allow_session_extend": after_pol.allow_session_extend,
+            "enforce_org_chart_rls": after_pol.enforce_org_chart_rls,
+        },
+        details={"reason": body.reason} if body.reason else {},
+        commit=False,
+    )
+    if before_pol.enforce_org_chart_rls != after_pol.enforce_org_chart_rls:
+        _invalidate_org_caches(db, user.organization_id)
+    db.commit()
+    return {
+        "idle_timeout_minutes": after_pol.idle_timeout_minutes,
+        "idle_timeout_seconds": after_pol.idle_timeout_seconds,
+        "warning_before_seconds": after_pol.warning_before_seconds,
+        "allow_session_extend": after_pol.allow_session_extend,
+        "enforce_org_chart_rls": after_pol.enforce_org_chart_rls,
+        "policy_source": after_pol.source,
+    }

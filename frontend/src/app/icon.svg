@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="orgDashGrad" x1="6" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1d4ed8"/>
+      <stop offset="55%" stop-color="#2563eb"/>
+      <stop offset="100%" stop-color="#0ea5e9"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="16" fill="url(#orgDashGrad)"/>
+  <rect x="13" y="14" width="16" height="14" rx="4" fill="#ffffff" fill-opacity="0.96"/>
+  <rect x="35" y="14" width="16" height="22" rx="4" fill="#ffffff" fill-opacity="0.88"/>
+  <rect x="13" y="34" width="16" height="16" rx="4" fill="#ffffff" fill-opacity="0.82"/>
+  <rect x="35" y="42" width="16" height="8" rx="4" fill="#ffffff" fill-opacity="0.96"/>
+  <circle cx="21" cy="21" r="3" fill="#2563eb"/>
+  <path d="M40 28V20M46 28V23M43 31V18" stroke="#1d4ed8" stroke-width="2.4" stroke-linecap="round"/>
+</svg>

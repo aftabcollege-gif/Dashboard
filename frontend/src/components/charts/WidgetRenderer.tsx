@@ -6,7 +6,14 @@ import { ArrowDownRight, ArrowUpRight, Search } from "lucide-react";
 import { formatBIExactTooltip, formatBIValue, normalizePersonalOverlay, PersonalWidgetOverlay, resolveNumberAbbreviation } from "@/lib/chart-registry";
 import { useBi } from "@/lib/context";
 import BpmnProcessViewer from "@/components/charts/BpmnProcessViewer";
-import type { BpmnAnalyticsPayload } from "@/types/bi";
+import EnterpriseDataTable from "@/components/charts/EnterpriseDataTable";
+import type {
+  BpmnAnalyticsPayload,
+  CompositeFilterGroup,
+  EnterpriseTableResult,
+  EnterpriseTableSettings,
+  WidgetLabelOverrides,
+} from "@/types/bi";
 
 interface Props {
   chartType: string;
@@ -16,6 +23,11 @@ interface Props {
   vizConfig?: Record<string, any>;
   visualSpec?: Record<string, any>;
   dashboardSettings?: Record<string, any>;
+  tableSettings?: EnterpriseTableSettings;
+  labelOverrides?: WidgetLabelOverrides;
+  initialTableData?: EnterpriseTableResult;
+  compositeFilter?: CompositeFilterGroup | null;
+  drillStack?: { field: string; value: any }[];
   personalOverride?: string | PersonalWidgetOverlay | null;
   onPointClick?: (field: string, value: any) => void;
   chartInstanceRef?: React.MutableRefObject<echarts.ECharts | null>;
@@ -87,15 +99,21 @@ function StandardWidgetRenderer({
   vizConfig = EMPTY_OBJ,
   visualSpec = EMPTY_OBJ,
   dashboardSettings,
+  tableSettings = EMPTY_OBJ,
+  labelOverrides = EMPTY_OBJ,
+  initialTableData,
+  compositeFilter = null,
+  drillStack = [],
   personalOverride,
   onPointClick,
   chartInstanceRef,
+  widgetId,
+  publicShareToken,
+  activeFilters = [],
+  crossFilters = [],
   bpmnAnalytics,
 }: Props) {
   const { locale, activeThemeTokens, activeThemeMode, preferences } = useBi();
-  const [tableSearch, setTableSearch] = useState("");
-  const [sortCol, setSortCol] = useState<string | null>(null);
-  const [sortAsc, setSortAsc] = useState(true);
   const [isMobile, setIsMobile] = useState(false);
 
   const overlay = useMemo(() => normalizePersonalOverlay(personalOverride), [personalOverride]);
@@ -301,7 +319,14 @@ function StandardWidgetRenderer({
             </span>
           ) : (
             <span style={{ color: mutedColor }}>
-              {locale === "fa" ? (onPointClick ? "شاخص زنده (کلیک برای جزئیات)" : "شاخص زنده") : (onPointClick ? "Live KPI (Click for details)" : "Live KPI")}
+              {labelOverrides?.subtitle ||
+                (locale === "fa"
+                  ? onPointClick
+                    ? "شاخص زنده (کلیک برای جزئیات)"
+                    : "شاخص زنده"
+                  : onPointClick
+                  ? "Live KPI (Click for details)"
+                  : "Live KPI")}
             </span>
           )}
           {targetPct !== null && (
@@ -319,10 +344,12 @@ function StandardWidgetRenderer({
 
   // ---------------- 2. PROGRESS BAR ----------------
   if (chartType === "progress") {
+    const valOv = labelOverrides?.values || {};
     return (
       <div className="h-full overflow-y-auto space-y-3 pr-1">
         {rows.slice(0, 10).map((r, idx) => {
-          const label = String(r[xField] ?? `Item ${idx + 1}`);
+          const rawLabel = String(r[xField] ?? `Item ${idx + 1}`);
+          const label = valOv[rawLabel] || rawLabel;
           const actual = Number(r[yField] ?? 0);
           const budget = secField ? Number(r[secField] ?? actual * 1.15) : Number(styleConfig.max_value || actual * 1.2 || 100);
           const pct = Math.min(100, Math.max(0, Math.round((actual / (budget || 1)) * 100)));
@@ -351,8 +378,10 @@ function StandardWidgetRenderer({
 
   // ---------------- 2b. BULLET CHART ----------------
   if (chartType === "bullet") {
+    const valOv = labelOverrides?.values || {};
     const items = rows.slice(0, 8).map((r, idx) => {
-      const lbl = rows.length === 1 && !visualSpec.x_field ? (styleConfig.unit ? `شاخص (${styleConfig.unit})` : "عملکرد فعلی") : String(r[xField] ?? `Item ${idx + 1}`);
+      const rawLbl = rows.length === 1 && !visualSpec.x_field ? (styleConfig.unit ? `شاخص (${styleConfig.unit})` : "عملکرد فعلی") : String(r[xField] ?? `Item ${idx + 1}`);
+      const lbl = valOv[rawLbl] || rawLbl;
       const actual = Number(r[yField] ?? r[columns[0]] ?? 0);
       const tgt = secField ? Number(r[secField] ?? 0) : Number(styleConfig.target_value || actual * 1.15 || 100);
       const maxScale = Math.max(actual * 1.1, tgt * 1.2, 1);
@@ -403,73 +432,27 @@ function StandardWidgetRenderer({
     );
   }
 
-  // ---------------- 3. DATA TABLE ----------------
-  if (chartType === "table") {
-    const filtered = rows.filter((r) =>
-      !tableSearch
-        ? true
-        : columns.some((c) => String(r[c] ?? "").toLowerCase().includes(tableSearch.toLowerCase()))
-    );
-    const sorted = [...filtered].sort((a, b) => {
-      if (!sortCol) return 0;
-      const va = a[sortCol], vb = b[sortCol];
-      const cmp = typeof va === "number" && typeof vb === "number" ? va - vb : String(va).localeCompare(String(vb));
-      return sortAsc ? cmp : -cmp;
-    });
-
+  // ---------------- 3. ENTERPRISE DATA TABLE ----------------
+  if (chartType === "table" || chartType === "enterprise_table") {
     return (
-      <div className="h-full flex flex-col gap-2">
-        <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-xs" style={{ borderColor: activeThemeTokens.border }}>
-          <Search className="w-3.5 h-3.5 opacity-60 shrink-0" />
-          <input
-            value={tableSearch}
-            onChange={(e) => setTableSearch(e.target.value)}
-            placeholder={locale === "fa" ? "جستجو در ردیف‌ها..." : "Filter rows..."}
-            className="bg-transparent outline-none flex-1 min-w-0 text-xs"
-          />
-          <span className="text-[11px] opacity-60 shrink-0">
-            {sorted.length} {locale === "fa" ? "ردیف" : "rows"}
-          </span>
-        </div>
-        <div className="flex-1 overflow-auto rounded-lg border" style={{ borderColor: activeThemeTokens.border }}>
-          <table className="w-full min-w-[460px] text-[11px] sm:text-xs text-start border-collapse">
-            <thead className="sticky top-0" style={{ background: activeThemeTokens.surface }}>
-              <tr>
-                {columns.map((c) => (
-                  <th
-                    key={c}
-                    onClick={() => { setSortCol(c); setSortAsc(sortCol === c ? !sortAsc : false); }}
-                    className="px-2.5 py-2 font-semibold border-b cursor-pointer select-none whitespace-nowrap"
-                    style={{ borderColor: activeThemeTokens.border }}
-                  >
-                    {c.replace(/_/g, " ")} {sortCol === c ? (sortAsc ? "↑" : "↓") : ""}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {sorted.slice(0, 150).map((r, i) => (
-                <tr
-                  key={i}
-                  onClick={() => onPointClick?.(xField, r[xField])}
-                  className="hover:bg-blue-500/10 cursor-pointer border-b"
-                  style={{ borderColor: activeThemeTokens.border }}
-                >
-                  {columns.map((c) => {
-                    const v = r[c];
-                    const isNum = typeof v === "number";
-                    return (
-                      <td key={c} className="px-2.5 py-1.5 whitespace-nowrap" title={isNum ? formatBIExactTooltip(v, c.includes("pct") ? "percentage" : numFmt, decimals, unit) : undefined}>
-                        {isNum ? formatBIValue(v, c.includes("pct") ? "percentage" : numFmt, decimals, unit, c.includes("pct") ? false : abbreviate) : String(v ?? "")}
-                      </td>
-                    );
-                  })}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
+      <EnterpriseDataTable
+        columns={columns}
+        rows={rows}
+        initialTableData={initialTableData}
+        widgetId={widgetId}
+        publicShareToken={publicShareToken}
+        activeFilters={activeFilters}
+        crossFilters={crossFilters}
+        compositeFilter={compositeFilter}
+        drillStack={drillStack}
+        styleConfig={effectiveStyleConfig}
+        vizConfig={effectiveVizConfig}
+        visualSpec={visualSpec}
+        tableSettings={tableSettings}
+        labelOverrides={labelOverrides}
+        abbreviate={abbreviate}
+        onPointClick={onPointClick}
+      />
     );
   }
 
@@ -478,6 +461,10 @@ function StandardWidgetRenderer({
     const colKey = seriesField || (columns.length > 2 ? columns[1] : xField);
     const colVals = Array.from(new Set(rows.map((r) => String(r[colKey] ?? ""))));
     const rowVals = Array.from(new Set(rows.map((r) => String(r[xField] ?? ""))));
+    const valOv = labelOverrides?.values || {};
+    const colOv = labelOverrides?.columns || {};
+    const xHeader = labelOverrides?.x_axis || colOv[xField] || xField;
+    const colHeader = labelOverrides?.series || colOv[colKey] || colKey;
     const lookup: Record<string, Record<string, number>> = {};
     for (const r of rows) {
       const rk = String(r[xField] ?? "");
@@ -492,11 +479,11 @@ function StandardWidgetRenderer({
           <thead className="sticky top-0" style={{ background: activeThemeTokens.surface }}>
             <tr>
               <th className="px-2.5 py-2 border-b text-start font-bold" style={{ borderColor: activeThemeTokens.border }}>
-                {xField} \ {colKey}
+                {xHeader} \ {colHeader}
               </th>
               {colVals.map((cv) => (
                 <th key={cv} className="px-2.5 py-2 border-b text-end font-semibold" style={{ borderColor: activeThemeTokens.border }}>
-                  {cv}
+                  {valOv[cv] || cv}
                 </th>
               ))}
               <th className="px-2.5 py-2 border-b text-end font-bold" style={{ borderColor: activeThemeTokens.border }}>
@@ -513,7 +500,7 @@ function StandardWidgetRenderer({
                     onClick={() => onPointClick?.(xField, rv)}
                     className="px-2.5 py-1.5 font-semibold cursor-pointer"
                   >
-                    {rv}
+                    {valOv[rv] || rv}
                   </td>
                   {colVals.map((cv) => {
                     const cellVal = lookup[rv]?.[cv] || 0;
@@ -575,6 +562,7 @@ function StandardWidgetRenderer({
       isMobile={isMobile}
       locale={locale}
       styleConfig={styleConfig}
+      labelOverrides={labelOverrides}
       numFmt={numFmt}
       decimals={decimals}
       unit={unit}
@@ -604,6 +592,7 @@ function EChartsCanvas(props: {
   isMobile: boolean;
   locale: string;
   styleConfig: Record<string, any>;
+  labelOverrides?: WidgetLabelOverrides;
   numFmt: string;
   decimals: number;
   unit: string;
@@ -643,7 +632,9 @@ function EChartsCanvas(props: {
         clickedVal = params.value;
       }
       if (clickedVal !== undefined && clickedVal !== null && clickedVal !== "") {
-        props.onPointClick(props.xField, clickedVal);
+        const valOv = props.labelOverrides?.values || {};
+        const reverseMatch = Object.entries(valOv).find(([, display]) => String(display) === String(clickedVal));
+        props.onPointClick(props.xField, reverseMatch ? reverseMatch[0] : clickedVal);
       }
     });
 
@@ -658,7 +649,7 @@ function EChartsCanvas(props: {
     props.chartType, props.rows, props.columns, props.xField, props.seriesField,
     props.yField, props.secField, props.palette, props.textColor, props.mutedColor,
     props.lineWidth, props.showLegend, props.showTooltip, props.dataLabels,
-    props.isDark, props.isMobile, props.locale, props.styleConfig,
+    props.isDark, props.isMobile, props.locale, props.styleConfig, props.labelOverrides,
     props.abbreviate, props.numFmt, props.decimals, props.unit,
   ]);
 
@@ -693,6 +684,7 @@ function buildEChartsOption(ctx: {
   isMobile: boolean;
   locale: string;
   styleConfig: Record<string, any>;
+  labelOverrides?: WidgetLabelOverrides;
   numFmt: string;
   decimals: number;
   unit: string;
@@ -701,8 +693,16 @@ function buildEChartsOption(ctx: {
   const {
     chartType, rows, xField, seriesField, yField, secField, palette,
     textColor, mutedColor, lineWidth, showLegend, showTooltip, dataLabels,
-    isMobile, locale, styleConfig, numFmt, decimals, unit, abbreviate,
+    isMobile, locale, styleConfig, labelOverrides = {}, numFmt, decimals, unit, abbreviate,
   } = ctx;
+
+  const valOv = labelOverrides.values || {};
+  const colOv = labelOverrides.columns || {};
+  const xAxisName = labelOverrides.x_axis || undefined;
+  const yAxisName = labelOverrides.y_axis || colOv[yField] || undefined;
+  const effectiveYName = labelOverrides.y_axis || colOv[yField] || yField;
+  const effectiveSecName = secField ? (colOv[secField] || secField) : undefined;
+  const mapValLabel = (raw: string) => valOv[raw] || raw;
 
   const fontFamily = locale === "fa" ? "Vazirmatn, Inter, sans-serif" : "Inter, Vazirmatn, sans-serif";
   const baseTooltip: any = showTooltip
@@ -723,7 +723,12 @@ function buildEChartsOption(ctx: {
     : { show: false };
 
   const legendOpt: any = showLegend
-    ? { type: "scroll", top: 0, textStyle: { color: textColor, fontSize: isMobile ? 10 : 11, fontFamily } }
+    ? {
+        type: "scroll",
+        top: 0,
+        formatter: (name: string) => mapValLabel(name),
+        textStyle: { color: textColor, fontSize: isMobile ? 10 : 11, fontFamily },
+      }
     : { show: false };
   const cats = Array.from(new Set(rows.map((r) => String(r[xField] ?? ""))));
   const axisLabel = {
@@ -735,6 +740,7 @@ function buildEChartsOption(ctx: {
     ...axisLabel,
     rotate: isMobile && cats.length > 4 ? 26 : 0,
     hideOverlap: true,
+    formatter: (v: string) => mapValLabel(v),
   };
   const yAxisLabel = {
     ...axisLabel,
@@ -744,7 +750,7 @@ function buildEChartsOption(ctx: {
     left: isMobile ? 6 : 12,
     right: isMobile ? 8 : 14,
     top: showLegend ? (isMobile ? 28 : 34) : 14,
-    bottom: isMobile ? 8 : 14,
+    bottom: xAxisName ? (isMobile ? 22 : 28) : (isMobile ? 8 : 14),
     containLabel: true,
   };
   const splitLine = { lineStyle: { color: "rgba(148, 163, 184, 0.16)" } };
@@ -778,10 +784,10 @@ function buildEChartsOption(ctx: {
       tooltip: baseTooltip,
       legend: legendOpt,
       grid: compactGrid,
-      xAxis: { type: "category", data: cats, axisLabel: xAxisLabel },
-      yAxis: { type: "value", axisLabel: yAxisLabel, splitLine },
+      xAxis: { type: "category", name: xAxisName, nameLocation: "middle", nameGap: 22, nameTextStyle: axisLabel, data: cats, axisLabel: xAxisLabel },
+      yAxis: { type: "value", name: yAxisName, nameTextStyle: axisLabel, axisLabel: yAxisLabel, splitLine },
       series: [{
-        name: yField,
+        name: effectiveYName,
         type: "bar",
         barMaxWidth: isMobile ? 28 : 42,
         itemStyle: { borderRadius: [4, 4, 0, 0] },
@@ -798,10 +804,10 @@ function buildEChartsOption(ctx: {
       tooltip: baseTooltip,
       legend: legendOpt,
       grid: compactGrid,
-      xAxis: { type: "value", axisLabel: yAxisLabel, splitLine },
-      yAxis: { type: "category", data: cats, axisLabel },
+      xAxis: { type: "value", name: yAxisName, nameTextStyle: axisLabel, axisLabel: yAxisLabel, splitLine },
+      yAxis: { type: "category", name: xAxisName, nameTextStyle: axisLabel, data: cats, axisLabel: { ...axisLabel, formatter: (v: string) => mapValLabel(v) } },
       series: [{
-        name: yField,
+        name: effectiveYName,
         type: "bar",
         itemStyle: { borderRadius: [0, 4, 4, 0] },
         data: cats.map((c) => rows.filter((r) => String(r[xField]) === c).reduce((a, b) => a + Number(b[yField] ?? 0), 0)),
@@ -818,10 +824,10 @@ function buildEChartsOption(ctx: {
         tooltip: baseTooltip,
         legend: legendOpt,
         grid: compactGrid,
-        xAxis: { type: "category", data: cats, axisLabel: xAxisLabel },
-        yAxis: { type: "value", axisLabel: yAxisLabel, splitLine },
+        xAxis: { type: "category", name: xAxisName, nameTextStyle: axisLabel, data: cats, axisLabel: xAxisLabel },
+        yAxis: { type: "value", name: yAxisName, nameTextStyle: axisLabel, axisLabel: yAxisLabel, splitLine },
         series: sNames.map((s) => ({
-          name: s,
+          name: mapValLabel(s),
           type: "bar",
           barGap: "12%",
           itemStyle: { borderRadius: [3, 3, 0, 0] },
@@ -835,12 +841,12 @@ function buildEChartsOption(ctx: {
       tooltip: baseTooltip,
       legend: legendOpt,
       grid: compactGrid,
-      xAxis: { type: "category", data: cats, axisLabel: xAxisLabel },
-      yAxis: { type: "value", axisLabel: yAxisLabel, splitLine },
+      xAxis: { type: "category", name: xAxisName, nameTextStyle: axisLabel, data: cats, axisLabel: xAxisLabel },
+      yAxis: { type: "value", name: yAxisName, nameTextStyle: axisLabel, axisLabel: yAxisLabel, splitLine },
       series: [
-        { name: yField, type: "bar" as const, itemStyle: { borderRadius: [3, 3, 0, 0] }, data: rows.map((r) => Number(r[yField] ?? 0)) },
+        { name: effectiveYName, type: "bar" as const, itemStyle: { borderRadius: [3, 3, 0, 0] }, data: rows.map((r) => Number(r[yField] ?? 0)) },
         ...(secField
-          ? [{ name: secField, type: "bar" as const, itemStyle: { borderRadius: [3, 3, 0, 0] }, data: rows.map((r) => Number(r[secField] ?? 0)) }]
+          ? [{ name: effectiveSecName || secField, type: "bar" as const, itemStyle: { borderRadius: [3, 3, 0, 0] }, data: rows.map((r) => Number(r[secField] ?? 0)) }]
           : []),
       ],
     };
@@ -860,15 +866,17 @@ function buildEChartsOption(ctx: {
       tooltip: baseTooltip,
       legend: legendOpt,
       grid: compactGrid,
-      xAxis: { type: "category", data: cats, axisLabel: xAxisLabel },
+      xAxis: { type: "category", name: xAxisName, nameTextStyle: axisLabel, data: cats, axisLabel: xAxisLabel },
       yAxis: {
         type: "value",
+        name: yAxisName,
+        nameTextStyle: axisLabel,
         max: chartType === "stacked_bar_100" ? 100 : undefined,
         axisLabel: chartType === "stacked_bar_100" ? { ...axisLabel, formatter: "{value}%" } : yAxisLabel,
         splitLine,
       },
       series: sNames.map((s) => ({
-        name: s,
+        name: mapValLabel(s),
         type: "bar",
         stack: "total",
         data: cats.map((c) => {
@@ -889,10 +897,10 @@ function buildEChartsOption(ctx: {
         tooltip: baseTooltip,
         legend: legendOpt,
         grid: compactGrid,
-        xAxis: { type: "category", data: cats, axisLabel: xAxisLabel, boundaryGap: false },
-        yAxis: { type: "value", axisLabel: yAxisLabel, splitLine },
+        xAxis: { type: "category", name: xAxisName, nameTextStyle: axisLabel, data: cats, axisLabel: xAxisLabel, boundaryGap: false },
+        yAxis: { type: "value", name: yAxisName, nameTextStyle: axisLabel, axisLabel: yAxisLabel, splitLine },
         series: sNames.map((s) => ({
-          name: s, type: "line", stack: "total", smooth: true,
+          name: mapValLabel(s), type: "line", stack: "total", smooth: true,
           lineStyle: { width: lineWidth }, areaStyle: { opacity: 0.35 },
           data: cats.map((c) => lookup[s]?.[c] || 0),
         })),
@@ -904,10 +912,10 @@ function buildEChartsOption(ctx: {
       tooltip: baseTooltip,
       legend: legendOpt,
       grid: compactGrid,
-      xAxis: { type: "category", data: cats, axisLabel: xAxisLabel, boundaryGap: !isArea },
-      yAxis: { type: "value", axisLabel: yAxisLabel, splitLine },
+      xAxis: { type: "category", name: xAxisName, nameTextStyle: axisLabel, data: cats, axisLabel: xAxisLabel, boundaryGap: !isArea },
+      yAxis: { type: "value", name: yAxisName, nameTextStyle: axisLabel, axisLabel: yAxisLabel, splitLine },
       series: [{
-        name: yField,
+        name: effectiveYName,
         type: "line",
         smooth: true,
         lineStyle: { width: lineWidth },
@@ -925,12 +933,12 @@ function buildEChartsOption(ctx: {
       tooltip: baseTooltip,
       legend: legendOpt,
       grid: compactGrid,
-      xAxis: { type: "category", data: cats, axisLabel: xAxisLabel },
-      yAxis: [{ type: "value", axisLabel: yAxisLabel, splitLine }, { type: "value", axisLabel: yAxisLabel, splitLine: { show: false } }],
+      xAxis: { type: "category", name: xAxisName, nameTextStyle: axisLabel, data: cats, axisLabel: xAxisLabel },
+      yAxis: [{ type: "value", name: yAxisName, nameTextStyle: axisLabel, axisLabel: yAxisLabel, splitLine }, { type: "value", name: effectiveSecName, nameTextStyle: axisLabel, axisLabel: yAxisLabel, splitLine: { show: false } }],
       series: [
-        { name: yField, type: "bar", barMaxWidth: isMobile ? 24 : 32, data: rows.map((r) => Number(r[yField] ?? 0)) },
+        { name: effectiveYName, type: "bar", barMaxWidth: isMobile ? 24 : 32, data: rows.map((r) => Number(r[yField] ?? 0)) },
         {
-          name: secField || "Trend",
+          name: effectiveSecName || "Trend",
           type: "line",
           yAxisIndex: 1,
           smooth: true,
@@ -946,9 +954,9 @@ function buildEChartsOption(ctx: {
       textStyle: { fontFamily },
       color: palette,
       tooltip: baseTooltip,
-      legend: showLegend ? { type: "scroll", bottom: 0, textStyle: { color: textColor, fontSize: isMobile ? 10 : 11, fontFamily } } : { show: false },
+      legend: showLegend ? { type: "scroll", bottom: 0, formatter: (n: string) => mapValLabel(n), textStyle: { color: textColor, fontSize: isMobile ? 10 : 11, fontFamily } } : { show: false },
       series: [{
-        name: yField,
+        name: effectiveYName,
         type: "pie",
         radius: isMobile ? (chartType === "donut" ? ["36%", "60%"] : "60%") : (chartType === "donut" ? ["44%", "72%"] : "70%"),
         center: ["50%", isMobile ? "42%" : "46%"],
@@ -957,57 +965,63 @@ function buildEChartsOption(ctx: {
           color: textColor,
           fontSize: isMobile ? 10 : 11,
           fontFamily,
-          formatter: (p: any) => `${p.name}: ${formatBIValue(p.value, numFmt, decimals, unit, abbreviate)} (${p.percent}%)`,
+          formatter: (p: any) => `${mapValLabel(p.name)}: ${formatBIValue(p.value, numFmt, decimals, unit, abbreviate)} (${p.percent}%)`,
         },
-        data: rows.map((r) => ({ name: String(r[xField] ?? ""), value: Number(r[yField] ?? 0) })),
+        data: rows.map((r) => ({ name: mapValLabel(String(r[xField] ?? "")), value: Number(r[yField] ?? 0) })),
       }],
     };
   }
 
   if (chartType === "treemap") {
     return {
+      textStyle: { fontFamily },
       color: palette,
       tooltip: baseTooltip,
       series: [{
+        name: effectiveYName,
         type: "treemap",
         roam: false,
         label: {
           show: true,
-          formatter: (p: any) => `${p.name}\n${formatBIValue(p.value, numFmt, decimals, unit, abbreviate)}`,
+          formatter: (p: any) => `${mapValLabel(p.name)}\n${formatBIValue(p.value, numFmt, decimals, unit, abbreviate)}`,
         },
-        data: rows.map((r) => ({ name: String(r[xField] ?? ""), value: Number(r[yField] ?? 0) })),
+        data: rows.map((r) => ({ name: mapValLabel(String(r[xField] ?? "")), value: Number(r[yField] ?? 0) })),
       }],
     };
   }
 
   if (chartType === "sunburst") {
     return {
+      textStyle: { fontFamily },
       color: palette,
       tooltip: baseTooltip,
       series: [{
+        name: effectiveYName,
         type: "sunburst",
         radius: ["15%", "88%"],
         label: { rotate: "radial", fontSize: 10 },
-        data: rows.map((r) => ({ name: String(r[xField] ?? ""), value: Number(r[yField] ?? 0) })),
+        data: rows.map((r) => ({ name: mapValLabel(String(r[xField] ?? "")), value: Number(r[yField] ?? 0) })),
       }],
     };
   }
 
   if (chartType === "funnel") {
     return {
+      textStyle: { fontFamily },
       color: palette,
       tooltip: baseTooltip,
       legend: legendOpt,
       series: [{
+        name: effectiveYName,
         type: "funnel",
         left: "10%", top: 32, bottom: 16, width: "80%",
         sort: "descending",
         label: {
           show: true,
           position: "inside",
-          formatter: (p: any) => `${p.name}: ${formatBIValue(p.value, numFmt, decimals, unit, abbreviate)}`,
+          formatter: (p: any) => `${mapValLabel(p.name)}: ${formatBIValue(p.value, numFmt, decimals, unit, abbreviate)}`,
         },
-        data: rows.map((r) => ({ name: String(r[xField] ?? ""), value: Number(r[yField] ?? 0) })),
+        data: rows.map((r) => ({ name: mapValLabel(String(r[xField] ?? "")), value: Number(r[yField] ?? 0) })),
       }],
     };
   }
@@ -1032,15 +1046,16 @@ function buildEChartsOption(ctx: {
       }
     });
     return {
+      textStyle: { fontFamily },
       color: ["#10b981", "#ef4444"],
       tooltip: baseTooltip,
       grid: { left: 48, right: 16, top: 24, bottom: 28, containLabel: true },
-      xAxis: { type: "category", data: rows.map((r) => String(r[xField] ?? "")), axisLabel },
-      yAxis: { type: "value", axisLabel: yAxisLabel, splitLine },
+      xAxis: { type: "category", name: xAxisName, nameTextStyle: axisLabel, data: rows.map((r) => String(r[xField] ?? "")), axisLabel: xAxisLabel },
+      yAxis: { type: "value", name: yAxisName, nameTextStyle: axisLabel, axisLabel: yAxisLabel, splitLine },
       series: [
         { name: "Base", type: "bar", stack: "Total", itemStyle: { borderColor: "transparent", color: "transparent" }, data: baseData },
-        { name: "Increase", type: "bar", stack: "Total", data: posData },
-        { name: "Decrease", type: "bar", stack: "Total", data: negData },
+        { name: locale === "fa" ? "افزایش" : "Increase", type: "bar", stack: "Total", data: posData },
+        { name: locale === "fa" ? "کاهش" : "Decrease", type: "bar", stack: "Total", data: negData },
       ],
     };
   }
@@ -1048,18 +1063,19 @@ function buildEChartsOption(ctx: {
   if (chartType === "radar") {
     const maxVal = Math.max(...rows.map((r) => Number(r[yField] ?? 0)), 1) * 1.1;
     return {
+      textStyle: { fontFamily },
       color: palette,
       tooltip: baseTooltip,
       legend: legendOpt,
       radar: {
-        indicator: rows.slice(0, 8).map((r) => ({ name: String(r[xField] ?? ""), max: maxVal })),
+        indicator: rows.slice(0, 8).map((r) => ({ name: mapValLabel(String(r[xField] ?? "")), max: maxVal })),
         axisName: { color: textColor, fontSize: 10 },
       },
       series: [{
         type: "radar",
         data: [
-          { value: rows.slice(0, 8).map((r) => Number(r[yField] ?? 0)), name: yField, areaStyle: { opacity: 0.25 } },
-          ...(secField ? [{ value: rows.slice(0, 8).map((r) => Number(r[secField] ?? 0)), name: secField }] : []),
+          { value: rows.slice(0, 8).map((r) => Number(r[yField] ?? 0)), name: effectiveYName, areaStyle: { opacity: 0.25 } },
+          ...(secField ? [{ value: rows.slice(0, 8).map((r) => Number(r[secField] ?? 0)), name: effectiveSecName || secField }] : []),
         ],
       }],
     };
@@ -1070,14 +1086,15 @@ function buildEChartsOption(ctx: {
       Number(r[yField] ?? i),
       Number(r[secField || yField] ?? 0),
       Number(r.size_value ?? r.quantity ?? 20),
-      String(r[xField] ?? ""),
+      mapValLabel(String(r[xField] ?? "")),
     ]);
     return {
+      textStyle: { fontFamily },
       color: palette,
       tooltip: baseTooltip,
       grid: { left: 48, right: 20, top: 24, bottom: 28, containLabel: true },
-      xAxis: { type: "value", name: yField, axisLabel, splitLine },
-      yAxis: { type: "value", name: secField || yField, axisLabel, splitLine },
+      xAxis: { type: "value", name: effectiveYName, nameTextStyle: axisLabel, axisLabel, splitLine },
+      yAxis: { type: "value", name: effectiveSecName || effectiveYName, nameTextStyle: axisLabel, axisLabel, splitLine },
       series: [{
         type: "scatter",
         symbolSize: (data: any) => (chartType === "bubble" ? Math.max(12, Math.min(48, Math.sqrt(Number(data[2] || 10)) * 4)) : 14),
@@ -1095,12 +1112,13 @@ function buildEChartsOption(ctx: {
     ]);
     const maxV = Math.max(...hData.map((d) => d[2]), 1);
     return {
+      textStyle: { fontFamily },
       tooltip: { position: "top" },
       grid: { left: 90, right: 20, top: 16, bottom: 48, containLabel: true },
-      xAxis: { type: "category", data: cats, axisLabel },
-      yAxis: { type: "category", data: yCats, axisLabel },
+      xAxis: { type: "category", name: xAxisName, data: cats, axisLabel: xAxisLabel },
+      yAxis: { type: "category", name: labelOverrides.series || undefined, data: yCats, axisLabel: { ...axisLabel, formatter: (v: string) => mapValLabel(v) } },
       visualMap: { min: 0, max: maxV, calculable: true, orient: "horizontal", left: "center", bottom: 0, inRange: { color: ["#e0f2fe", palette[0]] } },
-      series: [{ type: "heatmap", data: hData, label: { show: true, fontSize: 10 } }],
+      series: [{ name: effectiveYName, type: "heatmap", data: hData, label: { show: true, fontSize: 10 } }],
     };
   }
 
@@ -1146,7 +1164,7 @@ function buildEChartsOption(ctx: {
           fontFamily,
           formatter: (v: number) => formatBIValue(v, numFmt, decimals, unit, abbreviate),
         },
-        data: [{ value: Number(val.toFixed(1)), name: yField }],
+        data: [{ value: Number(val.toFixed(1)), name: effectiveYName }],
       }],
     };
   }
@@ -1155,11 +1173,12 @@ function buildEChartsOption(ctx: {
     const vals = rows.map((r) => Number(r[yField] ?? 0)).sort((a, b) => a - b);
     const q = (p: number) => vals[Math.min(vals.length - 1, Math.floor(p * vals.length))] || 0;
     return {
+      textStyle: { fontFamily },
       color: palette,
       tooltip: baseTooltip,
-      xAxis: { type: "category", data: [yField], axisLabel },
-      yAxis: { type: "value", axisLabel, splitLine },
-      series: [{ type: "boxplot", data: [[vals[0] || 0, q(0.25), q(0.5), q(0.75), vals[vals.length - 1] || 0]] }],
+      xAxis: { type: "category", data: [effectiveYName], axisLabel },
+      yAxis: { type: "value", name: yAxisName, axisLabel, splitLine },
+      series: [{ name: effectiveYName, type: "boxplot", data: [[vals[0] || 0, q(0.25), q(0.5), q(0.75), vals[vals.length - 1] || 0]] }],
     };
   }
 
@@ -1173,10 +1192,11 @@ function buildEChartsOption(ctx: {
       return [open, close, low, high];
     });
     return {
+      textStyle: { fontFamily },
       tooltip: baseTooltip,
-      xAxis: { type: "category", data: rows.slice(0, 40).map((r) => String(r[xField] ?? "")), axisLabel },
-      yAxis: { type: "value", scale: true, axisLabel, splitLine },
-      series: [{ type: "candlestick", data: cData }],
+      xAxis: { type: "category", name: xAxisName, data: rows.slice(0, 40).map((r) => String(r[xField] ?? "")), axisLabel: xAxisLabel },
+      yAxis: { type: "value", name: yAxisName, scale: true, axisLabel, splitLine },
+      series: [{ name: effectiveYName, type: "candlestick", data: cData }],
     };
   }
 
@@ -1184,8 +1204,8 @@ function buildEChartsOption(ctx: {
     const nodeNames = new Set<string>();
     const links: { source: string; target: string; value: number }[] = [];
     rows.forEach((r) => {
-      const src = String(r[xField] ?? "Source");
-      const tgt = String(r[seriesField || xField] ?? "Target") + (seriesField ? "" : " (Flow)");
+      const src = mapValLabel(String(r[xField] ?? "Source"));
+      const tgt = mapValLabel(String(r[seriesField || xField] ?? "Target")) + (seriesField ? "" : " (Flow)");
       if (src !== tgt) {
         nodeNames.add(src);
         nodeNames.add(tgt);
@@ -1193,6 +1213,7 @@ function buildEChartsOption(ctx: {
       }
     });
     return {
+      textStyle: { fontFamily },
       color: palette,
       tooltip: { trigger: "item" },
       series: [{
@@ -1209,14 +1230,16 @@ function buildEChartsOption(ctx: {
     // Coordinate-projected Geo Bubble Map across Iran/Regional coordinates
     const maxV = Math.max(...rows.map((r) => Number(r[yField] ?? 0)), 1);
     const pts = rows.map((r, idx) => {
-      const place = String(r[xField] ?? "");
-      const coords = GEO_CITY_COORDS[place] || [46 + (idx * 2.1) % 14, 28 + (idx * 1.7) % 10];
+      const rawPlace = String(r[xField] ?? "");
+      const place = mapValLabel(rawPlace);
+      const coords = GEO_CITY_COORDS[rawPlace] || GEO_CITY_COORDS[place] || [46 + (idx * 2.1) % 14, 28 + (idx * 1.7) % 10];
       return {
         name: place,
         value: [coords[0], coords[1], Number(r[yField] ?? 0)],
       };
     });
     return {
+      textStyle: { fontFamily },
       color: palette,
       tooltip: {
         trigger: "item",
@@ -1226,6 +1249,7 @@ function buildEChartsOption(ctx: {
       xAxis: { type: "value", name: "Longitude", min: 44, max: 62, axisLabel, splitLine },
       yAxis: { type: "value", name: "Latitude", min: 25, max: 40, axisLabel, splitLine },
       series: [{
+        name: effectiveYName,
         type: "effectScatter",
         coordinateSystem: "cartesian2d",
         symbolSize: (val: any) => Math.max(14, Math.min(46, (Number(val[2] || 0) / maxV) * 44)),

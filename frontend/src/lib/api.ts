@@ -657,18 +657,25 @@ export async function apiFetch<T = any>(
   return res.text() as unknown as T;
 }
 
-export async function apiDownload(path: string, filename: string) {
+export async function apiDownload(path: string, filename: string, options: RequestInit = {}) {
   const inDemo = typeof window !== "undefined" && isDemoPreviewMode();
   const token = inDemo ? getStoredToken() : null;
+  const mergedHeaders: Record<string, string> = {
+    ...((options.headers as Record<string, string>) || {}),
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  };
   let res = await fetch(`/api/v1${path}`, {
+    ...options,
     credentials: "include",
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    headers: mergedHeaders,
   });
   if (res.status === 401 && !inDemo) {
     const refreshed = await attemptCookieRefresh();
     if (refreshed) {
       res = await fetch(`/api/v1${path}`, {
+        ...options,
         credentials: "include",
+        headers: mergedHeaders,
       });
     }
   }

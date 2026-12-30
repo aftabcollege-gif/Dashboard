@@ -129,6 +129,12 @@ from app.models.performance_eval import (
     PerfEvalAppeal,
     PerfEvalSavedPreset,
 )
+from app.models.org_chart import (
+    OrgChartSource,
+    OrgChartUnit,
+    OrgChartAssignment,
+    OrgSecuritySetting,
+)
 
 __all__ = [
     "Organization",
@@ -243,4 +249,8 @@ __all__ = [
     "PerfEvalAlertState",
     "PerfEvalAppeal",
     "PerfEvalSavedPreset",
+    "OrgChartSource",
+    "OrgChartUnit",
+    "OrgChartAssignment",
+    "OrgSecuritySetting",
 ]

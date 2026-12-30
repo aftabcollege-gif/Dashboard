@@ -29,6 +29,7 @@ from app.api import (
     forms,
     jobs,
     monitoring,
+    org_chart,
     performance_evaluation,
     preferences,
     process_intelligence,
@@ -314,6 +315,7 @@ async def security_headers_middleware(request: Request, call_next):
             "jobs",
             "actions",
             "performance-evaluation",
+            "org-chart",
         )
     ):
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
@@ -381,6 +383,7 @@ app.include_router(etl.router, prefix=settings.API_PREFIX)
 app.include_router(ai.router, prefix=settings.API_PREFIX)
 app.include_router(exports.router, prefix=settings.API_PREFIX)
 app.include_router(monitoring.router, prefix=settings.API_PREFIX)
+app.include_router(org_chart.router, prefix=settings.API_PREFIX)
 app.include_router(process_intelligence.router, prefix=settings.API_PREFIX)
 app.include_router(security_intelligence.router, prefix=settings.API_PREFIX)
 app.include_router(correlation.router, prefix=settings.API_PREFIX)

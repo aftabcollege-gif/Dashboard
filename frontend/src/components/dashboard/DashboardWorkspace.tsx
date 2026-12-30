@@ -52,8 +52,10 @@ import {
   mergeDemoDashboardList,
 } from "@/lib/demoStore";
 import { BpmnGraphModel, inferBpmnFieldMapping, parseBpmnXml } from "@/lib/bpmnParser";
+import { evaluateWidgetVisibility } from "@/lib/visibility";
 import {
   BiTheme,
+  CompositeFilterGroup,
   DashboardDetail,
   DashboardWidget,
   DatasetInfo,
@@ -94,6 +96,7 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
   const [crossFilters, setCrossFilters] = useState<
     { field_name: string; operator: string; value: any; source_widget_id: string }[]
   >([]);
+  const [compositeFilter, setCompositeFilter] = useState<CompositeFilterGroup | null>(null);
   const [drillStates, setDrillStates] = useState<
     Record<string, { field: string; value: any }[]>
   >({});
@@ -273,12 +276,59 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
       .filter((af) => af.value !== undefined && af.value !== "" && (!Array.isArray(af.value) || af.value.length > 0));
   }, [dash, filterValues]);
 
+  const drillSyncedFilters = useMemo(() => {
+    if (!dash) return [];
+    const out: {
+      field_name: string;
+      operator: string;
+      value: any;
+      source_widget_id: string;
+      source_widget_title: string;
+      drill_level: number;
+    }[] = [];
+    for (const w of dash.widgets) {
+      const stack = drillStates[w.id] || [];
+      if (stack.length === 0) continue;
+      const lvlRule = (w.drill_rule?.level_rules || []).find((r) => r.level === stack.length);
+      const syncEnabled = lvlRule?.sync_filters !== undefined ? Boolean(lvlRule.sync_filters) : true;
+      if (!syncEnabled) continue;
+      stack.forEach((step, idx) => {
+        if (step.field && step.value !== undefined && step.value !== null && step.value !== "") {
+          out.push({
+            field_name: step.field,
+            operator: "eq",
+            value: step.value,
+            source_widget_id: w.id,
+            source_widget_title: w.config?.label_overrides?.title || w.title,
+            drill_level: idx + 1,
+          });
+        }
+      });
+    }
+    return out;
+  }, [dash, drillStates]);
+
+  const effectiveCrossFilters = useMemo(
+    () => [
+      ...crossFilters,
+      ...drillSyncedFilters.map((df) => ({
+        field_name: df.field_name,
+        operator: df.operator,
+        value: df.value,
+        source_widget_id: df.source_widget_id,
+      })),
+    ],
+    [crossFilters, drillSyncedFilters]
+  );
+
   const dashRef = useRef(dash);
   dashRef.current = dash;
   const compiledActiveFiltersRef = useRef(compiledActiveFilters);
   compiledActiveFiltersRef.current = compiledActiveFilters;
-  const crossFiltersRef = useRef(crossFilters);
-  crossFiltersRef.current = crossFilters;
+  const crossFiltersRef = useRef(effectiveCrossFilters);
+  crossFiltersRef.current = effectiveCrossFilters;
+  const compositeFilterRef = useRef(compositeFilter);
+  compositeFilterRef.current = compositeFilter;
   const drillStatesRef = useRef(drillStates);
   drillStatesRef.current = drillStates;
   const bpmnProcessMapRef = useRef(bpmnProcessMap);
@@ -287,7 +337,8 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
   bpmnFieldOverridesMapRef.current = bpmnFieldOverridesMap;
 
   const compiledFiltersKey = useMemo(() => JSON.stringify(compiledActiveFilters), [compiledActiveFilters]);
-  const crossFiltersKey = useMemo(() => JSON.stringify(crossFilters), [crossFilters]);
+  const crossFiltersKey = useMemo(() => JSON.stringify(effectiveCrossFilters), [effectiveCrossFilters]);
+  const compositeFilterKey = useMemo(() => JSON.stringify(compositeFilter), [compositeFilter]);
   const pageStructureSig = useMemo(() => {
     if (!dash || !activePageId) return "";
     return JSON.stringify(
@@ -323,6 +374,7 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
       try {
         const curCompiled = compiledActiveFiltersRef.current;
         const curCross = crossFiltersRef.current;
+        const curComposite = compositeFilterRef.current;
         const curDrills = drillStatesRef.current;
         const curProcMap = bpmnProcessMapRef.current;
         const curFieldOvMap = bpmnFieldOverridesMapRef.current;
@@ -342,6 +394,7 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
             page_id: pageId,
             active_filters: curCompiled,
             cross_filters: curCross,
+            composite_filter: curComposite,
             drill_states: curDrills,
             use_cache: useCache,
             bpmn_process_map: curProcMap,
@@ -406,7 +459,7 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
     if (dash?.id && activePageId) {
       executePageWidgets(activePageId, true);
     }
-  }, [dash?.id, dashLoadTick, activePageId, pageStructureSig, compiledFiltersKey, crossFiltersKey, executePageWidgets]);
+  }, [dash?.id, dashLoadTick, activePageId, pageStructureSig, compiledFiltersKey, crossFiltersKey, compositeFilterKey, executePageWidgets]);
 
   // Execute single widget (used on drill down / manual widget refresh / BPMN process switch)
   const executeSingleWidget = async (
@@ -440,7 +493,8 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
         method: "POST",
         body: JSON.stringify({
           active_filters: compiledActiveFilters,
-          cross_filters: crossFilters,
+          cross_filters: effectiveCrossFilters,
+          composite_filter: compositeFilter,
           drill_stack: nextDrillStack,
           use_cache: useCache,
           bpmn_process_name: effectiveProc,
@@ -520,7 +574,8 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
         method: "POST",
         body: JSON.stringify({
           active_filters: compiledActiveFilters,
-          cross_filters: crossFilters,
+          cross_filters: effectiveCrossFilters,
+          composite_filter: compositeFilter,
           breakdown_dimension: breakdownDim || undefined,
           limit: 100,
         }),
@@ -591,6 +646,39 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
     [dash, activePageId]
   );
 
+  const userRoleSlugs = useMemo(
+    () => (user?.effective_permissions?.roles || []) as string[],
+    [user]
+  );
+
+  const visibilityMap = useMemo(() => {
+    const out: Record<string, { visible: boolean; hideMode: "collapse" | "placeholder"; placeholderText?: string }> = {};
+    for (const w of pageWidgets) {
+      const serverHidden = widgetData[w.id]?.hidden;
+      const clientRes = evaluateWidgetVisibility(w, {
+        activeFilters: compiledActiveFilters,
+        crossFilters: effectiveCrossFilters,
+        drillStates,
+        userRoles: userRoleSlugs,
+      });
+      out[w.id] =
+        typeof serverHidden === "boolean" && !serverHidden === clientRes.visible
+          ? clientRes
+          : clientRes;
+    }
+    return out;
+  }, [pageWidgets, widgetData, compiledActiveFilters, effectiveCrossFilters, drillStates, userRoleSlugs]);
+
+  const visiblePageWidgets = useMemo(
+    () =>
+      pageWidgets.filter((w) => {
+        if (editMode) return true;
+        const vis = visibilityMap[w.id];
+        return !vis || vis.visible || vis.hideMode === "placeholder";
+      }),
+    [pageWidgets, visibilityMap, editMode]
+  );
+
   useEffect(() => {
     if (isMobile) return;
     const el = gridContainerRef.current;
@@ -628,7 +716,18 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
     const getEffLayout = (w: DashboardWidget) =>
       !editMode && viewTempLayouts[w.id] ? viewTempLayouts[w.id] : w.layout;
 
-    const sorted = [...pageWidgets].sort((a, b) => {
+    // Identify hidden collapsed rows so remaining widgets in a partially hidden row can reflow cleanly
+    const collapsedByY = new Set<number>();
+    if (!editMode) {
+      for (const w of pageWidgets) {
+        const vis = visibilityMap[w.id];
+        if (vis && !vis.visible && vis.hideMode === "collapse") {
+          collapsedByY.add(Number(getEffLayout(w)?.y || 0));
+        }
+      }
+    }
+
+    const sorted = [...visiblePageWidgets].sort((a, b) => {
       const la = getEffLayout(a);
       const lb = getEffLayout(b);
       return (Number(la?.y || 0) - Number(lb?.y || 0)) || (Number(la?.x || 0) - Number(lb?.x || 0));
@@ -636,9 +735,16 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
 
     const lg = sorted.map((w) => {
       const eff = getEffLayout(w);
-      const rawW = Math.max(2, Math.min(Number(eff?.w || 4), colsCount));
-      const rawX = Math.max(0, Math.min(Number(eff?.x || 0), Math.max(0, colsCount - rawW)));
+      let rawW = Math.max(2, Math.min(Number(eff?.w || 4), colsCount));
+      let rawX = Math.max(0, Math.min(Number(eff?.x || 0), Math.max(0, colsCount - rawW)));
       const rawY = Math.max(0, Number(eff?.y || 0));
+      if (!editMode && collapsedByY.has(rawY)) {
+        const siblingsInRow = sorted.filter((sw) => Number(getEffLayout(sw)?.y || 0) === rawY);
+        if (siblingsInRow.length === 1 && rawW < colsCount) {
+          rawW = colsCount;
+          rawX = 0;
+        }
+      }
       const hasFooter = Boolean(
         w.config?.advanced?.narrative_fa ||
           (w.config?.advanced?.analysis_type && w.description)
@@ -694,7 +800,7 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
     });
 
     return { lg, md: lg, sm, xs };
-  }, [pageWidgets, colsCount, isRtl, editMode, viewTempLayouts]);
+  }, [pageWidgets, visiblePageWidgets, visibilityMap, colsCount, isRtl, editMode, viewTempLayouts]);
 
   const applyViewTempLayout = (currentLayout: any[]) => {
     if (!dash || editMode) return;
@@ -1103,7 +1209,7 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
   const selectedWidget = dash.widgets.find((w) => w.id === selectedWidgetId) || null;
   const addDs = datasets.find((d) => d.id === newWDs) || datasets[0];
 
-  const sortedMobileWidgets = [...pageWidgets].sort(
+  const sortedMobileWidgets = [...visiblePageWidgets].sort(
     (a, b) => (a.layout.y - b.layout.y) || (a.layout.x - b.layout.x)
   );
 
@@ -1214,7 +1320,17 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
         >
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5 min-w-0">
-              <span className="text-xs font-bold leading-snug truncate" title={w.title}>{w.title}</span>
+              <span
+                className="text-xs font-bold leading-snug truncate"
+                title={w.config?.label_overrides?.title || w.title}
+              >
+                {w.config?.label_overrides?.title || w.title}
+              </span>
+              {editMode && visibilityMap[w.id] && !visibilityMap[w.id].visible && (
+                <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-600 dark:text-amber-300 font-semibold shrink-0">
+                  {locale === "fa" ? "شرطی: در این نما مخفی" : "Conditional: Hidden"}
+                </span>
+              )}
               {hasDrill && canCrossFilter ? (
                 <button
                   type="button"
@@ -1535,7 +1651,14 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
             title={w.title}
             onRetry={() => executeSingleWidget(w, drillStates[w.id] || [], false)}
           >
-            {wd?.error ? (
+            {!editMode && visibilityMap[w.id] && !visibilityMap[w.id].visible && visibilityMap[w.id].hideMode === "placeholder" ? (
+              <div className="h-full flex items-center justify-center text-xs opacity-70 text-center px-4">
+                {visibilityMap[w.id].placeholderText ||
+                  (locale === "fa"
+                    ? "این ویجت مطابق قوانین نمایش شرطی در وضعیت فعلی غیرفعال است."
+                    : "This widget is conditionally hidden for the current filter/drill state.")}
+              </div>
+            ) : wd?.error ? (
               <div className="h-full flex flex-col items-center justify-center gap-2 text-xs text-red-500 text-center p-2">
                 <span>{wd.error}</span>
                 <button
@@ -1559,13 +1682,18 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
                 vizConfig={w.config.visualization}
                 visualSpec={w.query.visual_spec}
                 dashboardSettings={dash.settings}
+                tableSettings={w.config.table_settings}
+                labelOverrides={w.config.label_overrides}
+                initialTableData={wd?.table_data}
+                compositeFilter={compositeFilter}
+                drillStack={drillStates[w.id] || []}
                 personalOverride={personalOverlay}
                 onPointClick={(field, val) => handleWidgetPointClick(w, field, val)}
                 widgetId={w.id}
                 datasetId={w.dataset_id || undefined}
                 datasetFields={datasets.find((d) => d.id === w.dataset_id)?.fields}
                 activeFilters={compiledActiveFilters}
-                crossFilters={crossFilters}
+                crossFilters={effectiveCrossFilters}
                 bpmnAnalytics={wd?.bpmn_analytics}
                 onProcessSelect={(proc) => handleBpmnProcessSelect(w, proc)}
                 onFieldMappingOverride={(ov) => handleBpmnFieldOverride(w, ov)}
@@ -1902,9 +2030,28 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
 
           {dash.permissions.export && (
             <div className="flex items-center border rounded-lg overflow-hidden text-[11px]" style={{ borderColor: "var(--bi-border)" }}>
-              <button onClick={() => apiDownload(`/exports/dashboards/${dash.id}/pdf`, `${dash.title}.pdf`)} className="px-2 py-1.5 hover:bg-blue-500/10 font-semibold">PDF</button>
-              <button onClick={() => apiDownload(`/exports/dashboards/${dash.id}/xlsx`, `${dash.title}.xlsx`)} className="px-2 py-1.5 border-s hover:bg-blue-500/10 font-semibold" style={{ borderColor: "var(--bi-border)" }}>XLSX</button>
-              <button onClick={() => apiDownload(`/exports/dashboards/${dash.id}/csv`, `${dash.title}.csv`)} className="px-2 py-1.5 border-s hover:bg-blue-500/10 font-semibold" style={{ borderColor: "var(--bi-border)" }}>CSV</button>
+              {(["pdf", "xlsx", "csv"] as const).map((fmt, fIdx) => (
+                <button
+                  key={fmt}
+                  onClick={() =>
+                    apiDownload(`/exports/dashboards/${dash.id}/${fmt}`, `${dash.title}.${fmt}`, {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({
+                        page_id: activePageId,
+                        active_filters: compiledActiveFilters,
+                        cross_filters: effectiveCrossFilters,
+                        composite_filter: compositeFilter,
+                        drill_states: drillStates,
+                      }),
+                    })
+                  }
+                  className={`px-2 py-1.5 hover:bg-blue-500/10 font-semibold ${fIdx > 0 ? "border-s" : ""}`}
+                  style={fIdx > 0 ? { borderColor: "var(--bi-border)" } : undefined}
+                >
+                  {fmt.toUpperCase()}
+                </button>
+              ))}
               <button onClick={handleExportPng} className="px-2 py-1.5 border-s hover:bg-blue-500/10 font-semibold" style={{ borderColor: "var(--bi-border)" }}>PNG</button>
             </div>
           )}
@@ -2046,6 +2193,7 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
         onResetAll={() => {
           setFilterValues({});
           setCrossFilters([]);
+          setCompositeFilter(null);
           setDrillStates({});
           setWidgetChartOverrides({});
           setDashLoadTick((t) => t + 1);
@@ -2054,6 +2202,18 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
         onClearCrossFilter={(idx) =>
           setCrossFilters((prev) => (idx === undefined ? [] : prev.filter((_, i) => i !== idx)))
         }
+        compositeFilter={compositeFilter}
+        onChangeCompositeFilter={setCompositeFilter}
+        drillSyncedFilters={drillSyncedFilters}
+        onClearDrillSyncedFilter={(wid) => {
+          if (wid) {
+            setDrillStates((prev) => {
+              const next = { ...prev };
+              delete next[wid];
+              return next;
+            });
+          }
+        }}
         editMode={editMode}
         onFilterAdded={loadDashboard}
       />
@@ -2093,7 +2253,7 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
                 }}
                 onLayoutChange={(layout) => handleLayoutChange(layout)}
               >
-                {pageWidgets.map((w) => renderWidgetCard(w, false))}
+                {visiblePageWidgets.map((w) => renderWidgetCard(w, false))}
               </Responsive>
             </div>
           )}

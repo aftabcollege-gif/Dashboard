@@ -66,6 +66,9 @@ class UserProfile(Base, TimestampMixin):
 
 class UserSession(Base, TimestampMixin):
     __tablename__ = "user_sessions"
+    __table_args__ = (
+        Index("ix_user_sessions_active_lookup", "user_id", "is_revoked", "last_activity_at"),
+    )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=gen_uuid)
     user_id: Mapped[str] = mapped_column(

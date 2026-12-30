@@ -95,6 +95,8 @@ class AnalyticalWarehouse:
         self._rw = _RWLock()
         self._concurrency_sem = threading.Semaphore(settings.QUERY_MAX_CONCURRENCY)
         self._conn = self._open_connection(db_path)
+        self._schema_cache_lock = threading.Lock()
+        self._describe_cache: dict[str, list[dict[str, str]]] = {}
 
     @staticmethod
     def _verify_connection_security_unlocked(conn: duckdb.DuckDBPyConnection) -> None:
@@ -180,7 +182,15 @@ class AnalyticalWarehouse:
                 self._ensure_conn_unlocked()
         return self._conn
 
+    def invalidate_schema_cache(self, table_name: Optional[str] = None) -> None:
+        with self._schema_cache_lock:
+            if table_name:
+                self._describe_cache.pop(table_name, None)
+            else:
+                self._describe_cache.clear()
+
     def reopen(self, db_path: Optional[str] = None) -> None:
+        self.invalidate_schema_cache()
         with _WriteGuard(self._rw):
             if self._conn is not None:
                 try:
@@ -208,6 +218,7 @@ class AnalyticalWarehouse:
                 cur.execute(sql, params or [])
             finally:
                 cur.close()
+        self.invalidate_schema_cache()
 
     def execute_query(
         self,
@@ -322,6 +333,10 @@ class AnalyticalWarehouse:
     def describe_table(self, table_name: str) -> list[dict[str, str]]:
         if not SAFE_IDENT_RE.match(table_name):
             raise ValueError(f"Unsafe table name: {table_name}")
+        with self._schema_cache_lock:
+            cached = self._describe_cache.get(table_name)
+            if cached is not None:
+                return [dict(c) for c in cached]
         if self._conn is None:
             with _WriteGuard(self._rw):
                 self._ensure_conn_unlocked()
@@ -331,10 +346,13 @@ class AnalyticalWarehouse:
                 self._verify_connection_security_unlocked(cur)
                 cur.execute(f'DESCRIBE "{table_name}"')
                 rows = cur.fetchall()
-                return [
+                cols = [
                     {"column_name": str(r[0]), "column_type": str(r[1])}
                     for r in rows
                 ]
+                with self._schema_cache_lock:
+                    self._describe_cache[table_name] = [dict(c) for c in cols]
+                return cols
             finally:
                 cur.close()
 
@@ -342,6 +360,7 @@ class AnalyticalWarehouse:
         if not SAFE_IDENT_RE.match(table_name):
             raise ValueError(f"Unsafe table name: {table_name}")
         self.execute_raw(f'DROP TABLE IF EXISTS "{table_name}"')
+        self.invalidate_schema_cache(table_name)
 
     @staticmethod
     def _widen_duckdb_type(cur_type: str, new_type: str) -> str:
@@ -508,6 +527,7 @@ class AnalyticalWarehouse:
 
                 cur.execute(f'SELECT count(*) FROM "{tname}"')
                 total_rows = int(cur.fetchone()[0])
+                self.invalidate_schema_cache(tname)
                 return {"inserted": inserted, "updated": updated, "total_rows": total_rows}
             except Exception:
                 try:
@@ -528,6 +548,7 @@ class AnalyticalWarehouse:
                 cur.execute(f'DROP TABLE IF EXISTS "{tname}"')
                 cur.execute(f'ALTER TABLE "{tmp_name}" RENAME TO "{tname}"')
                 cur.execute(f'SELECT count(*) FROM "{tname}"')
+                self.invalidate_schema_cache(tname)
                 return int(cur.fetchone()[0])
             except Exception:
                 try:
@@ -535,6 +556,50 @@ class AnalyticalWarehouse:
                 except Exception:
                     pass
                 raise
+            finally:
+                cur.close()
+
+    def optimize_table_zonemaps(self, table_name: str, candidate_sort_cols: Optional[list[str]] = None) -> bool:
+        """
+        Reorders large DuckDB tables along selective filter/partition keys (e.g. process_name,
+        object_id, entered_at, id) so DuckDB's min/max zonemaps skip non-matching row groups
+        across 300k–1M+ rows during concurrent interactive filtering & drill-down.
+        """
+        tname = sanitize_identifier(table_name)
+        if not SAFE_IDENT_RE.match(tname):
+            return False
+        cols_meta = self.describe_table(tname)
+        existing = [str(c["column_name"]) for c in cols_meta]
+        existing_low = {c.lower(): c for c in existing}
+        preferred = candidate_sort_cols or [
+            "process_name", "object_id", "request_code", "request_id", "case_id",
+            "entered_at", "event_time", "created_at", "id",
+        ]
+        order_cols: list[str] = []
+        for p in preferred:
+            match = existing_low.get(p.lower())
+            if match and match not in order_cols:
+                order_cols.append(match)
+            if len(order_cols) >= 3:
+                break
+        if not order_cols:
+            return False
+        tmp_name = f"opt_{tname}_{int(time.time() * 1000)}"
+        order_sql = ", ".join(f'"{c}" ASC NULLS LAST' for c in order_cols)
+        with _WriteGuard(self._rw):
+            cur = self._ensure_conn_unlocked().cursor()
+            try:
+                cur.execute(f'CREATE TABLE "{tmp_name}" AS SELECT * FROM "{tname}" ORDER BY {order_sql}')
+                cur.execute(f'DROP TABLE IF EXISTS "{tname}"')
+                cur.execute(f'ALTER TABLE "{tmp_name}" RENAME TO "{tname}"')
+                self.invalidate_schema_cache(tname)
+                return True
+            except Exception:
+                try:
+                    cur.execute(f'DROP TABLE IF EXISTS "{tmp_name}"')
+                except Exception:
+                    pass
+                return False
             finally:
                 cur.close()
 

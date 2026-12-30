@@ -232,6 +232,89 @@ export interface BpmnAnalyticsPayload {
   } | null;
 }
 
+export interface CompositeFilterCondition {
+  kind?: "condition";
+  id?: string;
+  field_name: string;
+  operator: string;
+  value?: any;
+  is_active?: boolean;
+}
+
+export interface CompositeFilterGroup {
+  kind?: "group";
+  id?: string;
+  logic: "AND" | "OR";
+  children: Array<CompositeFilterCondition | CompositeFilterGroup>;
+}
+
+export interface VisibilityConditionRule {
+  type: "filter" | "drill_level" | "role" | "analysis_unit";
+  field?: string;
+  operator?: string;
+  value?: any;
+  widget_id?: string;
+}
+
+export interface WidgetVisibilityRules {
+  enabled?: boolean;
+  logic?: "AND" | "OR";
+  hide_mode?: "collapse" | "placeholder";
+  placeholder_text?: string;
+  conditions?: VisibilityConditionRule[];
+}
+
+export interface WidgetLabelOverrides {
+  title?: string;
+  subtitle?: string;
+  x_axis?: string;
+  y_axis?: string;
+  series?: string;
+  columns?: Record<string, string>;
+  values?: Record<string, string>;
+}
+
+export interface EnterpriseTableSettings {
+  page_size?: number;
+  density?: "comfortable" | "compact";
+  analysis_unit?: "row" | "case";
+  case_id_field?: string;
+  visible_columns?: string[];
+  column_order?: string[];
+  pinned_columns?: string[];
+  hidden_columns?: string[];
+  column_labels?: Record<string, string>;
+  show_summary_footer?: boolean;
+  summary_columns?: string[];
+  summary_mode?: "sum" | "avg" | "both";
+}
+
+export interface DrillLevelRule {
+  level: number;
+  chart_type?: string;
+  field?: string;
+  analysis_unit?: "row" | "case" | string;
+  case_id_field?: string | null;
+  sync_filters?: boolean;
+}
+
+export interface EnterpriseTableResult {
+  widget_id?: string;
+  columns: string[];
+  column_labels?: Record<string, string>;
+  column_types?: Record<string, string>;
+  pinned_columns?: string[];
+  rows: Record<string, any>[];
+  page: number;
+  page_size: number;
+  total_rows: number;
+  total_pages: number;
+  analysis_unit?: string;
+  effective_case_id_field?: string | null;
+  summary_footer?: Record<string, { sum: number; avg: number; count: number; min?: number; max?: number }>;
+  execution_ms?: number;
+}
+
 export interface WidgetDataResult {
   widget_id: string;
   effective_chart_type: string;
@@ -243,11 +326,19 @@ export interface WidgetDataResult {
   generated_sql?: string;
   bpmn_analytics?: BpmnAnalyticsPayload;
   error?: string;
+  hidden?: boolean;
+  hide_mode?: "collapse" | "placeholder";
+  placeholder_text?: string;
+  table_data?: EnterpriseTableResult;
   drill?: {
     level: number;
     breadcrumbs: { level: number; label: string; field: string | null; value: any }[];
     can_drill_down: boolean;
     effective_dimension: string | null;
+    effective_analysis_unit?: string;
+    effective_case_id_field?: string | null;
+    sync_filters?: boolean;
+    drill_filters?: { field_name: string; operator: string; value: any; is_active: boolean; source?: string; drill_level?: number }[];
     drill_through_page_id: string | null;
   };
   freshness?: {
@@ -277,6 +368,9 @@ export interface DashboardWidget {
     visualization: Record<string, any>;
     interactions: Record<string, any>;
     advanced: Record<string, any>;
+    visibility_rules?: WidgetVisibilityRules;
+    label_overrides?: WidgetLabelOverrides;
+    table_settings?: EnterpriseTableSettings;
   };
   query: {
     query_mode: string;
@@ -286,7 +380,8 @@ export interface DashboardWidget {
   };
   drill_rule: {
     hierarchy: { field: string }[];
-    level_rules: { level: number; chart_type: string; field?: string }[];
+    level_rules: DrillLevelRule[];
+    root_analysis_unit?: "row" | "case" | string;
     drill_through_page_id: string | null;
   };
   widget_filters: {

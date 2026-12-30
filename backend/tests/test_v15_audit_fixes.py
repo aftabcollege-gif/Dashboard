@@ -68,7 +68,7 @@ def _make_sqlite_file(db_name: str) -> str:
     return str(db_path)
 
 
-def test_axis9_five_minute_idle_session_expiry_and_extend(client):
+def test_axis9_120min_idle_session_expiry_and_extend(client):
     login_res = client.post(
         "/api/v1/auth/login",
         json={"username": "admin", "password": "Admin!2026"},
@@ -76,20 +76,21 @@ def test_axis9_five_minute_idle_session_expiry_and_extend(client):
     )
     assert login_res.status_code == 200
     body = login_res.json()
-    assert body.get("idle_timeout_seconds") == 300
-    assert body.get("warning_before_seconds") == 60
+    assert body.get("idle_timeout_seconds") == 7200
+    assert body.get("idle_timeout_minutes") == 120
+    assert body.get("warning_before_seconds") == 300
     token = body["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
 
-    # Passive session status check returns remaining_seconds <= 300 without extending
+    # Passive session status check returns remaining_seconds <= 7200 without extending
     st1 = client.get("/api/v1/auth/session-status", headers={**headers, "X-Session-Check": "passive"})
     assert st1.status_code == 200
     st1_json = st1.json()
-    assert st1_json["idle_timeout_seconds"] == 300
-    assert 200 <= st1_json["remaining_seconds"] <= 300
+    assert st1_json["idle_timeout_seconds"] == 7200
+    assert 7000 <= st1_json["remaining_seconds"] <= 7200
     assert st1_json["warning_active"] is False
 
-    # Backdate last_activity_at by 265s -> warning_active True, passive check MUST NOT reset timestamp
+    # Backdate last_activity_at by 7000s (remaining ~200s <= 300s warning) -> warning_active True, passive check MUST NOT reset timestamp
     db = SessionLocal()
     try:
         sess = (
@@ -99,9 +100,8 @@ def test_axis9_five_minute_idle_session_expiry_and_extend(client):
             .first()
         )
         assert sess is not None
-        target_ts = datetime.now(timezone.utc) - timedelta(seconds=265)
+        target_ts = datetime.now(timezone.utc) - timedelta(seconds=7000)
         sess.last_activity_at = target_ts
-        sess_id = sess.id
         db.commit()
     finally:
         db.close()
@@ -109,21 +109,21 @@ def test_axis9_five_minute_idle_session_expiry_and_extend(client):
     st2 = client.get("/api/v1/auth/session-status", headers={**headers, "X-Session-Check": "passive"})
     assert st2.status_code == 200
     assert st2.json()["warning_active"] is True
-    assert st2.json()["remaining_seconds"] <= 40
+    assert st2.json()["remaining_seconds"] <= 220
 
-    # Explicit extend returns a rotated bearer token & resets remaining_seconds back near 300
+    # Explicit extend returns a rotated bearer token & resets remaining_seconds back near 7200
     ext = client.post("/api/v1/auth/extend", headers=headers)
     assert ext.status_code == 200
-    assert ext.json()["remaining_seconds"] >= 290
+    assert ext.json()["remaining_seconds"] >= 7100
     assert ext.json()["warning_active"] is False
     new_token = ext.json().get("access_token") or token
     headers = {"Authorization": f"Bearer {new_token}"}
 
-    # Backdate past 300s -> 401 SESSION_IDLE_EXPIRED
+    # Backdate past 7200s -> 401 SESSION_IDLE_EXPIRED
     db = SessionLocal()
     try:
         sess = db.query(UserSession).filter(UserSession.is_revoked.is_(False)).order_by(UserSession.created_at.desc()).first()
-        sess.last_activity_at = datetime.now(timezone.utc) - timedelta(seconds=310)
+        sess.last_activity_at = datetime.now(timezone.utc) - timedelta(seconds=7210)
         db.commit()
     finally:
         db.close()

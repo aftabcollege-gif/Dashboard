@@ -123,6 +123,9 @@ class WidgetConfig(Base, TimestampMixin):
     visualization_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     interactions_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     advanced_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    visibility_rules_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    label_overrides_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    table_settings_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
 
 
 class WidgetQuery(Base, TimestampMixin):
@@ -149,6 +152,7 @@ class WidgetDrillRule(Base, TimestampMixin):
     )
     hierarchy_json: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     level_rules_json: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    root_analysis_unit: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     drill_through_page_id: Mapped[Optional[str]] = mapped_column(
         String(64), ForeignKey("dashboard_pages.id", ondelete="SET NULL"), nullable=True
     )

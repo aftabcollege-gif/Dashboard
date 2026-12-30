@@ -20,6 +20,12 @@ from app.core.sql_guard import extract_ast_column_references, validate_formula_a
 from app.engines.data_engine import FormulaCompiler
 from app.engines.filter_engine import compile_filters_to_sql
 from app.engines.formula_engine import expand_jalali_sql_calls
+from app.engines.process_contract import (
+    _detect_col_types,
+    _detect_jalali_flags,
+    build_canonical_case_cte_sql,
+    suggest_canonical_mapping,
+)
 from app.engines.warehouse import warehouse
 from app.models.data import Dataset, DatasetField, SemanticMetric
 from app.models.identity import User
@@ -91,6 +97,23 @@ def _assert_expr_no_hidden_cols(compiled_expr: str, hidden_cols: set[str], avail
         pass
 
 
+def _collect_filter_field_names(nodes: Any) -> list[str]:
+    out: list[str] = []
+    if isinstance(nodes, list):
+        for item in nodes:
+            out.extend(_collect_filter_field_names(item))
+    elif isinstance(nodes, dict):
+        if nodes.get("is_active") is False or nodes.get("enabled") is False:
+            return out
+        fn = str(nodes.get("field_name") or nodes.get("field") or "").strip()
+        if fn:
+            out.append(fn)
+        for ch_key in ("children", "conditions"):
+            if isinstance(nodes.get(ch_key), list):
+                out.extend(_collect_filter_field_names(nodes[ch_key]))
+    return out
+
+
 def build_visual_query_sql(
     db: Session,
     dataset: Dataset,
@@ -104,6 +127,8 @@ def build_visual_query_sql(
     public_mode: bool = False,
     enforce_join_rbac: bool = True,
     security_bundle_out: Optional[dict[str, Any]] = None,
+    override_analysis_unit: Optional[str] = None,
+    override_case_id_field: Optional[str] = None,
 ) -> tuple[str, list[Any], str]:
     """
     Compiles a Visual Query Builder / Widget Visual Spec into safe parameterized DuckDB SQL.
@@ -326,21 +351,108 @@ def build_visual_query_sql(
             f"{jm['id']}:{jm['data_version']}" for jm in joined_meta
         ]
 
-    # Reject any filter referencing hidden columns before compiling SQL
-    for flt in filters or []:
-        if flt.get("is_active") is False:
-            continue
-        ffield = str(flt.get("field_name") or flt.get("field") or "").strip()
+    # Reject any filter referencing hidden columns before compiling SQL (including nested AST composite filters)
+    composite_flt = visual_spec.get("composite_filter")
+    for ffield in _collect_filter_field_names(filters) + _collect_filter_field_names(composite_flt):
         if ffield and ffield in merged_hidden and ffield not in avail_cols:
             raise PermissionError(f"Access denied to hidden column '{ffield}' in filter")
 
-    compiled_filters = compile_filters_to_sql(filters, available_columns=avail_cols)
+    compiled_filters = compile_filters_to_sql(
+        filters,
+        available_columns=avail_cols,
+        composite_filter=composite_flt if isinstance(composite_flt, dict) else None,
+    )
     where_parts = list(compiled_filters["where_clauses"])
     params = list(subquery_params) + list(compiled_filters["params"])
     where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
 
     proj_sql = ", ".join(base_proj_parts) if base_proj_parts else "*"
-    base_ctes = f"_base_raw AS (SELECT {proj_sql} FROM {table_expr}{join_clauses}), _base AS (SELECT * FROM _base_raw {where_sql})"
+    eff_unit = str(override_analysis_unit or visual_spec.get("analysis_unit") or "row").strip().lower()
+    is_case_unit = eff_unit in ("case", "object", "request", "process_case")
+
+    if is_case_unit and not raw_mode:
+        suggested = suggest_canonical_mapping(
+            [{"name": c} for c in avail_cols],
+            existing_mapping={
+                **(visual_spec.get("process_mapping") or {}),
+                **(
+                    {"request_id_field": override_case_id_field or visual_spec.get("case_id_field")}
+                    if (override_case_id_field or visual_spec.get("case_id_field"))
+                    else {}
+                ),
+            },
+            denied_columns=merged_hidden,
+        )
+        cfg = suggested["mapping"]
+        req_col = cfg.get("request_id_field")
+        if req_col and req_col in avail_cols:
+            row_id_col = cfg.get("row_id_field") if cfg.get("row_id_field") in avail_cols else None
+            entered_col = cfg.get("entered_at_field") if cfg.get("entered_at_field") in avail_cols else None
+            exited_col = cfg.get("exited_at_field") if cfg.get("exited_at_field") in avail_cols else None
+            status_col = cfg.get("status_field") if cfg.get("status_field") in avail_cols else None
+            wait_col = cfg.get("wait_field") if cfg.get("wait_field") in avail_cols else None
+            step_col = cfg.get("step_field") if cfg.get("step_field") in avail_cols else None
+            proc_col = cfg.get("process_field") if cfg.get("process_field") in avail_cols else None
+
+            raw_ctes = f"_base_raw AS (SELECT {proj_sql} FROM {table_expr}{join_clauses}), _base_events AS (SELECT * FROM _base_raw {where_sql})"
+            ct = _detect_col_types(f"{raw_ctes}, _proc_base AS (SELECT * FROM _base_events)", params, cols_meta=base_cols_meta)
+            jf = _detect_jalali_flags(f"{raw_ctes}, _proc_base AS (SELECT * FROM _base_events)", params, [entered_col, exited_col], ct)
+            case_cte_sql, case_params = build_canonical_case_cte_sql(
+                cfg,
+                source_cte="_base_events",
+                col_types=ct,
+                jalali_flags=jf,
+                scope_by_process=bool(proc_col),
+            )
+            params.extend(case_params)
+
+            # Build per-case deterministic ordering key inside _base_events for non-mapped columns
+            ord_expr_parts: list[str] = []
+            if row_id_col:
+                ord_expr_parts.append(f'TRY_CAST("{row_id_col}" AS DOUBLE) ASC NULLS LAST')
+                ord_expr_parts.append(f'CAST("{row_id_col}" AS VARCHAR) ASC NULLS LAST')
+            if entered_col:
+                ord_expr_parts.append(f'TRY_CAST("{entered_col}" AS VARCHAR) ASC NULLS LAST')
+            ord_clause = ", ".join(ord_expr_parts) if ord_expr_parts else "1 ASC"
+            obj_key_sql = (
+                f"(TRIM(CAST(\"{proc_col}\" AS VARCHAR)) || '::' || COALESCE(NULLIF(TRIM(CAST(\"{req_col}\" AS VARCHAR)), ''), '__MISSING_OBJ__'))"
+                if proc_col
+                else f'COALESCE(NULLIF(TRIM(CAST("{req_col}" AS VARCHAR)), \'\'), \'__MISSING_OBJ__\')'
+            )
+
+            col_type_lookup = {str(m.get("column_name")): str(m.get("column_type") or "") for m in base_cols_meta}
+            grain_selects: list[str] = []
+            for c in sorted(avail_eff := avail_cols):
+                if c == status_col:
+                    grain_selects.append(f'_cs.current_status AS "{c}"')
+                elif c == wait_col:
+                    grain_selects.append(f'_cs.total_wait AS "{c}"')
+                elif c == step_col:
+                    grain_selects.append(f'_cs.current_step AS "{c}"')
+                elif c == proc_col:
+                    grain_selects.append(f'_cs.process_name AS "{c}"')
+                elif c == req_col:
+                    grain_selects.append(f'_cs.object_id AS "{c}"')
+                elif any(tok in col_type_lookup.get(c, "").upper() for tok in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "NUMERIC")) and c != row_id_col:
+                    grain_selects.append(f'SUM(TRY_CAST(_be."{c}" AS DOUBLE)) AS "{c}"')
+                else:
+                    grain_selects.append(f'ARG_MAX(_be."{c}", _be._cg_seq) AS "{c}"')
+
+            base_ctes = (
+                f"{raw_ctes}, "
+                f"_proc_base AS (SELECT * FROM _base_events), "
+                f"{case_cte_sql}, "
+                f"_be_seq AS (SELECT *, {obj_key_sql} AS _cg_obj_k, ROW_NUMBER() OVER (PARTITION BY {obj_key_sql} ORDER BY {ord_clause}) AS _cg_seq FROM _base_events), "
+                f"_base AS ("
+                f"  SELECT {', '.join(grain_selects)} "
+                f"  FROM _be_seq _be INNER JOIN _case_summary _cs ON _be._cg_obj_k = _cs.obj_k "
+                f"  GROUP BY _cs.obj_k, _cs.current_status, _cs.total_wait, _cs.current_step, _cs.process_name, _cs.object_id"
+                f")"
+            )
+        else:
+            base_ctes = f"_base_raw AS (SELECT {proj_sql} FROM {table_expr}{join_clauses}), _base AS (SELECT * FROM _base_raw {where_sql})"
+    else:
+        base_ctes = f"_base_raw AS (SELECT {proj_sql} FROM {table_expr}{join_clauses}), _base AS (SELECT * FROM _base_raw {where_sql})"
 
     if security_bundle_out is not None:
         security_bundle_out["base_ctes"] = base_ctes

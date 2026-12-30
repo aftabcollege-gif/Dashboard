@@ -1,7 +1,7 @@
-export const APP_VERSION = "1.5.0";
-export const PREVIOUS_VERSION = "1.4.0";
+export const APP_VERSION = "2.0.0";
+export const PREVIOUS_VERSION = "1.5.0";
 export const RELEASE_DATE = "2026-11-16";
-export const SCHEMA_VERSION = "0010_session_idle_and_error_logs";
+export const SCHEMA_VERSION = "0013_enterprise_v2_comprehensive";
 
 export interface ReleaseNoteEntry {
   version: string;
@@ -16,6 +16,25 @@ export interface ReleaseNoteEntry {
 }
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
+  {
+    version: "2.0.0",
+    date: "2026-11-16",
+    titleFa: "نسخه ۲.۰: مدیریت داشبوردهای سازمان، چارت سازمانی پویا و RLS سلسله‌مراتبی، نشست ۱۲۰ دقیقه‌ای، جدول سازمانی، فیلتر AND/OR و نمایش شرطی",
+    titleEn: "v2.0 Upgrade: Org Dashboard Management Rebrand, Dynamic Org-Chart & Hierarchical RLS, 120-Min Configurable Session, Enterprise Table, Nested AND/OR Filters, Row/Case Drill Grain & Conditional Visibility",
+    migrations: ["0013_enterprise_v2_comprehensive (افزایشی بدون حذف داده و سازگار با نسخه ۱.۵.۰)"],
+    breakingChanges: [],
+    upgradeNotesFa:
+      "ارتقای افزایشی مستقیم روی نسخه ۱.۵.۰؛ جداول چارت سازمانی پویا، سیاست متمرکز نشست و فیلدهای پیکربندی جدید ویجت بدون حذف یا تغییر داده‌های قبلی اضافه می‌شوند.",
+    rollbackNotesFa:
+      "در صورت نیاز به بازگشت، اجرای `alembic downgrade 0012_performance_evaluation_module` بدون دست‌زدن به داده‌های قبلی انجام می‌شود.",
+    highlightsFa: [
+      "بازطراحی کامل هویت سامانه به «مدیریت داشبوردهای سازمان» همراه با آیکون اختصاصی",
+      "چارت سازمانی پویا از منبع داده/کوئری SQL، اعتبارسنجی ساختار درختی و اعمال Fail-Closed محدوده سازمانی در لایه Pre-SQL",
+      "افزایش پیش‌فرض نشست کاربری به ۱۲۰ دقیقه با مدیریت پویا از پنل امنیت",
+      "موتور جدول داده سازمانی (صفحه‌بندی و جمع/میانگین کل در DuckDB)، بهینه‌سازی ZoneMap و قرارداد یکسان وضعیت پرونده در BPMN و ارزیابی عملکرد",
+      "گروه‌های فیلتر تو در توی AND/OR، تغییر واحد تحلیل (سطر/پرونده) در هر سطح Drill-down با همگام‌سازی بین‌ویجتی، ویرایش برچسب‌ها و قوانین نمایش شرطی ویجت با بازچیدمان خودکار",
+    ],
+  },
   {
     version: "1.5.0",
     date: "2026-11-16",

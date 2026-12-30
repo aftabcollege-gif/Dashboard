@@ -544,6 +544,11 @@ def _ensure_perf_summary_table(
     step_expr = f"COALESCE(NULLIF(TRIM({sql_norm_col(step_col)}), ''), 'گام نامشخص')" if step_col else "'گام نامشخص'"
     req_expr = f"NULLIF(TRIM({sql_norm_col(req_col)}), '')" if req_col else "NULL"
     row_id_expr = f"TRY_CAST(\"{row_id_col}\" AS BIGINT)" if row_id_col else "ROW_NUMBER() OVER ()"
+    row_id_str_expr = (
+        f"NULLIF(TRIM(CAST(\"{row_id_col}\" AS VARCHAR)), '')"
+        if row_id_col
+        else "CAST(ROW_NUMBER() OVER () AS VARCHAR)"
+    )
     ent_expr = sql_timestamp_expr(ent_col, col_types.get(ent_col), check_jalali=True) if ent_col else "CAST(NULL AS TIMESTAMPTZ)"
     ext_expr = sql_timestamp_expr(ext_col, col_types.get(ext_col), check_jalali=True) if ext_col else "CAST(NULL AS TIMESTAMPTZ)"
     wait_expr = sql_numeric_expr(wait_col, col_types.get(wait_col)) if wait_col else "CAST(NULL AS DOUBLE)"
@@ -605,11 +610,20 @@ def _ensure_perf_summary_table(
         attr_src_expr = f"CASE WHEN ah.a_off IS NOT NULL THEN 'org_history' ELSE {attr_src_expr} END"
 
     # Terminal steps clause for case completion certainty
-    term_steps = [norm_py_text(s).replace("'", "''") for s in ((cfg.get("completion_rule") or {}).get("terminal_steps") or []) if norm_py_text(s)]
+    comp_rule = cfg.get("completion_rule") or {}
+    term_steps = [norm_py_text(s).replace("'", "''") for s in (comp_rule.get("terminal_steps") or []) if norm_py_text(s)]
     term_cond = ""
-    if term_steps:
+    if term_steps and comp_rule.get("strict_terminal_steps"):
         tlist = ", ".join(f"'{s}'" for s in term_steps)
-        term_cond = f" OR MAX(CASE WHEN st_b = 'finished' AND step_k IN ({tlist}) THEN 1 ELSE 0 END) = 1"
+        term_cond = f" AND last_valid_step IN ({tlist})"
+
+    ord_sql_pe = (
+        "row_id ASC NULLS LAST, row_id_str ASC NULLS LAST, COALESCE(ent_ts, evt_ts) ASC NULLS LAST, "
+        "(CASE st_b WHEN 'in_progress' THEN 2 WHEN 'finished' THEN 1 ELSE 0 END) ASC, _seq_no ASC"
+        if row_id_col
+        else "COALESCE(ent_ts, evt_ts) ASC NULLS LAST, row_id ASC NULLS LAST, "
+        "(CASE st_b WHEN 'in_progress' THEN 2 WHEN 'finished' THEN 1 ELSE 0 END) ASC, _seq_no ASC"
+    )
 
     base_select_sql = f"""
     WITH _sec_src AS ({sub_sql}),
@@ -617,6 +631,7 @@ def _ensure_perf_summary_table(
         SELECT
             ROW_NUMBER() OVER () AS _seq_no,
             {row_id_expr} AS row_id,
+            {row_id_str_expr} AS row_id_str,
             {proc_expr} AS process_k,
             {req_expr} AS obj_k,
             CASE
@@ -641,6 +656,7 @@ def _ensure_perf_summary_table(
         SELECT
             b._seq_no,
             b.row_id,
+            b.row_id_str,
             b.process_k,
             b.obj_k,
             b.process_case_key,
@@ -674,25 +690,63 @@ def _ensure_perf_summary_table(
             *,
             ROW_NUMBER() OVER (
                 PARTITION BY process_case_key
-                ORDER BY COALESCE(ent_ts, evt_ts) ASC NULLS LAST, row_id ASC NULLS LAST, _seq_no ASC
+                ORDER BY {ord_sql_pe}
             ) AS case_ev_ord,
             COUNT(*) OVER (PARTITION BY process_case_key, step_k) AS step_visit_cnt
         FROM _enriched
     ),
-    _case_rollup AS (
+    _case_lv AS (
+        SELECT
+            *,
+            MAX(CASE WHEN st_b IN ('finished', 'in_progress') THEN case_ev_ord ELSE 0 END) OVER (PARTITION BY process_case_key) AS max_valid_ord
+        FROM _ordered
+    ),
+    _case_agg AS (
         SELECT
             process_case_key,
             COUNT(*) AS case_step_count,
-            CASE
-                WHEN COUNT(*) FILTER (WHERE st_b = 'in_progress') > 0 THEN 'in_progress'
-                WHEN (COUNT(*) FILTER (WHERE st_b = 'finished') = COUNT(*){term_cond}) THEN 'finished'
-                WHEN COUNT(*) FILTER (WHERE st_b = 'finished') > 0 AND COUNT(*) FILTER (WHERE st_b = 'unknown') = 0 THEN 'finished'
-                ELSE 'unknown'
-            END AS case_status,
+            COUNT(*) FILTER (WHERE st_b IN ('finished', 'in_progress')) AS valid_cnt,
+            ARG_MAX(st_b, case_ev_ord) AS last_raw_st,
+            ARG_MAX(row_id, case_ev_ord) AS last_raw_id,
+            ARG_MAX(row_id_str, case_ev_ord) AS last_raw_id_str,
+            MAX(CASE WHEN case_ev_ord = max_valid_ord THEN st_b ELSE NULL END) AS last_valid_st,
+            MAX(CASE WHEN case_ev_ord = max_valid_ord THEN row_id ELSE NULL END) AS last_valid_id,
+            MAX(CASE WHEN case_ev_ord = max_valid_ord THEN row_id_str ELSE NULL END) AS last_valid_id_str,
+            MAX(CASE WHEN case_ev_ord = max_valid_ord THEN ent_ts ELSE NULL END) AS last_valid_ent_ts,
+            MAX(CASE WHEN case_ev_ord = max_valid_ord THEN step_k ELSE NULL END) AS last_valid_step,
             MAX(evt_ts) AS case_last_evt_ts,
             MAX(CASE WHEN step_visit_cnt > 1 THEN 1 ELSE 0 END) AS case_has_rework
-        FROM _ordered
+        FROM _case_lv
         GROUP BY process_case_key
+    ),
+    _case_par AS (
+        SELECT
+            a.process_case_key,
+            MAX(CASE WHEN o.st_b = 'in_progress' AND (
+                (a.last_valid_id_str IS NOT NULL AND o.row_id IS NOT DISTINCT FROM a.last_valid_id AND o.row_id_str IS NOT DISTINCT FROM a.last_valid_id_str)
+                OR (o.ext_ts IS NULL AND a.last_valid_ent_ts IS NOT NULL AND o.ent_ts IS NOT NULL AND o.ent_ts >= a.last_valid_ent_ts)
+            ) THEN 1 ELSE 0 END) AS has_parallel_open
+        FROM _case_agg a
+        INNER JOIN _ordered o ON o.process_case_key = a.process_case_key
+        GROUP BY a.process_case_key
+    ),
+    _case_rollup AS (
+        SELECT
+            a.process_case_key,
+            a.case_step_count,
+            CASE
+                WHEN a.valid_cnt = 0 THEN 'unknown'
+                WHEN (a.last_raw_st = 'unknown' AND (a.last_raw_id IS DISTINCT FROM a.last_valid_id OR a.last_raw_id_str IS DISTINCT FROM a.last_valid_id_str)) AND a.last_valid_st = 'in_progress' THEN 'in_progress'
+                WHEN (a.last_raw_st = 'unknown' AND (a.last_raw_id IS DISTINCT FROM a.last_valid_id OR a.last_raw_id_str IS DISTINCT FROM a.last_valid_id_str)) THEN 'unknown'
+                WHEN a.last_valid_st = 'in_progress' THEN 'in_progress'
+                WHEN a.last_valid_st = 'finished' AND COALESCE(p.has_parallel_open, 0) = 1 THEN 'in_progress'
+                WHEN a.last_valid_st = 'finished'{term_cond} THEN 'finished'
+                ELSE 'unknown'
+            END AS case_status,
+            a.case_last_evt_ts,
+            a.case_has_rework
+        FROM _case_agg a
+        LEFT JOIN _case_par p ON p.process_case_key = a.process_case_key
     )
     SELECT
         o._seq_no,

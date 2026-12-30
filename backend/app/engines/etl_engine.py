@@ -678,6 +678,9 @@ def run_etl_pipeline(
                         )
                     )
 
+                if total_rows >= 25000:
+                    warehouse.optimize_table_zonemaps(dataset.warehouse_table)
+
                 refresh_materialized_views_for_dataset(db, dataset)
                 inv_count = cache_manager.invalidate_dataset(dataset.id)
                 logs.append(f"Refreshed dataset v{dataset.data_version} ({total_rows} rows); invalidated {inv_count} cache entries")

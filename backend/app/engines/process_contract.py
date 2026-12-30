@@ -48,6 +48,21 @@ UNIT_TO_HOURS: dict[str, float] = {
 # Canonical status tokens (after Arabic->Persian & ZWNJ normalization)
 CANONICAL_FINISHED_TOKENS = ("خاتمه یافته", "خاتمه‌یافته")
 CANONICAL_IN_PROGRESS_TOKENS = ("درگردش", "در گردش")
+CANONICAL_FINISHED_FA = "خاتمه یافته"
+CANONICAL_IN_PROGRESS_FA = "درگردش"
+CANONICAL_UNFINALIZED_FA = "نامشخص / بدون وضعیت نهایی"
+
+# Negative status guard: never let unfinished/incomplete phrases match finished substrings
+NEGATIVE_FINISHED_SUBSTRINGS = (
+    "خاتمه نیافته",
+    "خاتمه‌نیافته",
+    "ناتمام",
+    "نا تمام",
+    "unfinished",
+    "not finished",
+    "incomplete",
+    "unfinalized",
+)
 
 # Legacy compatibility aliases (reported as non-canonical in DQ unless user configured strict contract)
 COMPAT_FINISHED_SUBSTRINGS = (
@@ -469,11 +484,232 @@ def classify_status(
         return "finished", False
     if any(tok == raw or tok in raw for tok in c_inp):
         return "in_progress", False
+    if any(norm_py_text(tok).lower() in raw for tok in NEGATIVE_FINISHED_SUBSTRINGS):
+        return "in_progress", False
     if any(norm_py_text(tok).lower() in raw for tok in COMPAT_FINISHED_SUBSTRINGS):
         return "finished", False
     if any(norm_py_text(tok).lower() in raw for tok in COMPAT_IN_PROGRESS_SUBSTRINGS):
         return "in_progress", False
     return "unknown", False
+
+
+def bucket_to_canonical_fa(bucket: str) -> str:
+    if bucket == "finished":
+        return CANONICAL_FINISHED_FA
+    if bucket == "in_progress":
+        return CANONICAL_IN_PROGRESS_FA
+    return CANONICAL_UNFINALIZED_FA
+
+
+def determine_case_status_py(
+    steps: list[dict[str, Any]],
+    *,
+    custom_finished: Optional[list[str]] = None,
+    custom_in_progress: Optional[list[str]] = None,
+    strict_contract: bool = False,
+    terminal_steps: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """
+    Authoritative Python reference (Oracle) for computing ONE valid current status per independent process (`object_id`).
+
+    Rules (default ordering by ascending `id`):
+    1. Sort steps deterministically by:
+       (id_num ASC NULLS LAST, id_str ASC NULLS LAST, entered_at ASC NULLS LAST,
+        exited_at ASC NULLS LAST, status_tie_rank ASC, row_seq ASC)
+       where status_tie_rank maps {'unknown': 0, 'finished': 1, 'in_progress': 2} so an active
+       `درگردش` row wins on exact (id, timestamps) ties instead of silently getting overwritten.
+    2. Never recalculate `wait` from entry/exit timestamps.
+    3. Edge cases:
+       - Missing/invalid statuses on all rows -> bucket='unknown' (unfinalized).
+       - Trailing incomplete/invalid row after last valid step (with no exit & distinct id) ->
+         if last valid was 'in_progress' => 'in_progress'; else => 'unknown' (unfinalized trailing step).
+       - Backtracks / loops: handled naturally because ordering uses event `id` ASC, not static BPMN step rank.
+       - Conditional branches: last executed branch by `id` ASC provides the final state.
+       - Parallel open branches / tied max `id` with one active `درگردش` -> 'in_progress' (flagged).
+       - Legacy stale prior step marked `درگردش` with strictly smaller `id` & earlier sequence followed
+         by subsequent completed steps ending in `خاتمه یافته` -> 'finished' (flagged as stale_prior_open).
+    """
+    if not steps:
+        return {
+            "bucket": "unknown",
+            "canonical_status": CANONICAL_UNFINALIZED_FA,
+            "current_step": "",
+            "latest_id": None,
+            "has_duplicate_ids": False,
+            "has_stale_open_prior_step": False,
+            "has_parallel_open_branch": False,
+            "has_trailing_incomplete_step": False,
+            "reason": "empty_steps",
+        }
+
+    def _id_parts(raw_id: Any) -> tuple[float, str]:
+        if raw_id is None or str(raw_id).strip() == "":
+            return (float("inf"), "\uffff")
+        num = parse_persian_float(raw_id)
+        s = str(raw_id).strip()
+        return (num if num is not None else float("inf"), s)
+
+    def _ts_part(raw_ts: Any) -> str:
+        if raw_ts is None or str(raw_ts).strip() == "":
+            return "\uffff"
+        return str(raw_ts).strip()
+
+    status_rank_map = {"unknown": 0, "finished": 1, "in_progress": 2}
+    enriched: list[dict[str, Any]] = []
+    seen_ids: dict[tuple[float, str], int] = {}
+    for idx, st in enumerate(steps):
+        raw_id = st.get("id")
+        id_num, id_str = _id_parts(raw_id)
+        if id_str != "\uffff":
+            seen_ids[(id_num, id_str)] = seen_ids.get((id_num, id_str), 0) + 1
+        b, is_canon = classify_status(
+            st.get("status"),
+            custom_finished=custom_finished,
+            custom_in_progress=custom_in_progress,
+            strict_contract=strict_contract,
+        )
+        ent_raw = st.get("entered_at")
+        ext_raw = st.get("exited_at")
+        enriched.append(
+            {
+                **st,
+                "_seq_orig": int(st.get("_seq", idx)),
+                "_id_num": id_num,
+                "_id_str": id_str,
+                "_ent": _ts_part(ent_raw),
+                "_ext": _ts_part(ext_raw),
+                "_has_ext": ext_raw is not None and str(ext_raw).strip() != "",
+                "_bucket": b,
+                "_is_canon": is_canon,
+                "_st_rank": status_rank_map.get(b, 0),
+            }
+        )
+
+    enriched.sort(
+        key=lambda r: (
+            r["_id_num"],
+            r["_id_str"],
+            r["_ent"],
+            r["_ext"],
+            r["_st_rank"],
+            r["_seq_orig"],
+        )
+    )
+    has_dup_ids = any(cnt > 1 for cnt in seen_ids.values())
+    last_raw = enriched[-1]
+    valid_steps = [r for r in enriched if r["_bucket"] in ("finished", "in_progress")]
+
+    if not valid_steps:
+        return {
+            "bucket": "unknown",
+            "canonical_status": CANONICAL_UNFINALIZED_FA,
+            "current_step": norm_py_text(last_raw.get("step_name") or ""),
+            "latest_id": last_raw.get("id"),
+            "has_duplicate_ids": has_dup_ids,
+            "has_stale_open_prior_step": False,
+            "has_parallel_open_branch": False,
+            "has_trailing_incomplete_step": True,
+            "reason": "no_valid_status",
+        }
+
+    last_valid = valid_steps[-1]
+    trailing_incomplete = (
+        last_raw["_bucket"] == "unknown"
+        and (last_raw["_id_num"], last_raw["_id_str"]) != (last_valid["_id_num"], last_valid["_id_str"])
+    )
+    if trailing_incomplete:
+        if last_valid["_bucket"] == "in_progress":
+            return {
+                "bucket": "in_progress",
+                "canonical_status": CANONICAL_IN_PROGRESS_FA,
+                "current_step": norm_py_text(last_raw.get("step_name") or last_valid.get("step_name") or ""),
+                "latest_id": last_raw.get("id"),
+                "has_duplicate_ids": has_dup_ids,
+                "has_stale_open_prior_step": False,
+                "has_parallel_open_branch": False,
+                "has_trailing_incomplete_step": True,
+                "reason": "trailing_unknown_after_in_progress",
+            }
+        return {
+            "bucket": "unknown",
+            "canonical_status": CANONICAL_UNFINALIZED_FA,
+            "current_step": norm_py_text(last_raw.get("step_name") or last_valid.get("step_name") or ""),
+            "latest_id": last_raw.get("id"),
+            "has_duplicate_ids": has_dup_ids,
+            "has_stale_open_prior_step": False,
+            "has_parallel_open_branch": False,
+            "has_trailing_incomplete_step": True,
+            "reason": "trailing_invalid_unfinalized",
+        }
+
+    if last_valid["_bucket"] == "in_progress":
+        return {
+            "bucket": "in_progress",
+            "canonical_status": CANONICAL_IN_PROGRESS_FA,
+            "current_step": norm_py_text(last_valid.get("step_name") or ""),
+            "latest_id": last_valid.get("id"),
+            "has_duplicate_ids": has_dup_ids,
+            "has_stale_open_prior_step": False,
+            "has_parallel_open_branch": False,
+            "has_trailing_incomplete_step": False,
+            "reason": "latest_valid_in_progress",
+        }
+
+    # last_valid is 'finished' — distinguish tied/parallel open branch vs stale prior open row
+    open_steps = [r for r in valid_steps if r["_bucket"] == "in_progress"]
+    parallel_open = False
+    stale_open = False
+    lv_id = (last_valid["_id_num"], last_valid["_id_str"])
+    for os_row in open_steps:
+        os_id = (os_row["_id_num"], os_row["_id_str"])
+        if os_id == lv_id:
+            parallel_open = True
+            break
+        # Open branch initiated concurrently with or after the step preceding last_valid and still without exit
+        if (not os_row["_has_ext"]) and last_valid["_ent"] != "\uffff" and os_row["_ent"] != "\uffff":
+            if os_row["_ent"] >= last_valid["_ent"]:
+                parallel_open = True
+                break
+        stale_open = True
+
+    if parallel_open:
+        return {
+            "bucket": "in_progress",
+            "canonical_status": CANONICAL_IN_PROGRESS_FA,
+            "current_step": norm_py_text(last_valid.get("step_name") or ""),
+            "latest_id": last_valid.get("id"),
+            "has_duplicate_ids": has_dup_ids,
+            "has_stale_open_prior_step": stale_open,
+            "has_parallel_open_branch": True,
+            "has_trailing_incomplete_step": False,
+            "reason": "parallel_or_tied_open_branch",
+        }
+
+    term_norm = [norm_py_text(s) for s in (terminal_steps or []) if norm_py_text(s)]
+    if term_norm and norm_py_text(last_valid.get("step_name") or "") not in term_norm:
+        return {
+            "bucket": "unknown",
+            "canonical_status": CANONICAL_UNFINALIZED_FA,
+            "current_step": norm_py_text(last_valid.get("step_name") or ""),
+            "latest_id": last_valid.get("id"),
+            "has_duplicate_ids": has_dup_ids,
+            "has_stale_open_prior_step": stale_open,
+            "has_parallel_open_branch": False,
+            "has_trailing_incomplete_step": False,
+            "reason": "non_terminal_final_step",
+        }
+
+    return {
+        "bucket": "finished",
+        "canonical_status": CANONICAL_FINISHED_FA,
+        "current_step": norm_py_text(last_valid.get("step_name") or ""),
+        "latest_id": last_valid.get("id"),
+        "has_duplicate_ids": has_dup_ids,
+        "has_stale_open_prior_step": stale_open,
+        "has_parallel_open_branch": False,
+        "has_trailing_incomplete_step": False,
+        "reason": "latest_valid_finished",
+    }
 
 
 def sql_norm_str(col_expr: str) -> str:
@@ -589,11 +825,23 @@ def sql_status_bucket_expr(
         f"{s} LIKE '%{norm_py_text(t).lower().replace(chr(39), chr(39)*2)}%'"
         for t in (*COMPAT_IN_PROGRESS_SUBSTRINGS, *c_inp)
     ]
+    neg_likes = [
+        f"{s} LIKE '%{norm_py_text(t).lower().replace(chr(39), chr(39)*2)}%'"
+        for t in NEGATIVE_FINISHED_SUBSTRINGS
+    ]
+    c_fin_lits = ", ".join(_lit(t) for t in c_fin) if c_fin else ""
+    c_inp_lits = ", ".join(_lit(t) for t in c_inp) if c_inp else ""
+    c_fin_exact = f"WHEN {s} IN ({c_fin_lits}) THEN 'finished' " if c_fin_lits else ""
+    c_inp_exact = f"WHEN {s} IN ({c_inp_lits}) THEN 'in_progress' " if c_inp_lits else ""
     return (
         f"CASE "
         f"WHEN {s} = '' THEN 'unknown' "
-        f"WHEN ({s} IN ({fin_canon_lits}) OR {' OR '.join(fin_likes)}) THEN 'finished' "
-        f"WHEN ({s} IN ({inp_canon_lits}) OR {' OR '.join(inp_likes)}) THEN 'in_progress' "
+        f"WHEN {s} IN ({fin_canon_lits}) THEN 'finished' "
+        f"WHEN {s} IN ({inp_canon_lits}) THEN 'in_progress' "
+        f"{c_fin_exact}{c_inp_exact}"
+        f"WHEN ({' OR '.join(neg_likes)}) THEN 'in_progress' "
+        f"WHEN ({' OR '.join(fin_likes)}) THEN 'finished' "
+        f"WHEN ({' OR '.join(inp_likes)}) THEN 'in_progress' "
         f"ELSE 'unknown' END"
     )
 
@@ -836,6 +1084,7 @@ def _order_by_sql(
     mode: str = "id_asc",
     col_types: Optional[dict[str, str]] = None,
     jalali_flags: Optional[dict[str, bool]] = None,
+    status_bucket_expr: Optional[str] = None,
 ) -> str:
     ct = col_types or {}
     jf = jalali_flags or {}
@@ -846,6 +1095,10 @@ def _order_by_sql(
         else:
             parts.append(f"{sql_numeric_expr(row_id_col, ct.get(row_id_col))} ASC NULLS LAST")
             parts.append(f'CAST("{row_id_col}" AS VARCHAR) ASC NULLS LAST')
+        if entered_col:
+            parts.append(f"{sql_timestamp_expr(entered_col, ct.get(entered_col), check_jalali=jf.get(entered_col, True))} ASC NULLS LAST")
+        if exited_col:
+            parts.append(f"{sql_timestamp_expr(exited_col, ct.get(exited_col), check_jalali=jf.get(exited_col, True))} ASC NULLS LAST")
     elif mode != "id_asc":
         if entered_col:
             parts.append(f"{sql_timestamp_expr(entered_col, ct.get(entered_col), check_jalali=jf.get(entered_col, True))} ASC NULLS LAST")
@@ -861,9 +1114,205 @@ def _order_by_sql(
         parts.append(f"{sql_timestamp_expr(entered_col, ct.get(entered_col), check_jalali=jf.get(entered_col, True))} ASC NULLS LAST")
         if exited_col:
             parts.append(f"{sql_timestamp_expr(exited_col, ct.get(exited_col), check_jalali=jf.get(exited_col, True))} ASC NULLS LAST")
+    if status_bucket_expr:
+        parts.append(
+            f"(CASE ({status_bucket_expr}) WHEN 'in_progress' THEN 2 WHEN 'finished' THEN 1 ELSE 0 END) ASC"
+        )
     if not parts:
         return "1 ASC"
     return ", ".join(parts)
+
+
+def build_canonical_case_cte_sql(
+    cfg: dict[str, Any],
+    *,
+    source_cte: str = "_proc_base",
+    col_types: Optional[dict[str, str]] = None,
+    jalali_flags: Optional[dict[str, bool]] = None,
+    strict_status_contract: bool = False,
+    wait_mult: float = 1.0,
+    scope_by_process: bool = False,
+) -> tuple[str, list[Any]]:
+    """
+    Generates canonical SQL CTEs (`_case_events`, `_case_summary`) matching `determine_case_status_py` 1:1.
+    - Guarantees EXACTLY ONE current status ('finished' | 'in_progress' | 'unknown') per independent process (`object_id`).
+    - Default ordering uses `id` ASC with deterministic tie-breakers (entered_at, exited_at, active status priority).
+    - NEVER recalculates `wait` from entry/exit timestamps.
+    """
+    ct = col_types or {}
+    jf = jalali_flags or {}
+    proc_col = cfg.get("process_field")
+    step_col = cfg.get("step_field")
+    req_col = cfg.get("request_id_field")
+    row_id_col = cfg.get("row_id_field")
+    entered_col = cfg.get("entered_at_field")
+    exited_col = cfg.get("exited_at_field")
+    wait_col = cfg.get("wait_field")
+    std_col = cfg.get("standard_time_field") or cfg.get("sla_field")
+    status_col = cfg.get("status_field")
+    assg_col = cfg.get("assignee_field")
+    post_col = cfg.get("org_post_field") or cfg.get("assignee_role_field")
+    office_col = cfg.get("office_field") or cfg.get("department_field")
+    deputy_col = cfg.get("deputy_field")
+
+    proc_expr = sql_norm_col(proc_col) if proc_col else "'فرایند اصلی'"
+    step_expr = sql_norm_col(step_col) if step_col else "''"
+    req_raw_expr = f'COALESCE(NULLIF(TRIM(CAST("{req_col}" AS VARCHAR)), \'\'), \'__MISSING_OBJ__\')' if req_col else "'__SINGLE__'"
+    obj_key_expr = (
+        f"({proc_expr} || '::' || {req_raw_expr})" if (scope_by_process and proc_col and req_col) else req_raw_expr
+    )
+
+    id_num_expr = (
+        (f'CAST("{row_id_col}" AS DOUBLE)' if _is_native_num_type(ct.get(row_id_col)) else sql_numeric_expr(row_id_col, ct.get(row_id_col)))
+        if row_id_col
+        else "NULL::DOUBLE"
+    )
+    id_str_expr = (
+        f'NULLIF(TRIM(CAST("{row_id_col}" AS VARCHAR)), \'\')'
+        if row_id_col
+        else "NULL::VARCHAR"
+    )
+    ent_ts = sql_timestamp_expr(entered_col, ct.get(entered_col), check_jalali=jf.get(entered_col, True)) if entered_col else "NULL::TIMESTAMPTZ"
+    ext_ts = sql_timestamp_expr(exited_col, ct.get(exited_col), check_jalali=jf.get(exited_col, True)) if exited_col else "NULL::TIMESTAMPTZ"
+    has_ext_expr = (
+        (f'("{exited_col}" IS NOT NULL)' if _is_native_ts_type(ct.get(exited_col)) else f'(NULLIF(TRIM(CAST("{exited_col}" AS VARCHAR)), \'\') IS NOT NULL)')
+        if exited_col
+        else "FALSE"
+    )
+    wait_num = (
+        f"(CASE WHEN ({sql_numeric_expr(wait_col, ct.get(wait_col))}) >= 0 THEN ({sql_numeric_expr(wait_col, ct.get(wait_col))}) * {wait_mult} ELSE NULL END)"
+        if wait_col
+        else "NULL::DOUBLE"
+    )
+    std_num = (
+        f"(CASE WHEN ({sql_numeric_expr(std_col, ct.get(std_col))}) > 0 THEN ({sql_numeric_expr(std_col, ct.get(std_col))}) * {wait_mult} ELSE NULL END)"
+        if std_col
+        else "NULL::DOUBLE"
+    )
+    st_bucket_sql = sql_status_bucket_expr(
+        status_col,
+        custom_finished=cfg.get("finished_status_values"),
+        custom_in_progress=cfg.get("pending_status_values"),
+        strict_contract=strict_status_contract,
+    )
+    mode = "entered_at_then_id" if (cfg.get("order_strategy") == "timestamp_first" or not row_id_col) else "id_asc"
+    ord_sql = _order_by_sql(
+        row_id_col,
+        entered_col,
+        exited_col,
+        mode=mode,
+        col_types=ct,
+        jalali_flags=jf,
+        status_bucket_expr=st_bucket_sql,
+    )
+
+    terminal_steps = [norm_py_text(s) for s in (cfg.get("terminal_steps") or []) if norm_py_text(s)]
+    params: list[Any] = []
+    if terminal_steps:
+        t_ph = ", ".join(["?"] * len(terminal_steps))
+        term_cond_sql = f" AND last_valid_step IN ({t_ph})"
+        params.extend(terminal_steps)
+    else:
+        term_cond_sql = ""
+
+    cte_sql = (
+        f"_case_events AS ("
+        f"  SELECT "
+        f"  {obj_key_expr} AS obj_k, "
+        f"  {req_raw_expr} AS object_id_val, "
+        f"  {proc_expr} AS proc_k, "
+        f"  {step_expr} AS step_k, "
+        f"  {id_num_expr} AS id_num, "
+        f"  {id_str_expr} AS id_str, "
+        f"  {ent_ts} AS ent_ts, "
+        f"  {ext_ts} AS ext_ts, "
+        f"  {has_ext_expr} AS has_ext, "
+        f"  {wait_num} AS wait_v, "
+        f"  {std_num} AS std_v, "
+        f"  {st_bucket_sql} AS st_b, "
+        + (f'CAST("{assg_col}" AS VARCHAR) AS assg_v, ' if assg_col else "'' AS assg_v, ")
+        + (f'CAST("{post_col}" AS VARCHAR) AS post_v, ' if post_col else "'' AS post_v, ")
+        + (f'CAST("{office_col}" AS VARCHAR) AS off_v, ' if office_col else "'' AS off_v, ")
+        + (f'CAST("{deputy_col}" AS VARCHAR) AS dep_v, ' if deputy_col else "'' AS dep_v, ")
+        + f"  ROW_NUMBER() OVER (PARTITION BY {obj_key_expr} ORDER BY {ord_sql}) AS seq_no "
+        + f"  FROM {source_cte}"
+        + (f" WHERE {req_raw_expr} != '__MISSING_OBJ__'" if req_col else "")
+        + "), "
+        f"_case_lv AS ("
+        f"  SELECT *, "
+        f"  MAX(CASE WHEN st_b IN ('finished', 'in_progress') THEN seq_no ELSE 0 END) OVER (PARTITION BY obj_k) AS max_valid_seq "
+        f"  FROM _case_events"
+        f"), "
+        f"_case_agg_base AS ("
+        f"  SELECT obj_k, "
+        f"  ANY_VALUE(object_id_val) AS object_id, "
+        f"  ARG_MAX(proc_k, seq_no) AS process_name, "
+        f"  COUNT(*) AS step_count, "
+        f"  COUNT(DISTINCT NULLIF(step_k, '')) AS distinct_steps_count, "
+        f"  COUNT(*) FILTER (WHERE st_b = 'finished') AS finished_steps, "
+        f"  COUNT(*) FILTER (WHERE st_b = 'in_progress') AS in_progress_steps, "
+        f"  COUNT(*) FILTER (WHERE st_b IN ('finished', 'in_progress')) AS valid_steps_count, "
+        f"  COUNT(id_str) - COUNT(DISTINCT id_str) AS dup_id_extra_count, "
+        f"  COALESCE(SUM(wait_v), 0.0) AS total_wait, "
+        f"  AVG(wait_v) AS avg_wait, "
+        f"  MEDIAN(wait_v) AS median_wait, "
+        f"  QUANTILE_CONT(wait_v, 0.90) AS p90_wait, "
+        f"  MIN(wait_v) AS min_wait, "
+        f"  MAX(wait_v) AS max_wait, "
+        f"  MIN(ent_ts) AS first_entered_at, "
+        f"  MAX(COALESCE(ext_ts, ent_ts)) AS last_exited_at, "
+        f"  ARG_MAX(st_b, seq_no) AS last_raw_st, "
+        f"  ARG_MAX(id_num, seq_no) AS last_raw_id_num, "
+        f"  ARG_MAX(id_str, seq_no) AS last_raw_id_str, "
+        f"  ARG_MAX(step_k, seq_no) AS last_raw_step, "
+        f"  MAX(CASE WHEN seq_no = max_valid_seq THEN st_b ELSE NULL END) AS last_valid_st, "
+        f"  MAX(CASE WHEN seq_no = max_valid_seq THEN id_num ELSE NULL END) AS last_valid_id_num, "
+        f"  MAX(CASE WHEN seq_no = max_valid_seq THEN id_str ELSE NULL END) AS last_valid_id_str, "
+        f"  MAX(CASE WHEN seq_no = max_valid_seq THEN ent_ts ELSE NULL END) AS last_valid_ent_ts, "
+        f"  MAX(CASE WHEN seq_no = max_valid_seq THEN step_k ELSE NULL END) AS last_valid_step, "
+        f"  ARG_MAX(assg_v, seq_no) AS latest_assignee, "
+        f"  ARG_MAX(post_v, seq_no) AS latest_org_post, "
+        f"  ARG_MAX(off_v, seq_no) AS latest_office, "
+        f"  ARG_MAX(dep_v, seq_no) AS latest_deputy, "
+        f"  STRING_AGG(NULLIF(step_k, ''), ' ← ' ORDER BY seq_no) AS steps_trail "
+        f"  FROM _case_lv GROUP BY obj_k"
+        f"), "
+        f"_case_parallel_chk AS ("
+        f"  SELECT b.obj_k, "
+        f"  MAX(CASE WHEN e.st_b = 'in_progress' AND ("
+        f"    (e.id_num IS NOT DISTINCT FROM b.last_valid_id_num AND e.id_str IS NOT DISTINCT FROM b.last_valid_id_str) "
+        f"    OR (NOT e.has_ext AND b.last_valid_ent_ts IS NOT NULL AND e.ent_ts IS NOT NULL AND e.ent_ts >= b.last_valid_ent_ts)"
+        f"  ) THEN 1 ELSE 0 END) AS has_parallel_open "
+        f"  FROM _case_agg_base b INNER JOIN _case_events e ON b.obj_k = e.obj_k "
+        f"  GROUP BY b.obj_k"
+        f"), "
+        f"_case_summary AS ("
+        f"  SELECT b.*, "
+        f"  COALESCE(p.has_parallel_open, 0) AS has_parallel_open, "
+        f"  (b.last_raw_st = 'unknown' AND b.valid_steps_count > 0 AND (b.last_raw_id_num IS DISTINCT FROM b.last_valid_id_num OR b.last_raw_id_str IS DISTINCT FROM b.last_valid_id_str)) AS is_trailing_unknown, "
+        f"  CASE "
+        f"    WHEN b.valid_steps_count = 0 THEN 'unknown' "
+        f"    WHEN (b.last_raw_st = 'unknown' AND b.valid_steps_count > 0 AND (b.last_raw_id_num IS DISTINCT FROM b.last_valid_id_num OR b.last_raw_id_str IS DISTINCT FROM b.last_valid_id_str)) AND b.last_valid_st = 'in_progress' THEN 'in_progress' "
+        f"    WHEN (b.last_raw_st = 'unknown' AND b.valid_steps_count > 0 AND (b.last_raw_id_num IS DISTINCT FROM b.last_valid_id_num OR b.last_raw_id_str IS DISTINCT FROM b.last_valid_id_str)) THEN 'unknown' "
+        f"    WHEN b.last_valid_st = 'in_progress' THEN 'in_progress' "
+        f"    WHEN b.last_valid_st = 'finished' AND COALESCE(p.has_parallel_open, 0) = 1 THEN 'in_progress' "
+        f"    WHEN b.last_valid_st = 'finished'{term_cond_sql} THEN 'finished' "
+        f"    ELSE 'unknown' "
+        f"  END AS current_status_bucket, "
+        f"  CASE "
+        f"    WHEN b.valid_steps_count = 0 THEN '{CANONICAL_UNFINALIZED_FA}' "
+        f"    WHEN (b.last_raw_st = 'unknown' AND b.valid_steps_count > 0 AND (b.last_raw_id_num IS DISTINCT FROM b.last_valid_id_num OR b.last_raw_id_str IS DISTINCT FROM b.last_valid_id_str)) AND b.last_valid_st = 'in_progress' THEN '{CANONICAL_IN_PROGRESS_FA}' "
+        f"    WHEN (b.last_raw_st = 'unknown' AND b.valid_steps_count > 0 AND (b.last_raw_id_num IS DISTINCT FROM b.last_valid_id_num OR b.last_raw_id_str IS DISTINCT FROM b.last_valid_id_str)) THEN '{CANONICAL_UNFINALIZED_FA}' "
+        f"    WHEN b.last_valid_st = 'in_progress' THEN '{CANONICAL_IN_PROGRESS_FA}' "
+        f"    WHEN b.last_valid_st = 'finished' AND COALESCE(p.has_parallel_open, 0) = 1 THEN '{CANONICAL_IN_PROGRESS_FA}' "
+        f"    WHEN b.last_valid_st = 'finished'{term_cond_sql} THEN '{CANONICAL_FINISHED_FA}' "
+        f"    ELSE '{CANONICAL_UNFINALIZED_FA}' "
+        f"  END AS current_status, "
+        f"  COALESCE(NULLIF(b.last_valid_step, ''), b.last_raw_step) AS current_step "
+        f"  FROM _case_agg_base b LEFT JOIN _case_parallel_chk p ON b.obj_k = p.obj_k"
+        f")"
+    )
+    return cte_sql, params
 
 
 def validate_event_ordering(
@@ -938,14 +1387,14 @@ def validate_event_ordering(
             eff_mode = "id_asc"
             verified = True
             note = "ترتیب صعودی شناسه ردیف (id) با زمان ورود در کارتابل ۱۰۰٪ هم‌راستا است."
-        elif total > 0 and (valid_ent / total) >= 0.8:
+        elif cfg.get("order_strategy") == "timestamp_first" and total > 0 and (valid_ent / total) >= 0.8:
             eff_mode = "entered_at_then_id"
             verified = False
             note = f"{inv_cnt} مورد وارونگی بین ترتیب صعودی id و زمان ورود شناسایی شد؛ ترتیب براساس زمان ورود و سپس id اعمال شد."
         else:
             eff_mode = "id_asc"
             verified = False
-            note = f"{inv_cnt} مورد وارونگی بین id و زمان ورود مشاهده شد (پوشش زمان ورود کم است؛ ترتیب براساس id حفظ شد)."
+            note = f"ترتیب پیش‌فرض براساس id صعودی (با tie-breaker زمانی و وضعیت فعال) اعمال شد؛ {inv_cnt} مورد وارونگی id با زمان ورود برای بررسی کیفیت ثبت گردید."
     elif row_id_col:
         eff_mode = "id_asc"
         verified = False
@@ -1298,7 +1747,21 @@ def compute_event_object_trace_analytics(
     s_mult = unit_multiplier(standard_unit, display_unit)
     step_norm = sql_norm_col(step_col)
     obj_key = _partition_cols_sql(proc_col, req_col, active_process)
-    ord_sql = _order_by_sql(row_id_col, entered_col, exited_col, mode=ordering_report["effective_order_by"], col_types=ct, jalali_flags=jf)
+    status_bucket = sql_status_bucket_expr(
+        status_col,
+        custom_finished=cfg.get("finished_status_values"),
+        custom_in_progress=cfg.get("pending_status_values"),
+        strict_contract=strict_status_contract,
+    )
+    ord_sql = _order_by_sql(
+        row_id_col,
+        entered_col,
+        exited_col,
+        mode=ordering_report["effective_order_by"],
+        col_types=ct,
+        jalali_flags=jf,
+        status_bucket_expr=status_bucket,
+    )
 
     wait_num = (
         f"(CASE WHEN ({sql_numeric_expr(wait_col, ct.get(wait_col))}) >= 0 THEN ({sql_numeric_expr(wait_col, ct.get(wait_col))}) * {w_mult} ELSE NULL END)"
@@ -1310,14 +1773,23 @@ def compute_event_object_trace_analytics(
         if std_col
         else "NULL::DOUBLE"
     )
-    status_bucket = sql_status_bucket_expr(
-        status_col,
-        custom_finished=cfg.get("finished_status_values"),
-        custom_in_progress=cfg.get("pending_status_values"),
-        strict_contract=strict_status_contract,
-    )
     ent_ts = sql_timestamp_expr(entered_col, ct.get(entered_col), check_jalali=jf.get(entered_col, False)) if entered_col else "NULL::TIMESTAMPTZ"
     ext_ts = sql_timestamp_expr(exited_col, ct.get(exited_col), check_jalali=jf.get(exited_col, False)) if exited_col else "NULL::TIMESTAMPTZ"
+    id_num_expr = (
+        (f'CAST("{row_id_col}" AS DOUBLE)' if _is_native_num_type(ct.get(row_id_col)) else sql_numeric_expr(row_id_col, ct.get(row_id_col)))
+        if row_id_col
+        else "NULL::DOUBLE"
+    )
+    id_str_expr = (
+        f'NULLIF(TRIM(CAST("{row_id_col}" AS VARCHAR)), \'\')'
+        if row_id_col
+        else "NULL::VARCHAR"
+    )
+    has_ext_expr = (
+        (f'("{exited_col}" IS NOT NULL)' if _is_native_ts_type(ct.get(exited_col)) else f'(NULLIF(TRIM(CAST("{exited_col}" AS VARCHAR)), \'\') IS NOT NULL)')
+        if exited_col
+        else "FALSE"
+    )
 
     # Fast base event projection (avoid running window functions when not needed!)
     need_ord_ts = ordering_report["effective_order_by"] != "id"
@@ -1326,6 +1798,9 @@ def compute_event_object_trace_analytics(
         f"  SELECT "
         f"  {step_norm} AS step_k, "
         f"  {obj_key} AS obj_k, "
+        f"  {id_num_expr} AS id_num, "
+        f"  {id_str_expr} AS id_str, "
+        f"  {has_ext_expr} AS has_ext, "
         f"  {wait_num} AS wait_v, "
         f"  {std_num} AS std_v, "
         f"  {status_bucket} AS st_b, "
@@ -1348,6 +1823,9 @@ def compute_event_object_trace_analytics(
             f"  SELECT "
             f"  {step_norm} AS step_k, "
             f"  {obj_key} AS obj_k, "
+            f"  {id_num_expr} AS id_num, "
+            f"  {id_str_expr} AS id_str, "
+            f"  {has_ext_expr} AS has_ext, "
             f"  {wait_num} AS wait_v, "
             f"  {std_num} AS std_v, "
             f"  {status_bucket} AS st_b, "
@@ -1549,18 +2027,31 @@ def compute_event_object_trace_analytics(
         extra_obj_params: list[Any] = []
         if terminal_steps:
             t_ph = ", ".join(["?"] * len(terminal_steps))
-            term_cond_sql = f" AND latest_step IN ({t_ph})"
+            term_cond_sql = f" AND last_valid_step IN ({t_ph})"
             extra_obj_params.extend(terminal_steps)
         else:
             term_cond_sql = ""
 
         obj_sum_fast_cte = (
+            f"_obj_lv AS ("
+            f"  SELECT *, "
+            f"  MAX(CASE WHEN st_b IN ('finished', 'in_progress') THEN seq_no ELSE 0 END) OVER (PARTITION BY obj_k) AS max_valid_seq "
+            f"  FROM _lagged"
+            f"), "
             f"_obj_sum AS ("
             f"  SELECT obj_k, "
             f"  COUNT(*) AS ev_cnt, "
             f"  SUM(wait_v) AS total_wait, "
             f"  ARG_MAX(st_b, seq_no) AS latest_st, "
+            f"  ARG_MAX(id_num, seq_no) AS latest_id_num, "
+            f"  ARG_MAX(id_str, seq_no) AS latest_id_str, "
             f"  ARG_MAX(step_k, seq_no) AS latest_step, "
+            f"  MAX(CASE WHEN seq_no = max_valid_seq THEN st_b ELSE NULL END) AS last_valid_st, "
+            f"  MAX(CASE WHEN seq_no = max_valid_seq THEN id_num ELSE NULL END) AS last_valid_id_num, "
+            f"  MAX(CASE WHEN seq_no = max_valid_seq THEN id_str ELSE NULL END) AS last_valid_id_str, "
+            f"  MAX(CASE WHEN seq_no = max_valid_seq THEN ent_ts ELSE NULL END) AS last_valid_ent_ts, "
+            f"  MAX(CASE WHEN seq_no = max_valid_seq THEN step_k ELSE NULL END) AS last_valid_step, "
+            f"  COUNT(*) FILTER (WHERE st_b IN ('finished', 'in_progress')) AS valid_cnt, "
             f"  COUNT(*) FILTER (WHERE st_b = 'in_progress') AS active_cnt, "
             f"  COUNT(*) FILTER (WHERE st_b = 'unknown') AS unk_cnt, "
             f"  COUNT(*) FILTER (WHERE visit_no > 1) AS revisit_cnt, "
@@ -1570,14 +2061,30 @@ def compute_event_object_trace_analytics(
             f"  MAX(CASE WHEN wait_v IS NOT NULL AND std_v IS NOT NULL THEN 1 ELSE 0 END) AS has_std, "
             f"  MIN(ent_ts) AS first_ts, "
             f"  MAX(COALESCE(ext_ts, ent_ts)) AS last_ts "
-            f"  FROM _lagged GROUP BY obj_k"
+            f"  FROM _obj_lv GROUP BY obj_k"
+            f"), "
+            f"_obj_par AS ("
+            f"  SELECT s.obj_k, "
+            f"  MAX(CASE WHEN e.st_b = 'in_progress' AND ("
+            f"    (e.id_num IS NOT DISTINCT FROM s.last_valid_id_num AND e.id_str IS NOT DISTINCT FROM s.last_valid_id_str) "
+            f"    OR (NOT e.has_ext AND s.last_valid_ent_ts IS NOT NULL AND e.ent_ts IS NOT NULL AND e.ent_ts >= s.last_valid_ent_ts)"
+            f"  ) THEN 1 ELSE 0 END) AS has_parallel_open "
+            f"  FROM _obj_sum s INNER JOIN _lagged e ON s.obj_k = e.obj_k GROUP BY s.obj_k"
             f"), "
             f"_obj_cls AS ("
-            f"  SELECT *, "
-            f"  CASE WHEN active_cnt > 0 THEN 'in_progress' WHEN unk_cnt = 0 AND latest_st = 'finished'{term_cond_sql} THEN 'finished' ELSE 'unknown' END AS overall_st, "
-            f"  CASE WHEN active_cnt > 1 THEN 1 ELSE 0 END AS is_multi_active, "
-            f"  CASE WHEN first_ts IS NOT NULL AND last_ts IS NOT NULL AND last_ts >= first_ts THEN (EPOCH(last_ts) - EPOCH(first_ts)) / 3600.0 ELSE NULL END AS cal_cycle "
-            f"  FROM _obj_sum"
+            f"  SELECT s.*, COALESCE(p.has_parallel_open, 0) AS has_parallel_open, "
+            f"  CASE "
+            f"    WHEN s.valid_cnt = 0 THEN 'unknown' "
+            f"    WHEN (s.latest_st = 'unknown' AND (s.latest_id_num IS DISTINCT FROM s.last_valid_id_num OR s.latest_id_str IS DISTINCT FROM s.last_valid_id_str)) AND s.last_valid_st = 'in_progress' THEN 'in_progress' "
+            f"    WHEN (s.latest_st = 'unknown' AND (s.latest_id_num IS DISTINCT FROM s.last_valid_id_num OR s.latest_id_str IS DISTINCT FROM s.last_valid_id_str)) THEN 'unknown' "
+            f"    WHEN s.last_valid_st = 'in_progress' THEN 'in_progress' "
+            f"    WHEN s.last_valid_st = 'finished' AND COALESCE(p.has_parallel_open, 0) = 1 THEN 'in_progress' "
+            f"    WHEN s.last_valid_st = 'finished'{term_cond_sql} THEN 'finished' "
+            f"    ELSE 'unknown' "
+            f"  END AS overall_st, "
+            f"  CASE WHEN s.active_cnt > 1 THEN 1 ELSE 0 END AS is_multi_active, "
+            f"  CASE WHEN s.first_ts IS NOT NULL AND s.last_ts IS NOT NULL AND s.last_ts >= s.first_ts THEN (EPOCH(s.last_ts) - EPOCH(s.first_ts)) / 3600.0 ELSE NULL END AS cal_cycle "
+            f"  FROM _obj_sum s LEFT JOIN _obj_par p ON s.obj_k = p.obj_k"
             f")"
         )
         q_overall_obj = (
@@ -1604,33 +2111,65 @@ def compute_event_object_trace_analytics(
         )
         overall_obj_row = warehouse.execute_query(q_overall_obj, base_params + extra_obj_params, limit=1)["rows"][0]
 
-        # Path variants (uses STRING_AGG only once!)
+        # Path variants (canonical case status + STRING_AGG once)
         q_variants = (
-            f"WITH {base_ctes}, {ev_base_cte}, {trace_cte}, "
-            f"_obj_var AS ("
+            f"WITH {base_ctes}, {ev_base_ts_cte}, {trace_cte}, "
+            f"_obj_lv_v AS ("
+            f"  SELECT *, "
+            f"  MAX(CASE WHEN st_b IN ('finished', 'in_progress') THEN seq_no ELSE 0 END) OVER (PARTITION BY obj_k) AS max_valid_seq "
+            f"  FROM _lagged"
+            f"), "
+            f"_obj_var_base AS ("
             f"  SELECT obj_k, "
             f"  SUM(wait_v) AS total_wait, "
             f"  ARG_MAX(st_b, seq_no) AS latest_st, "
-            f"  COUNT(*) FILTER (WHERE st_b = 'in_progress') AS active_cnt, "
-            f"  COUNT(*) FILTER (WHERE st_b = 'unknown') AS unk_cnt, "
+            f"  ARG_MAX(id_num, seq_no) AS latest_id_num, "
+            f"  ARG_MAX(id_str, seq_no) AS latest_id_str, "
+            f"  MAX(CASE WHEN seq_no = max_valid_seq THEN st_b ELSE NULL END) AS last_valid_st, "
+            f"  MAX(CASE WHEN seq_no = max_valid_seq THEN id_num ELSE NULL END) AS last_valid_id_num, "
+            f"  MAX(CASE WHEN seq_no = max_valid_seq THEN id_str ELSE NULL END) AS last_valid_id_str, "
+            f"  MAX(CASE WHEN seq_no = max_valid_seq THEN ent_ts ELSE NULL END) AS last_valid_ent_ts, "
+            f"  MAX(CASE WHEN seq_no = max_valid_seq THEN step_k ELSE NULL END) AS last_valid_step, "
+            f"  COUNT(*) FILTER (WHERE st_b IN ('finished', 'in_progress')) AS valid_cnt, "
             f"  COUNT(*) FILTER (WHERE visit_no > 1) AS revisit_cnt, "
             f"  COUNT(*) FILTER (WHERE prev_step = step_k) AS self_loop_cnt, "
             f"  COUNT(*) FILTER (WHERE prev_step IS NOT NULL AND prev_step != step_k AND first_seen_seq < prev_first_seen_seq) AS backtrack_cnt, "
             f"  MAX(CASE WHEN wait_v IS NOT NULL AND std_v IS NOT NULL AND wait_v > std_v THEN 1 ELSE 0 END) AS any_breach, "
             f"  MAX(CASE WHEN wait_v IS NOT NULL AND std_v IS NOT NULL THEN 1 ELSE 0 END) AS has_std, "
             f"  STRING_AGG(step_k, ' -> ' ORDER BY seq_no) AS path_sig "
-            f"  FROM _lagged GROUP BY obj_k"
+            f"  FROM _obj_lv_v GROUP BY obj_k"
+            f"), "
+            f"_obj_var_par AS ("
+            f"  SELECT s.obj_k, "
+            f"  MAX(CASE WHEN e.st_b = 'in_progress' AND ("
+            f"    (e.id_num IS NOT DISTINCT FROM s.last_valid_id_num AND e.id_str IS NOT DISTINCT FROM s.last_valid_id_str) "
+            f"    OR (NOT e.has_ext AND s.last_valid_ent_ts IS NOT NULL AND e.ent_ts IS NOT NULL AND e.ent_ts >= s.last_valid_ent_ts)"
+            f"  ) THEN 1 ELSE 0 END) AS has_parallel_open "
+            f"  FROM _obj_var_base s INNER JOIN _lagged e ON s.obj_k = e.obj_k GROUP BY s.obj_k"
+            f"), "
+            f"_obj_var AS ("
+            f"  SELECT b.*, "
+            f"  CASE "
+            f"    WHEN b.valid_cnt = 0 THEN 'unknown' "
+            f"    WHEN (b.latest_st = 'unknown' AND (b.latest_id_num IS DISTINCT FROM b.last_valid_id_num OR b.latest_id_str IS DISTINCT FROM b.last_valid_id_str)) AND b.last_valid_st = 'in_progress' THEN 'in_progress' "
+            f"    WHEN (b.latest_st = 'unknown' AND (b.latest_id_num IS DISTINCT FROM b.last_valid_id_num OR b.latest_id_str IS DISTINCT FROM b.last_valid_id_str)) THEN 'unknown' "
+            f"    WHEN b.last_valid_st = 'in_progress' THEN 'in_progress' "
+            f"    WHEN b.last_valid_st = 'finished' AND COALESCE(p.has_parallel_open, 0) = 1 THEN 'in_progress' "
+            f"    WHEN b.last_valid_st = 'finished'{term_cond_sql} THEN 'finished' "
+            f"    ELSE 'unknown' "
+            f"  END AS overall_st "
+            f"  FROM _obj_var_base b LEFT JOIN _obj_var_par p ON b.obj_k = p.obj_k"
             f") "
             f"SELECT path_sig, COUNT(*) AS obj_cnt, "
             f"AVG(total_wait) AS avg_wait, MEDIAN(total_wait) AS median_wait, QUANTILE_CONT(total_wait, 0.90) AS p90_wait, "
-            f"COUNT(*) FILTER (WHERE active_cnt = 0 AND unk_cnt = 0 AND latest_st = 'finished') AS fin_cnt, "
+            f"COUNT(*) FILTER (WHERE overall_st = 'finished') AS fin_cnt, "
             f"COUNT(*) FILTER (WHERE revisit_cnt > 0 OR self_loop_cnt > 0 OR backtrack_cnt > 0) AS rework_cnt, "
             f"COUNT(*) FILTER (WHERE any_breach = 1) AS breach_cnt, "
             f"COUNT(*) FILTER (WHERE has_std = 1) AS std_cnt "
             f"FROM _obj_var GROUP BY path_sig ORDER BY obj_cnt DESC LIMIT 20"
         )
         tot_objs = max(1, int(overall_obj_row.get("object_count") or 0))
-        for vr in warehouse.execute_query(q_variants, base_params, limit=20)["rows"]:
+        for vr in warehouse.execute_query(q_variants, base_params + extra_obj_params, limit=20)["rows"]:
             oc = int(vr.get("obj_cnt") or 0)
             sc = int(vr.get("std_cnt") or 0)
             path_variants.append(
@@ -1649,29 +2188,9 @@ def compute_event_object_trace_analytics(
                 }
             )
 
-        # 3c) Gateway divergence / conditional branch comparison (no timestamp parsing needed!)
-        obj_sum_branch_cte = (
-            f"_obj_sum AS ("
-            f"  SELECT obj_k, "
-            f"  SUM(wait_v) AS total_wait, "
-            f"  ARG_MAX(st_b, seq_no) AS latest_st, "
-            f"  ARG_MAX(step_k, seq_no) AS latest_step, "
-            f"  COUNT(*) FILTER (WHERE st_b = 'in_progress') AS active_cnt, "
-            f"  COUNT(*) FILTER (WHERE st_b = 'unknown') AS unk_cnt, "
-            f"  COUNT(*) FILTER (WHERE visit_no > 1) AS revisit_cnt, "
-            f"  COUNT(*) FILTER (WHERE prev_step IS NOT NULL AND prev_step != step_k AND first_seen_seq < prev_first_seen_seq) AS backtrack_cnt, "
-            f"  MAX(CASE WHEN wait_v IS NOT NULL AND std_v IS NOT NULL AND wait_v > std_v THEN 1 ELSE 0 END) AS any_breach, "
-            f"  MAX(CASE WHEN wait_v IS NOT NULL AND std_v IS NOT NULL THEN 1 ELSE 0 END) AS has_std "
-            f"  FROM _lagged GROUP BY obj_k"
-            f"), "
-            f"_obj_cls AS ("
-            f"  SELECT *, "
-            f"  CASE WHEN active_cnt > 0 THEN 'in_progress' WHEN unk_cnt = 0 AND latest_st = 'finished'{term_cond_sql} THEN 'finished' ELSE 'unknown' END AS overall_st "
-            f"  FROM _obj_sum"
-            f")"
-        )
+        # 3c) Gateway divergence / conditional branch comparison using canonical case status
         q_branches = (
-            f"WITH {base_ctes}, {ev_base_cte}, {trace_cte}, {obj_sum_branch_cte}, "
+            f"WITH {base_ctes}, {ev_base_ts_cte}, {trace_cte}, {obj_sum_fast_cte}, "
             f"_div AS (SELECT prev_step FROM _lagged WHERE prev_step IS NOT NULL GROUP BY prev_step HAVING COUNT(DISTINCT step_k) >= 2), "
             f"_br AS ("
             f"  SELECT l.prev_step AS gateway_step, l.step_k AS branch_step, "

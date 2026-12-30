@@ -3,8 +3,8 @@ import "./globals.css";
 import { BiProvider } from "@/lib/context";
 
 export const metadata: Metadata = {
-  title: "NexusBI — Enterprise Intelligence Dashboard Platform",
-  description: "AI-Powered Enterprise BI, Dynamic Dashboard Builder, RBAC & Automated ETL Warehouse",
+  title: "مدیریت داشبوردهای سازمان — Enterprise Dashboard Management",
+  description: "مدیریت یکپارچه داشبوردهای سازمان، چارت سازمانی پویا، تحلیل فرآیندها، RBAC و انبار داده",
 };
 
 export const viewport: Viewport = {

@@ -12,6 +12,7 @@ from app.api.deps import enforce_scoped_rate_limit, get_client_ip, get_current_u
 from app.config import settings
 from app.core.audit import record_audit
 from app.core.permissions import permission_resolver
+from app.core.session_policy import get_effective_session_policy
 from app.core.security import (
     create_access_token,
     create_refresh_token,
@@ -483,9 +484,9 @@ def login(body: LoginRequest, request: Request, response: Response, db: Session 
         "is_super_admin": eff["is_super_admin"],
     }
 
-    idle_limit_minutes = int(getattr(settings, "SESSION_IDLE_TIMEOUT_MINUTES", 5) or 0)
-    idle_timeout_seconds = idle_limit_minutes * 60 if idle_limit_minutes > 0 else 0
-    warning_before_seconds = int(getattr(settings, "SESSION_WARNING_SECONDS", 60) or 60)
+    policy = get_effective_session_policy(db, user.organization_id)
+    idle_timeout_seconds = policy.idle_timeout_seconds
+    warning_before_seconds = policy.warning_before_seconds
 
     if _wants_bearer_tokens(request):
         return {
@@ -494,8 +495,11 @@ def login(body: LoginRequest, request: Request, response: Response, db: Session 
             "access_token": access_token,
             "refresh_token": refresh_token,
             "token_type": "bearer",
+            "idle_timeout_minutes": policy.idle_timeout_minutes,
             "idle_timeout_seconds": idle_timeout_seconds,
             "warning_before_seconds": warning_before_seconds,
+            "allow_session_extend": policy.allow_session_extend,
+            "policy_source": policy.source,
             "user": user_payload,
             "effective_permissions": eff,
         }
@@ -506,8 +510,11 @@ def login(body: LoginRequest, request: Request, response: Response, db: Session 
         "auth_mode": "cookie",
         "csrf_token": csrf_token,
         "token_type": "cookie",
+        "idle_timeout_minutes": policy.idle_timeout_minutes,
         "idle_timeout_seconds": idle_timeout_seconds,
         "warning_before_seconds": warning_before_seconds,
+        "allow_session_extend": policy.allow_session_extend,
+        "policy_source": policy.source,
         "user": user_payload,
         "effective_permissions": eff,
     }
@@ -574,7 +581,8 @@ def refresh_token(
             db.commit()
             raise HTTPException(status_code=401, detail="Refresh session expired")
 
-    idle_limit_minutes = int(getattr(settings, "SESSION_IDLE_TIMEOUT_MINUTES", 120) or 0)
+    policy = get_effective_session_policy(db, user.organization_id)
+    idle_limit_minutes = policy.idle_timeout_minutes
     last_act = sess.last_activity_at or sess.created_at
     if last_act and idle_limit_minutes > 0:
         last_act_utc = last_act if last_act.tzinfo else last_act.replace(tzinfo=timezone.utc)
@@ -652,9 +660,9 @@ def get_session_status(
         if jti
         else None
     )
-    idle_limit_minutes = int(getattr(settings, "SESSION_IDLE_TIMEOUT_MINUTES", 5) or 0)
-    idle_timeout_seconds = idle_limit_minutes * 60 if idle_limit_minutes > 0 else 0
-    warning_seconds = int(getattr(settings, "SESSION_WARNING_SECONDS", 60) or 60)
+    policy = get_effective_session_policy(db, user.organization_id)
+    idle_timeout_seconds = policy.idle_timeout_seconds
+    warning_seconds = policy.warning_before_seconds
 
     last_act = (sess.last_activity_at or sess.created_at) if sess else now
     last_act_utc = last_act if last_act.tzinfo else last_act.replace(tzinfo=timezone.utc)
@@ -687,6 +695,7 @@ def get_session_status(
         "auth_mode": getattr(request.state, "auth_mode", "cookie"),
         "last_activity_at": last_act_utc.isoformat(),
         "expires_at": sexp_utc.isoformat(),
+        "idle_timeout_minutes": policy.idle_timeout_minutes,
         "idle_timeout_seconds": idle_timeout_seconds,
         "idle_remaining_seconds": idle_remaining_seconds,
         "access_remaining_seconds": access_remaining_seconds,
@@ -696,6 +705,8 @@ def get_session_status(
         "warning_seconds": warning_seconds,
         "warning_threshold_seconds": warning_seconds,
         "warning_active": warning_active,
+        "allow_session_extend": policy.allow_session_extend,
+        "policy_source": policy.source,
         "server_time": now.isoformat(),
     }
 
@@ -709,6 +720,9 @@ def extend_session(
 ):
     ip = get_client_ip(request)
     now = datetime.now(timezone.utc)
+    policy = get_effective_session_policy(db, user.organization_id)
+    if not policy.allow_session_extend:
+        raise HTTPException(status_code=403, detail="Manual session extension is disabled by administrator policy")
     jti = getattr(request.state, "current_jti", None)
     auth_mode = getattr(request.state, "auth_mode", "cookie")
     if jti:
@@ -746,18 +760,21 @@ def extend_session(
     )
     db.commit()
 
-    idle_limit_minutes = int(getattr(settings, "SESSION_IDLE_TIMEOUT_MINUTES", 5) or 0)
-    idle_remaining_seconds = idle_limit_minutes * 60 if idle_limit_minutes > 0 else 86400
-    warning_seconds = int(getattr(settings, "SESSION_WARNING_SECONDS", 60) or 60)
+    idle_remaining_seconds = policy.idle_timeout_seconds if policy.idle_timeout_seconds > 0 else 86400
+    warning_seconds = policy.warning_before_seconds
     payload = {
         "extended": True,
         "expires_at": new_refresh_exp.isoformat(),
+        "idle_timeout_minutes": policy.idle_timeout_minutes,
+        "idle_timeout_seconds": policy.idle_timeout_seconds,
         "idle_remaining_seconds": idle_remaining_seconds,
         "remaining_seconds": idle_remaining_seconds,
         "access_remaining_seconds": settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
         "warning_seconds": warning_seconds,
         "warning_threshold_seconds": warning_seconds,
         "warning_active": False,
+        "allow_session_extend": policy.allow_session_extend,
+        "policy_source": policy.source,
     }
     if auth_mode == "bearer" or _wants_bearer_tokens(request):
         return {

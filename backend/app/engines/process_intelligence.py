@@ -1088,6 +1088,7 @@ def analyze_process_intelligence(
     ts_col = mapping.get("timestamp") if mapping.get("timestamp") in vis_set else None
     start_col = mapping.get("start_time") if mapping.get("start_time") in vis_set else None
     end_col = mapping.get("end_time") if mapping.get("end_time") in vis_set else None
+    row_id_col = mapping.get("row_id") if mapping.get("row_id") in vis_set else None
     sla_col = mapping.get("sla_hours") if mapping.get("sla_hours") in vis_set else None
     actor_col = mapping.get("actor") if mapping.get("actor") in vis_set else None
     dept_col = mapping.get("department") if mapping.get("department") in vis_set else None
@@ -1125,13 +1126,19 @@ def analyze_process_intelligence(
         else "FALSE"
     )
 
-    order_key = "COALESCE(eff_ts, TIMESTAMPTZ '9999-12-31 00:00:00Z'), __pi_seq_idx"
+    row_id_num_expr = _sql_num_expr(row_id_col, col_t_map.get(row_id_col)) if row_id_col else "CAST(NULL AS DOUBLE)"
+    row_id_str_expr = f'NULLIF(TRIM(CAST("{row_id_col}" AS VARCHAR)), \'\')' if row_id_col else "CAST(NULL AS VARCHAR)"
+    order_key = (
+        "row_id_num ASC NULLS LAST, row_id_str ASC NULLS LAST, COALESCE(eff_ts, TIMESTAMPTZ '9999-12-31 00:00:00Z'), __pi_seq_idx"
+        if row_id_col
+        else "COALESCE(eff_ts, TIMESTAMPTZ '9999-12-31 00:00:00Z'), __pi_seq_idx"
+    )
 
     # Build unified SQL CTE pipeline operating on 100% of rows in DuckDB (parse timestamps ONCE!)
     events_ctes = (
         f"{base_cte}, "
         f"_ev_ts AS ("
-        f"  SELECT __pi_seq_idx, {raw_cid_expr} AS raw_case_id, {cid_expr} AS cid, {act_expr} AS act, "
+        f"  SELECT __pi_seq_idx, {row_id_num_expr} AS row_id_num, {row_id_str_expr} AS row_id_str, {raw_cid_expr} AS raw_case_id, {cid_expr} AS cid, {act_expr} AS act, "
         f"  {ts_expr} AS ts_parsed, "
         + (f"  {st_expr} AS st_parsed, " if start_col else "")
         + f"  {en_expr} AS en_parsed, "
@@ -1141,7 +1148,7 @@ def analyze_process_intelligence(
         f"  FROM _p"
         f"), "
         f"_ev_raw AS ("
-        f"  SELECT __pi_seq_idx, raw_case_id, cid, act, "
+        f"  SELECT __pi_seq_idx, row_id_num, row_id_str, raw_case_id, cid, act, "
         + ("  COALESCE(ts_parsed, st_parsed, en_parsed) AS eff_ts, st_parsed AS start_dt, " if start_col else "  COALESCE(ts_parsed, en_parsed) AS eff_ts, ts_parsed AS start_dt, ")
         + f"  en_parsed AS end_dt, COALESCE(en_parsed, ts_parsed" + (", st_parsed" if start_col else "") + f") AS end_eff_ts, "
         f"  wait_explicit, sla_val, raw_actor, department, status_low, priority, rework_flag "
@@ -1773,6 +1780,7 @@ def list_or_get_case_details(
     col_t_map = {str(m.get("column_name")): str(m.get("column_type") or "") for m in cols_meta_pi if m.get("column_name")}
 
     ts_col = mapping.get("timestamp") if mapping.get("timestamp") in vis_set else (mapping.get("start_time") if mapping.get("start_time") in vis_set else None)
+    row_id_col = mapping.get("row_id") if mapping.get("row_id") in vis_set else None
     actor_col = mapping.get("actor") if mapping.get("actor") in vis_set else None
     dept_col = mapping.get("department") if mapping.get("department") in vis_set else None
     wait_col = mapping.get("wait_hours") if mapping.get("wait_hours") in vis_set else None
@@ -1786,7 +1794,9 @@ def list_or_get_case_details(
         if case_col in masked_set:
             return {"case_id": "***", "case_summary": None, "events": []}
         ts_sql = _sql_ts_expr(ts_col, col_t_map.get(ts_col)) if ts_col else "CAST(NULL AS TIMESTAMPTZ)"
-        sel_parts = [f'__pi_seq_idx', f'CAST("{act_col}" AS VARCHAR) AS activity', f'CAST({ts_sql} AS VARCHAR) AS ts_iso']
+        rid_num_sql = _sql_num_expr(row_id_col, col_t_map.get(row_id_col)) if row_id_col else "CAST(NULL AS DOUBLE)"
+        rid_str_sql = f'NULLIF(TRIM(CAST("{row_id_col}" AS VARCHAR)), \'\')' if row_id_col else "CAST(NULL AS VARCHAR)"
+        sel_parts = [f'__pi_seq_idx', f'{rid_num_sql} AS _rid_num', f'{rid_str_sql} AS _rid_str', f'CAST("{act_col}" AS VARCHAR) AS activity', f'CAST({ts_sql} AS VARCHAR) AS ts_iso']
         if ts_col:
             sel_parts.append(f'CAST("{ts_col}" AS VARCHAR) AS ts_raw')
         if actor_col:
@@ -1803,11 +1813,12 @@ def list_or_get_case_details(
             sel_parts.append(f'CAST("{rework_col}" AS VARCHAR) AS rework_raw')
 
         norm_case_col = _sql_norm_col(case_col)
+        ev_ord_sql = "_rid_num ASC NULLS LAST, _rid_str ASC NULLS LAST, ts_iso NULLS LAST, __pi_seq_idx" if row_id_col else "ts_iso NULLS LAST, __pi_seq_idx"
         ev_res = warehouse.execute_query(
             f"WITH {base_cte} "
             f"SELECT {', '.join(sel_parts)} FROM _p "
             f"WHERE LOWER({norm_case_col}) = ? "
-            f"ORDER BY ts_iso NULLS LAST, __pi_seq_idx LIMIT 500",
+            f"ORDER BY {ev_ord_sql} LIMIT 500",
             proc_params + [_norm_row_val(raw_cid)],
         )
         _, masked_evs = apply_cls_and_masking(ev_res["columns"], ev_res["rows"], sec_ctx)
@@ -1862,18 +1873,26 @@ def list_or_get_case_details(
     safe_limit = max(1, min(int(limit), 500))
     safe_offset = max(0, int(offset))
 
+    rid_num_c = _sql_num_expr(row_id_col, col_t_map.get(row_id_col)) if row_id_col else "CAST(NULL AS DOUBLE)"
+    rid_str_c = f'NULLIF(TRIM(CAST("{row_id_col}" AS VARCHAR)), \'\')' if row_id_col else "CAST(NULL AS VARCHAR)"
+    c_agg_ord = (
+        "_rid_num ASC NULLS LAST, _rid_str ASC NULLS LAST, COALESCE(eff_ts, TIMESTAMPTZ '9999-12-31 00:00:00Z'), __pi_seq_idx"
+        if row_id_col
+        else "COALESCE(eff_ts, TIMESTAMPTZ '9999-12-31 00:00:00Z'), __pi_seq_idx"
+    )
     case_cte = (
         f"{base_cte}, "
         f"_c_ev AS ("
         f"  SELECT {norm_case_col} AS case_id, "
         f"  {norm_act_col} AS act_norm, "
+        f"  {rid_num_c} AS _rid_num, {rid_str_c} AS _rid_str, "
         f"  {ts_sql} AS eff_ts, __pi_seq_idx, "
         f"  {wait_expr} AS wv, {rw_sql} AS rw_flag, {sla_br_sql} AS sla_br "
         f"  FROM _p WHERE {norm_case_col} != ''"
         f"), "
         f"_c_agg AS ("
         f"  SELECT case_id, COUNT(*) AS event_count, "
-        f"  STRING_AGG(act_norm, '|||' ORDER BY COALESCE(eff_ts, TIMESTAMPTZ '9999-12-31 00:00:00Z'), __pi_seq_idx) AS acts_joined, "
+        f"  STRING_AGG(act_norm, '|||' ORDER BY {c_agg_ord}) AS acts_joined, "
         f"  CASE WHEN (COUNT(*) > COUNT(DISTINCT act_norm) OR MAX(rw_flag) > 0) THEN TRUE ELSE FALSE END AS has_rework, "
         f"  CASE WHEN MAX(sla_br) > 0 THEN TRUE ELSE FALSE END AS sla_breached, "
         f"  ROUND(SUM(wv), 2) AS wait_hours "

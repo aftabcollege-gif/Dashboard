@@ -65,6 +65,8 @@ interface BiContextType {
   refreshThemes: () => Promise<void>;
   logout: () => Promise<void>;
   sessionRemainingSec: number | null;
+  sessionIdleMinutes: number;
+  sessionAllowExtend: boolean;
   sessionWarningActive: boolean;
   sessionExpiredReason: string | null;
   extendSession: () => Promise<void>;
@@ -85,6 +87,8 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
   const [preferences, setPreferences] = useState<UserWorkspacePreferences>(DEFAULT_PREFERENCES);
   const [toast, setToast] = useState<string | null>(null);
   const [sessionRemainingSec, setSessionRemainingSec] = useState<number | null>(null);
+  const [sessionIdleMinutes, setSessionIdleMinutes] = useState<number>(120);
+  const [sessionAllowExtend, setSessionAllowExtend] = useState<boolean>(true);
   const [sessionWarningThresholdSec, setSessionWarningThresholdSec] = useState<number>(300);
   const [sessionExpiredReason, setSessionExpiredReason] = useState<string | null>(null);
 
@@ -318,7 +322,10 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
       try {
         const st = await apiFetch<{
           remaining_seconds: number;
+          idle_timeout_minutes?: number;
           warning_threshold_seconds: number;
+          allow_session_extend?: boolean;
+          allow_extend?: boolean;
           expired?: boolean;
         }>("/auth/session-status", {
           headers: { "X-Session-Check": "passive" },
@@ -327,6 +334,14 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
         if (st.expired || st.remaining_seconds <= 0) {
           expireLocally();
           return;
+        }
+        if (st.idle_timeout_minutes) {
+          setSessionIdleMinutes(st.idle_timeout_minutes);
+        }
+        if (typeof st.allow_session_extend === "boolean") {
+          setSessionAllowExtend(st.allow_session_extend);
+        } else if (typeof st.allow_extend === "boolean") {
+          setSessionAllowExtend(st.allow_extend);
         }
         const thresh = st.warning_threshold_seconds || sessionThresholdRef.current;
         if (st.warning_threshold_seconds) {
@@ -412,6 +427,8 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
       refreshThemes,
       logout,
       sessionRemainingSec,
+      sessionIdleMinutes,
+      sessionAllowExtend,
       sessionWarningActive,
       sessionExpiredReason,
       extendSession,
@@ -435,6 +452,8 @@ export function BiProvider({ children }: { children: React.ReactNode }) {
       refreshThemes,
       logout,
       sessionRemainingSec,
+      sessionIdleMinutes,
+      sessionAllowExtend,
       sessionWarningActive,
       sessionExpiredReason,
       extendSession,

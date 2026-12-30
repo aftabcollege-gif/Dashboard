@@ -44,6 +44,7 @@ from app.engines.bottleneck_rules import load_active_bottleneck_rule
 from app.engines.drill_engine import resolve_drill_state
 from app.engines.export_engine import export_to_excel_bytes
 from app.engines.query_engine import build_visual_query_sql, execute_dataset_sql
+from app.engines.table_engine import execute_enterprise_table_query
 from app.engines.warehouse import warehouse
 from app.models.intelligence import BpmnLayoutConfig, ProcessDatasetMapping
 from app.models.process_bpm import ProcessDefinition, ProcessVersion
@@ -75,7 +76,7 @@ ALL_30_CHART_TYPES = {
     "line", "area", "stacked_area",
     "pie", "donut", "scatter", "bubble", "radar",
     "treemap", "sunburst", "heatmap", "waterfall", "funnel",
-    "gauge", "bullet", "kpi", "progress", "table", "pivot_table", "matrix",
+    "gauge", "bullet", "kpi", "progress", "table", "enterprise_table", "pivot_table", "matrix",
     "calendar_heatmap", "histogram", "boxplot", "candlestick",
     "geo_map", "sankey", "combo", "bpmn",
 }
@@ -153,9 +154,13 @@ class WidgetCreate(BaseModel):
     style: dict[str, Any] = {}
     visualization: dict[str, Any] = {"show_legend": True, "show_tooltip": True}
     interactions: dict[str, Any] = {"cross_filter": True}
+    visibility_rules: dict[str, Any] = {}
+    label_overrides: dict[str, Any] = {}
+    table_settings: dict[str, Any] = {}
     drill_hierarchy: list[dict[str, Any]] = []
     drill_rules: list[dict[str, Any]] = []
     drill_through_page_id: Optional[str] = None
+    root_analysis_unit: Optional[str] = None
 
 
 class WidgetUpdate(BaseModel):
@@ -167,12 +172,16 @@ class WidgetUpdate(BaseModel):
     visualization_json: Optional[dict[str, Any]] = None
     interactions_json: Optional[dict[str, Any]] = None
     advanced_json: Optional[dict[str, Any]] = None
+    visibility_rules_json: Optional[dict[str, Any]] = None
+    label_overrides_json: Optional[dict[str, Any]] = None
+    table_settings_json: Optional[dict[str, Any]] = None
     visual_spec_json: Optional[dict[str, Any]] = None
     sql_text: Optional[str] = None
     query_mode: Optional[str] = None
     drill_hierarchy: Optional[list[dict[str, Any]]] = None
     drill_rules: Optional[list[dict[str, Any]]] = None
     drill_through_page_id: Optional[str] = None
+    root_analysis_unit: Optional[str] = None
 
 
 class SwitchChartRequest(BaseModel):
@@ -205,14 +214,33 @@ class WidgetExecuteRequest(BaseModel):
     active_filters: list[dict[str, Any]] = []
     cross_filters: list[dict[str, Any]] = []
     drill_stack: list[dict[str, Any]] = []
+    composite_filter: Optional[dict[str, Any]] = None
+    analysis_unit: Optional[str] = None
+    table_params: Optional[dict[str, Any]] = None
     use_cache: bool = True
     bpmn_process_name: Optional[str] = None
     bpmn_field_overrides: Optional[dict[str, Any]] = None
 
 
+class WidgetTableRequest(BaseModel):
+    active_filters: list[dict[str, Any]] = []
+    cross_filters: list[dict[str, Any]] = []
+    drill_stack: list[dict[str, Any]] = []
+    composite_filter: Optional[dict[str, Any]] = None
+    analysis_unit: Optional[str] = None
+    page: int = 1
+    page_size: int = 50
+    sort_by: Optional[str] = None
+    sort_dir: str = "DESC"
+    search: Optional[str] = None
+    column_filters: Optional[dict[str, Any]] = None
+
+
 class WidgetDrillDetailsRequest(BaseModel):
     active_filters: list[dict[str, Any]] = []
     cross_filters: list[dict[str, Any]] = []
+    composite_filter: Optional[dict[str, Any]] = None
+    analysis_unit: Optional[str] = None
     breakdown_dimension: Optional[str] = None
     limit: int = 100
 
@@ -250,7 +278,9 @@ class BatchExecuteRequest(BaseModel):
     page_id: Optional[str] = None
     active_filters: list[dict[str, Any]] = []
     cross_filters: list[dict[str, Any]] = []
+    composite_filter: Optional[dict[str, Any]] = None
     drill_states: dict[str, list[dict[str, Any]]] = {}  # widget_id -> drill_stack
+    widget_analysis_units: dict[str, str] = {}
     use_cache: bool = True
     bpmn_process_map: dict[str, str] = {}
     bpmn_field_overrides_map: dict[str, dict[str, Any]] = {}
@@ -805,6 +835,9 @@ def _serialize_dashboard(db: Session, dash: Dashboard, user: User) -> dict[str, 
                 "visualization": cfg.visualization_json if cfg else {},
                 "interactions": cfg.interactions_json if cfg else {},
                 "advanced": cfg.advanced_json if cfg else {},
+                "visibility_rules": (cfg.visibility_rules_json if cfg else None) or {},
+                "label_overrides": (cfg.label_overrides_json if cfg else None) or {},
+                "table_settings": (cfg.table_settings_json if cfg else None) or {},
             },
             "query": {
                 "query_mode": wq.query_mode if wq else "visual",
@@ -816,6 +849,7 @@ def _serialize_dashboard(db: Session, dash: Dashboard, user: User) -> dict[str, 
                 "hierarchy": wdr.hierarchy_json if wdr else [],
                 "level_rules": wdr.level_rules_json if wdr else [],
                 "drill_through_page_id": wdr.drill_through_page_id if wdr else None,
+                "root_analysis_unit": wdr.root_analysis_unit if wdr else None,
             },
             "widget_filters": [
                 {
@@ -997,6 +1031,9 @@ def get_public_dashboard(embed_token: str, request: Request, db: Session = Depen
                 "style": cfg.style_json if cfg else {},
                 "visualization": cfg.visualization_json if cfg else {},
                 "interactions": cfg.interactions_json if cfg else {"cross_filter": True},
+                "visibility_rules": (cfg.visibility_rules_json if cfg else None) or {},
+                "label_overrides": (cfg.label_overrides_json if cfg else None) or {},
+                "table_settings": (cfg.table_settings_json if cfg else None) or {},
             },
             "query": {
                 "query_mode": wq.query_mode if wq else "visual",
@@ -1005,6 +1042,7 @@ def get_public_dashboard(embed_token: str, request: Request, db: Session = Depen
             "drill_rule": {
                 "hierarchy": wdr.hierarchy_json if wdr else [],
                 "level_rules": wdr.level_rules_json if wdr else [],
+                "root_analysis_unit": wdr.root_analysis_unit if wdr else None,
             },
             "data": data,
         })
@@ -1066,11 +1104,13 @@ def execute_public_dashboard_batch(
     w_ids = [w.id for w in widgets]
     wq_map = {q.widget_id: q for q in db.query(WidgetQuery).filter(WidgetQuery.widget_id.in_(w_ids)).all()} if w_ids else {}
     wdr_map = {d.widget_id: d for d in db.query(WidgetDrillRule).filter(WidgetDrillRule.widget_id.in_(w_ids)).all()} if w_ids else {}
+    wcfg_map = {c.widget_id: c for c in db.query(WidgetConfig).filter(WidgetConfig.widget_id.in_(w_ids)).all()} if w_ids else {}
     results: dict[str, Any] = {}
 
     for w in widgets:
         wq = wq_map.get(w.id)
         wdr = wdr_map.get(w.id)
+        wcfg = wcfg_map.get(w.id)
         target_ds_id = wq.dataset_id if wq and wq.dataset_id else w.dataset_id
         ds = (
             db.query(Dataset)
@@ -1079,37 +1119,28 @@ def execute_public_dashboard_batch(
             if target_ds_id
             else None
         )
-        hierarchy = (wdr.hierarchy_json if wdr else []) or []
-        level_rules = (wdr.level_rules_json if wdr else []) or []
+        visual_spec = dict(wq.visual_spec_json) if wq and isinstance(wq.visual_spec_json, dict) else {}
         d_stack = body.drill_states.get(w.id, [])
-        level = min(len(d_stack), len(hierarchy) - 1) if hierarchy else 0
-
-        eff_dim: Optional[str] = None
-        eff_chart = w.chart_type
-        if hierarchy and 0 <= level < len(hierarchy):
-            step = hierarchy[level]
-            eff_dim = step.get("field") if isinstance(step, dict) else str(step)
-        for lr in level_rules:
-            if isinstance(lr, dict) and int(lr.get("level", -1)) == level:
-                if lr.get("chart_type"):
-                    eff_chart = str(lr["chart_type"])
-                if lr.get("field"):
-                    eff_dim = str(lr["field"])
-
-        breadcrumbs = [{"level": 0, "label": "All", "field": None, "value": None}]
-        drill_filters: list[dict[str, Any]] = []
-        for idx, item in enumerate(d_stack[: max(0, len(hierarchy) - 1)]):
-            fn = item.get("field")
-            fv = item.get("value")
-            if fn and fv is not None:
-                drill_filters.append({"field_name": fn, "operator": "eq", "value": fv, "is_active": True})
-                breadcrumbs.append({"level": idx + 1, "label": f"{fn}: {fv}", "field": fn, "value": fv})
+        drill_info = resolve_drill_state(
+            db,
+            None,
+            w,
+            wdr,
+            d_stack,
+            widget_default_analysis_unit=visual_spec.get("analysis_unit"),
+            public_mode=True,
+        )
+        eff_dim = drill_info["effective_dimension"]
+        eff_chart = drill_info["effective_chart_type"]
+        eff_unit = (body.widget_analysis_units or {}).get(w.id) or drill_info["effective_analysis_unit"]
 
         eff_filters = list(body.active_filters or [])
         for cf in body.cross_filters or []:
             if cf.get("source_widget_id") != w.id:
                 eff_filters.append(cf)
-        eff_filters.extend(drill_filters)
+        eff_filters.extend(drill_info["drill_filters"])
+        if body.composite_filter:
+            visual_spec["composite_filter"] = body.composite_filter
 
         data: dict[str, Any] = {"columns": [], "rows": [], "row_count": 0, "execution_ms": 0.0}
         if ds and wq:
@@ -1121,11 +1152,10 @@ def execute_public_dashboard_batch(
                         db, dash_org_id, ds, wq.sql_text, eff_filters, named_params=wq.parameters_json or {}
                     )
                 elif eff_chart == "bpmn":
-                    wcfg = db.query(WidgetConfig).filter(WidgetConfig.widget_id == w.id).first()
                     data = execute_bpmn_widget_sql(
                         db,
                         ds,
-                        wq.visual_spec_json or {},
+                        visual_spec,
                         wcfg.visualization_json if wcfg else {},
                         eff_filters,
                         [],
@@ -1135,12 +1165,29 @@ def execute_public_dashboard_batch(
                         field_overrides=(body.bpmn_field_overrides_map or {}).get(w.id),
                         widget_id=w.id,
                     )
+                elif eff_chart == "table" and (
+                    drill_info["is_raw_level"]
+                    or not visual_spec.get("x_field")
+                    or visual_spec.get("aggregation") in (None, "", "RAW", "NONE")
+                    or (wcfg and (wcfg.table_settings_json or {}).get("mode") == "enterprise_table")
+                ):
+                    data = execute_enterprise_table_query(
+                        db,
+                        ds,
+                        public_mode=True,
+                        table_settings=(wcfg.table_settings_json if wcfg else None) or {},
+                        visual_spec=visual_spec,
+                        filters=eff_filters,
+                        composite_filter=body.composite_filter or visual_spec.get("composite_filter"),
+                        label_overrides=(wcfg.label_overrides_json if wcfg else None) or {},
+                        analysis_unit=eff_unit,
+                    )
                 else:
                     sec_bundle: dict[str, Any] = {}
                     sql, params, _ = build_visual_query_sql(
                         db,
                         ds,
-                        wq.visual_spec_json or {},
+                        visual_spec,
                         eff_filters,
                         [],
                         [],
@@ -1148,6 +1195,8 @@ def execute_public_dashboard_batch(
                         raw_mode=False,
                         public_mode=True,
                         security_bundle_out=sec_bundle,
+                        override_analysis_unit=eff_unit,
+                        override_case_id_field=drill_info.get("effective_case_id_field"),
                     )
                     raw_res = warehouse.execute_query(sql, params)
                     eff_ctx = sec_bundle.get("merged_sec_ctx") or build_public_data_security_context(db, dash_org_id, ds.id)
@@ -1157,6 +1206,7 @@ def execute_public_dashboard_batch(
                         "rows": vis_rows,
                         "row_count": len(vis_rows),
                         "execution_ms": raw_res["execution_ms"],
+                        "analysis_unit": eff_unit,
                     }
             except Exception:
                 data = {"columns": [], "rows": [], "error": "Widget query could not be executed"}
@@ -1165,10 +1215,12 @@ def execute_public_dashboard_batch(
             "widget_id": w.id,
             "effective_chart_type": eff_chart,
             "drill": {
-                "level": len(drill_filters),
-                "breadcrumbs": breadcrumbs,
-                "can_drill_down": bool(hierarchy and len(drill_filters) < len(hierarchy) - 1),
+                "level": drill_info["level"],
+                "breadcrumbs": drill_info["breadcrumbs"],
+                "can_drill_down": drill_info["can_drill_down"],
                 "effective_dimension": eff_dim,
+                "effective_analysis_unit": eff_unit,
+                "sync_filters": drill_info["sync_filters"],
             },
             **data,
         }
@@ -1570,15 +1622,19 @@ def create_widget(
     db.add(WidgetConfig(
         widget_id=w.id, style_json=body.style, visualization_json=body.visualization,
         interactions_json=body.interactions, advanced_json={},
+        visibility_rules_json=body.visibility_rules or {},
+        label_overrides_json=body.label_overrides or {},
+        table_settings_json=body.table_settings or {},
     ))
     db.add(WidgetQuery(
         widget_id=w.id, dataset_id=body.dataset_id, query_mode=body.query_mode,
         sql_text=body.sql_text, visual_spec_json=body.visual_spec,
     ))
-    if body.drill_hierarchy or body.drill_rules:
+    if body.drill_hierarchy or body.drill_rules or body.root_analysis_unit:
         db.add(WidgetDrillRule(
             widget_id=w.id, hierarchy_json=body.drill_hierarchy,
             level_rules_json=body.drill_rules, drill_through_page_id=body.drill_through_page_id,
+            root_analysis_unit=body.root_analysis_unit,
         ))
     if body.dataset_id:
         if not db.query(DataLineage).filter(
@@ -1629,6 +1685,12 @@ def update_widget(
             cfg.interactions_json = body.interactions_json
         if body.advanced_json is not None:
             cfg.advanced_json = body.advanced_json
+        if body.visibility_rules_json is not None:
+            cfg.visibility_rules_json = body.visibility_rules_json
+        if body.label_overrides_json is not None:
+            cfg.label_overrides_json = body.label_overrides_json
+        if body.table_settings_json is not None:
+            cfg.table_settings_json = body.table_settings_json
 
     wq = db.query(WidgetQuery).filter(WidgetQuery.widget_id == w.id).first()
     if wq:
@@ -1641,7 +1703,12 @@ def update_widget(
         if body.query_mode is not None:
             wq.query_mode = body.query_mode
 
-    if body.drill_hierarchy is not None or body.drill_rules is not None or body.drill_through_page_id is not None:
+    if (
+        body.drill_hierarchy is not None
+        or body.drill_rules is not None
+        or body.drill_through_page_id is not None
+        or body.root_analysis_unit is not None
+    ):
         wdr = db.query(WidgetDrillRule).filter(WidgetDrillRule.widget_id == w.id).first()
         if not wdr:
             wdr = WidgetDrillRule(widget_id=w.id)
@@ -1652,6 +1719,8 @@ def update_widget(
             wdr.level_rules_json = body.drill_rules
         if body.drill_through_page_id is not None:
             wdr.drill_through_page_id = body.drill_through_page_id
+        if body.root_analysis_unit is not None:
+            wdr.root_analysis_unit = body.root_analysis_unit or None
 
     cache_manager.invalidate_dashboard(dash.id)
     db.commit()
@@ -1691,11 +1760,16 @@ def duplicate_widget(widget_id: str, user: User = Depends(get_current_user), db:
     wq = db.query(WidgetQuery).filter(WidgetQuery.widget_id == w.id).first()
     wdr = db.query(WidgetDrillRule).filter(WidgetDrillRule.widget_id == w.id).first()
     if cfg:
-        db.add(WidgetConfig(widget_id=nw.id, style_json=cfg.style_json, visualization_json=cfg.visualization_json, interactions_json=cfg.interactions_json, advanced_json=cfg.advanced_json))
+        db.add(WidgetConfig(
+            widget_id=nw.id, style_json=cfg.style_json, visualization_json=cfg.visualization_json,
+            interactions_json=cfg.interactions_json, advanced_json=cfg.advanced_json,
+            visibility_rules_json=cfg.visibility_rules_json, label_overrides_json=cfg.label_overrides_json,
+            table_settings_json=cfg.table_settings_json,
+        ))
     if wq:
         db.add(WidgetQuery(widget_id=nw.id, dataset_id=wq.dataset_id, saved_query_id=wq.saved_query_id, query_mode=wq.query_mode, sql_text=wq.sql_text, visual_spec_json=wq.visual_spec_json, parameters_json=wq.parameters_json))
     if wdr:
-        db.add(WidgetDrillRule(widget_id=nw.id, hierarchy_json=wdr.hierarchy_json, level_rules_json=wdr.level_rules_json, drill_through_page_id=wdr.drill_through_page_id))
+        db.add(WidgetDrillRule(widget_id=nw.id, hierarchy_json=wdr.hierarchy_json, level_rules_json=wdr.level_rules_json, drill_through_page_id=wdr.drill_through_page_id, root_analysis_unit=wdr.root_analysis_unit))
     for wf in db.query(WidgetFilter).filter(WidgetFilter.widget_id == w.id).all():
         db.add(WidgetFilter(widget_id=nw.id, field_name=wf.field_name, filter_type=wf.filter_type, operator=wf.operator, value_json=wf.value_json, is_active=wf.is_active))
     db.commit()
@@ -1891,56 +1965,45 @@ def delete_widget_filter(wf_id: str, user: User = Depends(get_current_user), db:
 
 
 # ---------------- WIDGET DATA EXECUTION ----------------
-def _execute_single_widget(
+def _scope_composite_filter_for_widget(
+    node: Optional[dict[str, Any]],
+    df_meta: dict[str, DashboardFilter],
+    widget: Widget,
+) -> Optional[dict[str, Any]]:
+    if not node or not isinstance(node, dict):
+        return None
+    if node.get("is_active") is False or node.get("enabled") is False:
+        return None
+    ch_key = "children" if isinstance(node.get("children"), list) else ("conditions" if isinstance(node.get("conditions"), list) else None)
+    if ch_key:
+        scoped_children = []
+        for ch in node[ch_key]:
+            sc_ch = _scope_composite_filter_for_widget(ch, df_meta, widget)
+            if sc_ch is not None:
+                scoped_children.append(sc_ch)
+        if not scoped_children:
+            return None
+        return {**node, ch_key: scoped_children}
+    fid = node.get("filter_id")
+    meta = df_meta.get(fid) if fid else None
+    if meta:
+        if meta.scope == "dashboard" and meta.page_id and meta.page_id != widget.page_id:
+            return None
+        if meta.excluded_widget_ids and widget.id in meta.excluded_widget_ids:
+            return None
+        if meta.target_widget_ids and widget.id not in meta.target_widget_ids:
+            return None
+    return node
+
+
+def _build_effective_widget_filters(
     db: Session,
-    user: User,
     w: Widget,
     active_filters: list[dict[str, Any]],
     cross_filters: list[dict[str, Any]],
-    drill_stack: list[dict[str, Any]],
-    use_cache: bool,
-    ip_address: Optional[str] = None,
-    bpmn_process_name: Optional[str] = None,
-    bpmn_field_overrides: Optional[dict[str, Any]] = None,
-) -> dict[str, Any]:
-    parent_chain = [("dashboard", w.dashboard_id), ("dashboard_page", w.page_id)]
-    enforce_permission(db, user, "widget", w.id, "view", parent_chain=parent_chain, ip_address=ip_address)
-
-    wq = db.query(WidgetQuery).filter(WidgetQuery.widget_id == w.id).first()
-    wdr = db.query(WidgetDrillRule).filter(WidgetDrillRule.widget_id == w.id).first()
-    target_ds_id = wq.dataset_id if wq and wq.dataset_id else w.dataset_id
-    ds = (
-        db.query(Dataset)
-        .filter(Dataset.id == target_ds_id, Dataset.organization_id == user.organization_id)
-        .first()
-        if target_ds_id
-        else None
-    )
-    if ds:
-        ds_dec = permission_resolver.resolve(db, user, "dataset", ds.id, "view")
-        if not ds_dec.allowed and ds_dec.reason.startswith("explicit_deny"):
-            raise HTTPException(
-                status_code=403,
-                detail=f"Permission denied for dataset '{ds.name}' ({ds_dec.reason})",
-            )
-
-    try:
-        drill_info = resolve_drill_state(db, user, w, wdr, drill_stack)
-    except PermissionError as exc:
-        record_audit(
-            db, user.organization_id, "drill_down_denied", "drill_down", resource_id=w.id,
-            status="denied", user_id=user.id, username=user.username, ip_address=ip_address,
-            details={"reason": str(exc)}
-        )
-        raise HTTPException(status_code=403, detail=str(exc))
-
-    if drill_stack:
-        record_audit(
-            db, user.organization_id, "drill_down", "widget", resource_id=w.id,
-            status="success", user_id=user.id, username=user.username, ip_address=ip_address,
-            details={"level": drill_info["level"], "stack": drill_stack}
-        )
-
+    drill_filters: list[dict[str, Any]],
+    composite_filter: Optional[dict[str, Any]] = None,
+) -> tuple[list[dict[str, Any]], Optional[dict[str, Any]]]:
     dash_filters_db = db.query(DashboardFilter).filter(DashboardFilter.dashboard_id == w.dashboard_id).all()
     df_meta = {df.id: df for df in dash_filters_db}
 
@@ -1965,7 +2028,85 @@ def _execute_single_widget(
         val = wf.value_json.get("value") if isinstance(wf.value_json, dict) and "value" in wf.value_json else wf.value_json
         effective_filters.append({"field_name": wf.field_name, "operator": wf.operator, "value": val, "is_active": True})
 
-    effective_filters.extend(drill_info["drill_filters"])
+    effective_filters.extend(drill_filters)
+    scoped_comp = _scope_composite_filter_for_widget(composite_filter, df_meta, w)
+    return effective_filters, scoped_comp
+
+
+def _execute_single_widget(
+    db: Session,
+    user: User,
+    w: Widget,
+    active_filters: list[dict[str, Any]],
+    cross_filters: list[dict[str, Any]],
+    drill_stack: list[dict[str, Any]],
+    use_cache: bool,
+    ip_address: Optional[str] = None,
+    bpmn_process_name: Optional[str] = None,
+    bpmn_field_overrides: Optional[dict[str, Any]] = None,
+    composite_filter: Optional[dict[str, Any]] = None,
+    analysis_unit_override: Optional[str] = None,
+    table_params: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    parent_chain = [("dashboard", w.dashboard_id), ("dashboard_page", w.page_id)]
+    enforce_permission(db, user, "widget", w.id, "view", parent_chain=parent_chain, ip_address=ip_address)
+
+    wq = db.query(WidgetQuery).filter(WidgetQuery.widget_id == w.id).first()
+    wdr = db.query(WidgetDrillRule).filter(WidgetDrillRule.widget_id == w.id).first()
+    wcfg = db.query(WidgetConfig).filter(WidgetConfig.widget_id == w.id).first()
+    visual_spec_raw = dict(wq.visual_spec_json) if wq and isinstance(wq.visual_spec_json, dict) else {}
+
+    target_ds_id = wq.dataset_id if wq and wq.dataset_id else w.dataset_id
+    ds = (
+        db.query(Dataset)
+        .filter(Dataset.id == target_ds_id, Dataset.organization_id == user.organization_id)
+        .first()
+        if target_ds_id
+        else None
+    )
+    if ds:
+        ds_dec = permission_resolver.resolve(db, user, "dataset", ds.id, "view")
+        if not ds_dec.allowed and ds_dec.reason.startswith("explicit_deny"):
+            raise HTTPException(
+                status_code=403,
+                detail=f"Permission denied for dataset '{ds.name}' ({ds_dec.reason})",
+            )
+
+    try:
+        drill_info = resolve_drill_state(
+            db,
+            user,
+            w,
+            wdr,
+            drill_stack,
+            widget_default_analysis_unit=visual_spec_raw.get("analysis_unit"),
+        )
+    except PermissionError as exc:
+        record_audit(
+            db, user.organization_id, "drill_down_denied", "drill_down", resource_id=w.id,
+            status="denied", user_id=user.id, username=user.username, ip_address=ip_address,
+            details={"reason": str(exc)}
+        )
+        raise HTTPException(status_code=403, detail=str(exc))
+
+    if drill_stack:
+        record_audit(
+            db, user.organization_id, "drill_down", "widget", resource_id=w.id,
+            status="success", user_id=user.id, username=user.username, ip_address=ip_address,
+            details={"level": drill_info["level"], "stack": drill_stack}
+        )
+
+    effective_filters, scoped_comp = _build_effective_widget_filters(
+        db,
+        w,
+        active_filters,
+        cross_filters,
+        drill_info["drill_filters"],
+        composite_filter=composite_filter,
+    )
+    eff_unit = analysis_unit_override or drill_info.get("effective_analysis_unit") or "row"
+    tbl_settings = (wcfg.table_settings_json if wcfg else None) or {}
+    label_overrides = (wcfg.label_overrides_json if wcfg else None) or {}
 
     t0 = time.perf_counter()
     if wq and wq.query_mode == "sql" and wq.sql_text:
@@ -1978,23 +2119,35 @@ def _execute_single_widget(
         )
     elif ds:
         sec_ctx = build_data_security_context(db, user, ds.id)
-        visual_spec = dict(wq.visual_spec_json) if wq else {}
+        visual_spec = dict(visual_spec_raw)
+        if scoped_comp:
+            visual_spec["composite_filter"] = scoped_comp
         is_bpmn_chart = drill_info["effective_chart_type"] == "bpmn"
         is_bpmn_raw = is_bpmn_chart and not drill_info["is_raw_level"]
-        sec_bundle: dict[str, Any] = {}
-        sql, params, _ = build_visual_query_sql(
-            db, ds, visual_spec, effective_filters, sec_ctx.rls_where_clauses, sec_ctx.rls_params,
-            override_dimension=drill_info["effective_dimension"],
-            raw_mode=drill_info["is_raw_level"] or is_bpmn_chart,
-            user=user,
-            enforce_join_rbac=True,
-            security_bundle_out=sec_bundle,
+        is_enterprise_table = drill_info["effective_chart_type"] in ("table", "enterprise_table") and (
+            drill_info["is_raw_level"]
+            or not visual_spec.get("x_field")
+            or visual_spec.get("aggregation") in (None, "", "RAW", "NONE")
+            or tbl_settings.get("mode") == "enterprise_table"
         )
+        sec_bundle: dict[str, Any] = {}
+        sql = ""
+        params: list[Any] = []
+        if not is_enterprise_table:
+            sql, params, _ = build_visual_query_sql(
+                db, ds, visual_spec, effective_filters, sec_ctx.rls_where_clauses, sec_ctx.rls_params,
+                override_dimension=drill_info["effective_dimension"],
+                raw_mode=drill_info["is_raw_level"] or is_bpmn_chart,
+                user=user,
+                enforce_join_rbac=True,
+                security_bundle_out=sec_bundle,
+                override_analysis_unit=eff_unit,
+                override_case_id_field=drill_info.get("effective_case_id_field"),
+            )
         eff_ctx: DataSecurityContext = sec_bundle.get("merged_sec_ctx") or sec_ctx
         combined_sec_hash = sec_bundle.get("combined_context_hash") or sec_ctx.context_hash
         joined_versions = sec_bundle.get("joined_versions") or []
         perm_hash = permission_resolver.get_permission_context_hash(db, user) + ":" + combined_sec_hash
-        wcfg = db.query(WidgetConfig).filter(WidgetConfig.widget_id == w.id).first() if is_bpmn_raw else None
         bpmn_meta_tokens: dict[str, Any] = {}
         if is_bpmn_raw:
             b_rule = load_active_bottleneck_rule(
@@ -2051,12 +2204,17 @@ def _execute_single_widget(
         q_hash = cache_manager.hash_dict({
             "spec": visual_spec, "dim": drill_info["effective_dimension"],
             "raw": drill_info["is_raw_level"] or is_bpmn_chart, "chart": drill_info["effective_chart_type"],
+            "analysis_unit": eff_unit,
+            "is_ent_table": is_enterprise_table,
+            "table_settings": tbl_settings if is_enterprise_table else None,
+            "table_params": table_params if is_enterprise_table else None,
+            "label_overrides": label_overrides,
             "joined_versions": joined_versions,
             "bpmn_process_name": bpmn_process_name if is_bpmn_raw else None,
             "bpmn_field_overrides": bpmn_field_overrides if is_bpmn_raw else None,
             "bpmn_meta": bpmn_meta_tokens if is_bpmn_raw else None,
         })
-        f_hash = cache_manager.hash_dict(effective_filters)
+        f_hash = cache_manager.hash_dict({"flat": effective_filters, "comp": scoped_comp})
         cache_key = cache_manager.build_key(
             organization_id=user.organization_id, dataset_id=ds.id, data_version=ds.data_version,
             query_hash=q_hash, filter_hash=f_hash, permission_hash=perm_hash,
@@ -2081,6 +2239,27 @@ def _execute_single_widget(
                     field_overrides=bpmn_field_overrides,
                     widget_id=w.id,
                 )
+            elif is_enterprise_table:
+                tp = dict(table_params or {})
+                res = execute_enterprise_table_query(
+                    db,
+                    ds,
+                    user=user,
+                    table_settings=tbl_settings,
+                    visual_spec=visual_spec,
+                    filters=effective_filters,
+                    composite_filter=scoped_comp,
+                    label_overrides=label_overrides,
+                    analysis_unit=eff_unit,
+                    page=int(tp.get("page") or 1),
+                    page_size=int(tp.get("page_size") or tbl_settings.get("page_size") or visual_spec.get("limit") or 50),
+                    sort_by=tp.get("sort_by"),
+                    sort_dir=str(tp.get("sort_dir") or "DESC"),
+                    search=tp.get("search"),
+                    column_filters=tp.get("column_filters"),
+                )
+                res["cache_hit"] = False
+                res["data_version"] = ds.data_version
             else:
                 raw_res = warehouse.execute_query(sql, params)
                 vis_cols, masked_rows = apply_cls_and_masking(raw_res["columns"], raw_res["rows"], eff_ctx)
@@ -2092,6 +2271,7 @@ def _execute_single_widget(
                     "cache_hit": False,
                     "data_version": ds.data_version,
                     "generated_sql": sql,
+                    "analysis_unit": eff_unit,
                 }
             if use_cache:
                 cache_manager.set(
@@ -2121,6 +2301,8 @@ def _execute_single_widget(
             "breadcrumbs": drill_info["breadcrumbs"],
             "can_drill_down": drill_info["can_drill_down"],
             "effective_dimension": drill_info["effective_dimension"],
+            "effective_analysis_unit": eff_unit,
+            "sync_filters": drill_info["sync_filters"],
             "drill_through_page_id": drill_info["drill_through_page_id"],
         },
         "freshness": {
@@ -2157,6 +2339,9 @@ def get_widget_data(
             body.use_cache, ip_address=ip,
             bpmn_process_name=body.bpmn_process_name,
             bpmn_field_overrides=body.bpmn_field_overrides,
+            composite_filter=body.composite_filter,
+            analysis_unit_override=body.analysis_unit,
+            table_params=body.table_params,
         )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
@@ -2164,6 +2349,142 @@ def get_widget_data(
         raise HTTPException(status_code=504, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/widgets/{widget_id}/table")
+def query_widget_enterprise_table(
+    widget_id: str,
+    body: WidgetTableRequest,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    ip = get_client_ip(request)
+    enforce_scoped_rate_limit(
+        "widget_data",
+        ip=ip,
+        user_id=user.id,
+        org_id=user.organization_id,
+        ip_limit=settings.RATE_LIMIT_WIDGET_PER_MIN * 2,
+        user_limit=settings.RATE_LIMIT_WIDGET_PER_MIN,
+        org_limit=settings.RATE_LIMIT_WIDGET_PER_MIN * 5,
+    )
+    w, _ = get_widget_for_org(db, widget_id, user.organization_id)
+    parent_chain = [("dashboard", w.dashboard_id), ("dashboard_page", w.page_id)]
+    enforce_permission(db, user, "widget", w.id, "view", parent_chain=parent_chain, ip_address=ip)
+
+    wq = db.query(WidgetQuery).filter(WidgetQuery.widget_id == w.id).first()
+    wdr = db.query(WidgetDrillRule).filter(WidgetDrillRule.widget_id == w.id).first()
+    wcfg = db.query(WidgetConfig).filter(WidgetConfig.widget_id == w.id).first()
+    visual_spec = dict(wq.visual_spec_json) if wq and isinstance(wq.visual_spec_json, dict) else {}
+
+    target_ds_id = wq.dataset_id if wq and wq.dataset_id else w.dataset_id
+    ds = (
+        db.query(Dataset)
+        .filter(Dataset.id == target_ds_id, Dataset.organization_id == user.organization_id)
+        .first()
+        if target_ds_id
+        else None
+    )
+    if not ds:
+        raise HTTPException(status_code=400, detail="Widget has no underlying dataset for table view")
+
+    ds_dec = permission_resolver.resolve(db, user, "dataset", ds.id, "view")
+    if not ds_dec.allowed and ds_dec.reason.startswith("explicit_deny"):
+        raise HTTPException(status_code=403, detail=f"Permission denied for dataset '{ds.name}'")
+
+    try:
+        drill_info = resolve_drill_state(
+            db, user, w, wdr, body.drill_stack,
+            widget_default_analysis_unit=visual_spec.get("analysis_unit"),
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+    eff_filters, scoped_comp = _build_effective_widget_filters(
+        db, w, body.active_filters, body.cross_filters, drill_info["drill_filters"], composite_filter=body.composite_filter
+    )
+    eff_unit = body.analysis_unit or drill_info.get("effective_analysis_unit") or "row"
+    try:
+        return execute_enterprise_table_query(
+            db,
+            ds,
+            user=user,
+            table_settings=(wcfg.table_settings_json if wcfg else None) or {},
+            visual_spec=visual_spec,
+            filters=eff_filters,
+            composite_filter=scoped_comp,
+            label_overrides=(wcfg.label_overrides_json if wcfg else None) or {},
+            analysis_unit=eff_unit,
+            page=body.page,
+            page_size=body.page_size,
+            sort_by=body.sort_by,
+            sort_dir=body.sort_dir,
+            search=body.search,
+            column_filters=body.column_filters,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/public/{embed_token}/widgets/{widget_id}/table")
+def query_public_widget_enterprise_table(
+    embed_token: str,
+    widget_id: str,
+    body: WidgetTableRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    ip = get_client_ip(request)
+    enforce_scoped_rate_limit("public_batch", ip=ip, ip_limit=settings.RATE_LIMIT_PUBLIC_PER_MIN, window_seconds=60)
+    row = (
+        db.query(Dashboard, Workspace.organization_id)
+        .join(Workspace, Workspace.id == Dashboard.workspace_id)
+        .filter(Dashboard.embed_token == embed_token, Dashboard.is_public == True)
+        .first()
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Shared dashboard not found or not public")
+    dash, dash_org_id = row
+    w = db.query(Widget).filter(Widget.id == widget_id, Widget.dashboard_id == dash.id).first()
+    if not w:
+        raise HTTPException(status_code=404, detail="Widget not found")
+    wq = db.query(WidgetQuery).filter(WidgetQuery.widget_id == w.id).first()
+    wdr = db.query(WidgetDrillRule).filter(WidgetDrillRule.widget_id == w.id).first()
+    wcfg = db.query(WidgetConfig).filter(WidgetConfig.widget_id == w.id).first()
+    visual_spec = dict(wq.visual_spec_json) if wq and isinstance(wq.visual_spec_json, dict) else {}
+    target_ds_id = wq.dataset_id if wq and wq.dataset_id else w.dataset_id
+    ds = db.query(Dataset).filter(Dataset.id == target_ds_id, Dataset.organization_id == dash_org_id).first() if target_ds_id else None
+    if not ds:
+        raise HTTPException(status_code=400, detail="Widget has no underlying dataset")
+    if not _has_verified_public_override(db, dash_org_id, dash):
+        _assert_dataset_public_safe(db, dash_org_id, ds)
+    drill_info = resolve_drill_state(
+        db, None, w, wdr, body.drill_stack, widget_default_analysis_unit=visual_spec.get("analysis_unit"), public_mode=True
+    )
+    eff_filters, scoped_comp = _build_effective_widget_filters(
+        db, w, body.active_filters, body.cross_filters, drill_info["drill_filters"], composite_filter=body.composite_filter
+    )
+    eff_unit = body.analysis_unit or drill_info.get("effective_analysis_unit") or "row"
+    return execute_enterprise_table_query(
+        db,
+        ds,
+        public_mode=True,
+        table_settings=(wcfg.table_settings_json if wcfg else None) or {},
+        visual_spec=visual_spec,
+        filters=eff_filters,
+        composite_filter=scoped_comp,
+        label_overrides=(wcfg.label_overrides_json if wcfg else None) or {},
+        analysis_unit=eff_unit,
+        page=body.page,
+        page_size=body.page_size,
+        sort_by=body.sort_by,
+        sort_dir=body.sort_dir,
+        search=body.search,
+        column_filters=body.column_filters,
+    )
 
 
 @router.post("/widgets/{widget_id}/drill-details")
@@ -2229,8 +2550,13 @@ def get_widget_drill_details(
 
     sec_ctx = build_data_security_context(db, user, ds.id)
     visual_spec = dict(wq.visual_spec_json) if wq and isinstance(wq.visual_spec_json, dict) else {}
+    if body.composite_filter:
+        scoped_comp = _scope_composite_filter_for_widget(body.composite_filter, w.id, df_meta, w.page_id)
+        if scoped_comp:
+            visual_spec["composite_filter"] = scoped_comp
+    eff_unit = (body.analysis_unit or visual_spec.get("analysis_unit") or "row").strip().lower()
     row_limit = max(10, min(int(body.limit or 100), 200))
-    raw_spec = {**visual_spec, "limit": row_limit}
+    raw_spec = {**visual_spec, "limit": row_limit, "analysis_unit": eff_unit}
 
     # Determine breakdown dimension (requested > drill hierarchy > first non-metric string column)
     hierarchy = list(wdr.hierarchy_json or []) if wdr and isinstance(wdr.hierarchy_json, list) else []
@@ -2247,7 +2573,8 @@ def get_widget_drill_details(
         raw_bundle: dict[str, Any] = {}
         raw_sql, raw_params, _ = build_visual_query_sql(
             db, ds, raw_spec, effective_filters, sec_ctx.rls_where_clauses, sec_ctx.rls_params,
-            raw_mode=True, user=user, enforce_join_rbac=True, security_bundle_out=raw_bundle,
+            raw_mode=True, override_analysis_unit=eff_unit, user=user, enforce_join_rbac=True,
+            security_bundle_out=raw_bundle,
         )
         raw_eff_ctx: DataSecurityContext = raw_bundle.get("merged_sec_ctx") or sec_ctx
         raw_res = warehouse.execute_query(raw_sql, raw_params, limit=row_limit)
@@ -2261,8 +2588,8 @@ def get_widget_drill_details(
             bd_spec = {**visual_spec, "dimension": chosen_dim, "limit": 25}
             bd_sql, bd_params, _ = build_visual_query_sql(
                 db, ds, bd_spec, effective_filters, sec_ctx.rls_where_clauses, sec_ctx.rls_params,
-                override_dimension=chosen_dim, raw_mode=False, user=user, enforce_join_rbac=True,
-                security_bundle_out=bd_bundle,
+                override_dimension=chosen_dim, override_analysis_unit=eff_unit, raw_mode=False, user=user,
+                enforce_join_rbac=True, security_bundle_out=bd_bundle,
             )
             bd_eff_ctx: DataSecurityContext = bd_bundle.get("merged_sec_ctx") or sec_ctx
             bd_raw = warehouse.execute_query(bd_sql, bd_params, limit=25)
@@ -2797,6 +3124,8 @@ def execute_dashboard_batch(
                 body.use_cache, ip_address=get_client_ip(request),
                 bpmn_process_name=(body.bpmn_process_map or {}).get(w.id),
                 bpmn_field_overrides=(body.bpmn_field_overrides_map or {}).get(w.id),
+                composite_filter=body.composite_filter,
+                analysis_unit_override=(body.widget_analysis_units or {}).get(w.id),
             )
             results[w.id] = r
             if r.get("cache_hit"):

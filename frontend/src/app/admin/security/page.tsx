@@ -9,6 +9,7 @@ import {
   Edit3,
   Eye,
   Filter,
+  GitBranch,
   KeyRound,
   Lock,
   Plus,
@@ -23,6 +24,7 @@ import {
   X,
 } from "lucide-react";
 import AppShell from "@/components/layout/AppShell";
+import OrgChartManagerPanel from "@/components/admin/OrgChartManagerPanel";
 import PermissionGuard from "@/components/common/PermissionGuard";
 import { apiFetch } from "@/lib/api";
 import { useBi } from "@/lib/context";
@@ -79,7 +81,7 @@ export default function SecurityAdminPage() {
   const { user, locale, showToast } = useBi();
   const isFa = locale === "fa";
 
-  const [tab, setTab] = useState<"users" | "matrix" | "ad" | "rls" | "audit">("users");
+  const [tab, setTab] = useState<"users" | "matrix" | "org" | "ad" | "rls" | "audit">("users");
   const [loading, setLoading] = useState<boolean>(true);
   const [loadErrors, setLoadErrors] = useState<LoadErrorItem[]>([]);
   const [actionError, setActionError] = useState<string>("");
@@ -1102,6 +1104,7 @@ export default function SecurityAdminPage() {
           {[
             { id: "users", label: isFa ? `کاربران، نقش‌ها و گروه‌ها (${users.length})` : `Users, Roles & Groups (${users.length})`, icon: Users },
             { id: "matrix", label: isFa ? `ماتریس دسترسی‌ها و کاتالوگ (${catalog.length})` : `Permission Matrix (${catalog.length})`, icon: KeyRound },
+            { id: "org", label: isFa ? "چارت سازمانی پویا و نشست" : "Org Chart & Session", icon: GitBranch },
             { id: "rls", label: isFa ? `امنیت سطری و ستونی RLS/CLS (${policies.length})` : `RLS & Column Masking (${policies.length})`, icon: Lock },
             { id: "ad", label: isFa ? "همگام‌سازی Active Directory / LDAP" : "Active Directory / LDAP", icon: Server },
             { id: "audit", label: isFa ? `تاریخچه ممیزی تغییرات (${auditLogs.length})` : `Audit Trail (${auditLogs.length})`, icon: ClipboardList },
@@ -1992,7 +1995,7 @@ export default function SecurityAdminPage() {
                   <p className="opacity-75 mt-0.5">
                     {isFa
                       ? "کاربران دایرکتوری بدون ذخیره رمز عبور در سیستم، مستقیماً با نام کاربری و رمز ویندوزی خود وارد می‌شوند."
-                      : "Domain users authenticate directly against Active Directory; domain passwords are never stored in NexusBI."}
+                      : "Domain users authenticate directly against Active Directory; domain passwords are never stored in Org Dashboard Management."}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -2336,16 +2339,16 @@ export default function SecurityAdminPage() {
               )}
             </div>
 
-            {/* AD Group -> NexusBI Role Mapping */}
+            {/* AD Group -> System Role Mapping */}
             <div className="bi-card p-5 space-y-3">
               <div>
                 <h3 className="text-sm font-bold">
-                  {isFa ? "نگاشت گروه‌های Active Directory به نقش‌های دسترسی" : "Map Active Directory Groups to NexusBI Roles"}
+                  {isFa ? "نگاشت گروه‌های Active Directory به نقش‌های دسترسی" : "Map Active Directory Groups to System Roles"}
                 </h3>
                 <p className="opacity-75 mt-0.5">
                   {isFa
                     ? "پس از همگام‌سازی، برای هر گروه AD مشخص کنید اعضای آن چه نقشی (مثلاً مدیر سیستم، طراح داشبورد، تحلیلگر داده یا بیننده گزارش) داشته باشند."
-                    : "After syncing AD groups, assign one or more NexusBI roles to each group. Every member inherits those permissions automatically."}
+                    : "After syncing AD groups, assign one or more system roles to each group. Every member inherits those permissions automatically."}
                 </p>
               </div>
               {groups.filter((g) => g.source === "active_directory").length === 0 ? (
@@ -2584,6 +2587,11 @@ export default function SecurityAdminPage() {
               </div>
             )}
           </div>
+        )}
+
+        {/* TAB: DYNAMIC ORG CHART & SESSION POLICY */}
+        {tab === "org" && (
+          <OrgChartManagerPanel users={users} datasets={datasets} />
         )}
 
         {/* MODAL: Edit User */}

@@ -11,6 +11,7 @@ from app.core.audit import record_audit
 from app.core.permissions import PermissionDecision, permission_resolver
 from app.core.rate_limit import rate_limiter
 from app.core.security import decode_token
+from app.core.session_policy import get_effective_session_policy
 from app.database import get_db
 from app.models.identity import User, UserSession
 
@@ -187,7 +188,8 @@ def get_current_user(
         if sexp < now:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session has expired")
 
-    idle_limit_minutes = int(getattr(settings, "SESSION_IDLE_TIMEOUT_MINUTES", 120) or 0)
+    policy = get_effective_session_policy(db, user.organization_id)
+    idle_limit_minutes = policy.idle_timeout_minutes
     last_act = sess.last_activity_at or sess.created_at
     last_act_utc = (
         (last_act if last_act.tzinfo else last_act.replace(tzinfo=timezone.utc))
@@ -200,7 +202,8 @@ def get_current_user(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session expired due to inactivity")
 
     is_passive = (request.headers.get("x-session-check") or "").strip().lower() == "passive"
-    if not is_passive and (sess.last_activity_at is None or (now - last_act_utc).total_seconds() >= 30):
+    touch_interval = min(30, max(5, policy.idle_timeout_seconds // 6))
+    if not is_passive and (sess.last_activity_at is None or (now - last_act_utc).total_seconds() >= touch_interval):
         sess.last_activity_at = now
         try:
             db.commit()

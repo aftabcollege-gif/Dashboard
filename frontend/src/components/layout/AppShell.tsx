@@ -36,6 +36,7 @@ import {
   X,
 } from "lucide-react";
 import { apiFetch, setStoredToken } from "@/lib/api";
+import BrandIcon from "@/components/common/BrandIcon";
 import ErrorBoundary from "@/components/common/ErrorBoundary";
 import { isDemoPreviewMode } from "@/lib/demoStore";
 import { useBi } from "@/lib/context";
@@ -311,10 +312,10 @@ function LoginScreen() {
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-3 min-w-0">
             <div
-              className="w-10 h-10 rounded-xl flex items-center justify-center text-white font-bold shrink-0"
-              style={{ background: "var(--bi-primary)" }}
+              className="w-10 h-10 rounded-xl flex items-center justify-center text-white font-bold shrink-0 shadow-sm"
+              style={{ background: "linear-gradient(135deg, var(--bi-primary), var(--bi-secondary, #0ea5e9))" }}
             >
-              <BarChart3 className="w-5 h-5" />
+              <BrandIcon className="w-5 h-5" />
             </div>
             <div className="min-w-0">
               <h1 className="text-base sm:text-lg font-bold truncate">{t("brand")}</h1>
@@ -503,6 +504,8 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     preferences,
     updatePreferences,
     sessionRemainingSec,
+    sessionIdleMinutes,
+    sessionAllowExtend,
     sessionWarningActive,
     extendSession,
   } = useBi();
@@ -638,12 +641,12 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
       >
         <div>
           <div className="h-14 px-4 flex items-center justify-between border-b" style={{ borderColor: "var(--bi-border)" }}>
-            <Link href="/" className="flex items-center gap-2.5 font-bold text-sm">
+            <Link href="/" className="flex items-center gap-2.5 font-bold text-xs sm:text-sm min-w-0">
               <div
-                className="w-8 h-8 rounded-lg flex items-center justify-center text-white"
-                style={{ background: "var(--bi-primary)" }}
+                className="w-8 h-8 rounded-lg flex items-center justify-center text-white shrink-0 shadow-xs"
+                style={{ background: "linear-gradient(135deg, var(--bi-primary), var(--bi-secondary, #0ea5e9))" }}
               >
-                <BarChart3 className="w-4 h-4" />
+                <BrandIcon className="w-4 h-4" />
               </div>
               <span className="truncate">{t("brand")}</span>
             </Link>
@@ -762,6 +765,14 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
               <LogOut className="w-3.5 h-3.5" />
             </button>
           </div>
+          <div className="flex items-center justify-between px-2 py-0.5 rounded text-[10px]" style={{ color: "var(--bi-muted)" }}>
+            <span>{locale === "fa" ? "مهلت عدم فعالیت نشست" : "Idle Session Policy"}</span>
+            <span className="font-mono font-semibold">
+              {sessionRemainingSec !== null
+                ? `${Math.ceil(sessionRemainingSec / 60)}m`
+                : `${sessionIdleMinutes}m`}
+            </span>
+          </div>
           <Link
             href="/settings#about"
             className="flex items-center justify-between px-2 py-1 rounded text-[10px] opacity-75 hover:opacity-100 transition"
@@ -862,14 +873,16 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
               >
                 {locale === "fa" ? "خروج" : "Sign Out"}
               </button>
-              <button
-                type="button"
-                onClick={extendSession}
-                className="px-4 py-2 rounded-lg text-xs font-semibold text-white hover:opacity-90"
-                style={{ background: "var(--bi-primary)" }}
-              >
-                {locale === "fa" ? "تمدید نشست" : "Stay Signed In"}
-              </button>
+              {sessionAllowExtend && (
+                <button
+                  type="button"
+                  onClick={extendSession}
+                  className="px-4 py-2 rounded-lg text-xs font-semibold text-white hover:opacity-90"
+                  style={{ background: "var(--bi-primary)" }}
+                >
+                  {locale === "fa" ? "تمدید نشست" : "Stay Signed In"}
+                </button>
+              )}
             </div>
           </div>
         </div>

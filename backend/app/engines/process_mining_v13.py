@@ -958,7 +958,17 @@ def run_process_mining_v13(
                 if end_ts_col and end_ts_col in vis_set
                 else ts_sel
             )
-            order_key = "COALESCE(ts, TIMESTAMPTZ '9999-12-31 00:00:00Z'), __v13_seq_idx"
+            row_id_col = col_map.get("row_id") if col_map.get("row_id") in vis_set else None
+            row_id_sel = (
+                f"{sql_numeric_expr(row_id_col, col_t_map.get(row_id_col))} AS __v13_row_id"
+                if row_id_col
+                else "CAST(NULL AS DOUBLE) AS __v13_row_id"
+            )
+            order_key = (
+                "COALESCE(__v13_row_id, 999999999999.0), COALESCE(ts, TIMESTAMPTZ '9999-12-31 00:00:00Z'), __v13_seq_idx"
+                if row_id_col
+                else "COALESCE(ts, TIMESTAMPTZ '9999-12-31 00:00:00Z'), __v13_seq_idx"
+            )
 
             # Build deterministic SQL mapping from normalized step name -> stable_step_id
             sid_case_parts: list[str] = []
@@ -997,7 +1007,7 @@ def run_process_mining_v13(
                 f"{base_cte}, "
                 f"_v13_ev AS ("
                 f"  SELECT {cid_sel} AS cid, {sname_sel} AS sname, {ts_sel} AS ts, {end_sel} AS end_ts, "
-                f"  {actor_sel} AS actor, __v13_seq_idx, {sid_sql} AS sid "
+                f"  {actor_sel} AS actor, {row_id_sel}, __v13_seq_idx, {sid_sql} AS sid "
                 f"  FROM _proc_base WHERE {cid_sel} <> ''"
                 f"), "
                 f"_v13_win AS ("

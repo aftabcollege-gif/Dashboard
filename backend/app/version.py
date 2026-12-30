@@ -1,13 +1,30 @@
-"""Centralized Semantic Versioning & Release Continuity Metadata for NexusBI Enterprise."""
+"""Centralized Semantic Versioning & Release Continuity Metadata for مدیریت داشبوردهای سازمان."""
 
-APP_NAME = "Enterprise Intelligence BI Platform"
-APP_VERSION = "1.5.0"
-PREVIOUS_VERSION = "1.4.0"
-API_VERSION = "1.5.0"
+APP_NAME = "مدیریت داشبوردهای سازمان"
+APP_VERSION = "2.0.0"
+PREVIOUS_VERSION = "1.5.0"
+API_VERSION = "2.0.0"
 RELEASE_DATE = "2026-11-16"
-SCHEMA_HEAD_TARGET = "0010_session_idle_and_error_logs"
+SCHEMA_HEAD_TARGET = "0013_enterprise_v2_comprehensive"
 
 RELEASE_NOTES = [
+    {
+        "version": "2.0.0",
+        "date": "2026-11-16",
+        "title_fa": "ارتقای جامع نسخه ۲.۰: چارت سازمانی پویا و RLS سلسله‌مراتبی اجباری، نشست ۱۲۰ دقیقه‌ای قابل تنظیم، جدول سازمانی، فیلتر ترکیبی AND/OR، دریل‌داون واحد تحلیل و بازطراحی هویت «مدیریت داشبوردهای سازمان»",
+        "title_en": "Enterprise v2.0 Upgrade: Dynamic Org-Chart & Mandatory Hierarchical RLS, Configurable 120-Min Session Policy, Enterprise Table Engine, Nested AND/OR Composite Filters, Row/Case Drill Grain, Label Overrides, Conditional Visibility & Org Rebrand",
+        "breaking_changes": [],
+        "migrations": ["0013_enterprise_v2_comprehensive (additive; preserves all existing v1.0–v1.5 data)"],
+        "upgrade_notes_fa": "ارتقای کاملاً افزایشی و غیرمخرب از نسخه ۱.۵.۰؛ جداول چارت سازمانی پویا، سیاست امنیتی سازمان و ستون‌های پیکربندی ویجت بدون تغییر در داده‌های قبلی اضافه می‌شوند.",
+        "rollback_notes_fa": "بازگشت امن با اجرای `alembic downgrade 0012_performance_evaluation_module` بدون دست‌زدن به داده‌های قبلی.",
+        "highlights_fa": [
+            "ساختار چارت سازمانی پویا از منبع داده/کوئری SQL با کشف خودکار ستون‌ها، تشخیص حلقه و درخت تعاملی + اعمال اجباری و Fail-Closed محدوده زیرمجموعه (Subtree/Self-Only) در Pre-SQL",
+            "مدیریت متمرکز مهلت عدم فعالیت نشست با پیش‌فرض ۱۲۰ دقیقه، آستانه هشدار، و مجوز تمدید قابل تنظیم توسط مدیر سامانه",
+            "قرارداد معنایی یکپارچه («خاتمه یافته» / «درگردش») و ترتیب رویداد `row_id` در BPMN، هوش فرآیندی و ارزیابی عملکرد",
+            "جدول داده سازمانی با صفحه‌بندی، مرتب‌سازی، جستجو و جمع/میانگین کل در DuckDB + بهینه‌سازی ZoneMap برای دیتاست‌های حجیم (۲۵٬۰۰۰+ ردیف)",
+            "فیلتر ترکیبی تو در تو (AND/OR)، تغییر واحد تحلیل در هر سطح Drill-down (سطر / پرونده) با همگام‌سازی خودکار بین‌ویجتی، نمایش شرطی با بازچیدمان هوشمند شبکه، ویرایشگر برچسب‌ها در نمودار و خروجی‌ها و هویت بصری «مدیریت داشبوردهای سازمان»",
+        ],
+    },
     {
         "version": "1.5.0",
         "date": "2026-11-16",

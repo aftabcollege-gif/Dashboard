@@ -137,11 +137,44 @@ def build_data_security_context(
             if is_safe_column_ident(col):
                 masked_cols[col] = strategy
 
+    # Mandatory Organizational Chart Scope Enforcement (Part 4 - Unbypassable Backend RLS)
+    try:
+        from app.engines.org_chart_engine import build_org_scope_sql_for_dataset
+        from app.engines.warehouse import warehouse as _wh
+        from app.models.data import Dataset as _Ds
+
+        cols_info: list[dict[str, Any]] = []
+        if dataset_id:
+            ds_obj = db.query(_Ds).filter(_Ds.id == dataset_id, _Ds.organization_id == user.organization_id).first()
+            if ds_obj and ds_obj.warehouse_table:
+                try:
+                    cols_info = _wh.describe_table(ds_obj.warehouse_table)
+                except Exception:
+                    cols_info = []
+        org_clauses, org_params, org_scope = build_org_scope_sql_for_dataset(db, user, dataset_id, cols_info)
+        if org_clauses:
+            rls_clauses.extend(org_clauses)
+            rls_params.extend(org_params)
+        org_scope_hash = org_scope.scope_hash
+    except Exception:
+        # Fail closed if active org chart enforcement exists and scope resolution errored
+        try:
+            from sqlalchemy import inspect as _sa_inspect
+            from app.models.org_chart import OrgChartUnit as _OCU
+            if db.bind is not None and _sa_inspect(db.bind).has_table("org_chart_units"):
+                has_units = db.query(_OCU.id).filter(_OCU.organization_id == user.organization_id, _OCU.is_active == True).first()
+                if has_units is not None and not is_super_admin:
+                    rls_clauses.append("1 = 0")
+        except Exception:
+            pass
+        org_scope_hash = "err"
+
     ctx_payload = {
         "rls": rls_clauses,
         "params": rls_params,
         "hidden": sorted(hidden_cols),
         "masked": masked_cols,
+        "org_scope": org_scope_hash,
     }
     ctx_hash = hashlib.sha256(json.dumps(ctx_payload, sort_keys=True, default=str).encode()).hexdigest()[:16]
     return DataSecurityContext(
@@ -198,6 +231,17 @@ def build_public_data_security_context(
                     rls_clauses.append(compiled[0])
                     rls_params.extend(compiled[1])
 
+    if dataset_id:
+        try:
+            from app.engines.org_chart_engine import dataset_requires_org_rls
+            from app.models.data import Dataset
+
+            ds_obj = db.query(Dataset).filter(Dataset.id == dataset_id).first()
+            if ds_obj and dataset_requires_org_rls(db, organization_id, ds_obj):
+                rls_clauses.append("1 = 0")
+        except Exception:
+            rls_clauses.append("1 = 0")
+
     ctx_payload = {
         "public": True,
         "rls": rls_clauses,
@@ -252,6 +296,14 @@ def inspect_dataset_public_safety(db: Session, organization_id: str, dataset) ->
                     False,
                     f"Dataset '{dataset.name}' has active {pol.policy_type.upper()} security policy '{pol.name}'",
                 )
+
+        from app.engines.org_chart_engine import dataset_requires_org_rls
+
+        if dataset_requires_org_rls(db, organization_id, dataset):
+            return (
+                False,
+                f"Dataset '{dataset.name}' is governed by active organizational chart RLS",
+            )
 
         return True, "public_safe"
     except Exception as exc:

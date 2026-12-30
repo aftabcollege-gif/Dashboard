@@ -7,9 +7,10 @@ def test_version_consistency_across_repo(client):
     res = client.get("/api/v1/about")
     assert res.status_code == 200
     data = res.json()
-    assert data["version"] == APP_VERSION == "1.5.0"
-    assert data["previous_version"] == "1.4.0"
-    assert len(data["release_notes"]) >= 6
+    assert data["version"] == APP_VERSION == "2.0.0"
+    assert data["previous_version"] == "1.5.0"
+    assert data["schema_target"] == "0013_enterprise_v2_comprehensive"
+    assert len(data["release_notes"]) >= 7
 
     h = client.get("/api/v1/health")
     assert h.status_code == 200

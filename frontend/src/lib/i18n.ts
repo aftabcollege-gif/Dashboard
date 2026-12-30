@@ -2,8 +2,8 @@ export type Locale = "en" | "fa";
 
 export const TRANSLATIONS: Record<Locale, Record<string, string>> = {
   en: {
-    brand: "NexusBI Enterprise",
-    tagline: "AI-Powered Intelligence Platform",
+    brand: "Organization Dashboards",
+    tagline: "Enterprise Dashboard Management & Analytics",
     home: "Home",
     dashboards: "Dashboards",
     descriptiveBuilder: "Descriptive Builder",
@@ -56,7 +56,7 @@ export const TRANSLATIONS: Record<Locale, Record<string, string>> = {
     signIn: "Sign In",
     welcome: "Enterprise Intelligence Control Center",
     initialSetupTitle: "Initial Administrator Setup",
-    initialSetupSubtitle: "Create your local Super Administrator account to secure this NexusBI installation.",
+    initialSetupSubtitle: "Create your local Super Administrator account to secure this Organization Dashboards installation.",
     createAdminBtn: "Create Administrator & Launch",
     includeSampleLabel: "Load sample enterprise dashboards & analytical datasets (no demo users or default passwords)",
     switchTheme: "Theme / Template",
@@ -77,8 +77,8 @@ export const TRANSLATIONS: Record<Locale, Record<string, string>> = {
     perfEvalSettings: "Settings & Appeals",
   },
   fa: {
-    brand: "نکسوس BI سازمانی",
-    tagline: "پلتفرم هوشمند تحلیل داده و داشبوردسازی",
+    brand: "مدیریت داشبوردهای سازمان",
+    tagline: "پلتفرم جامع مدیریت داشبوردها و هوش سازمانی",
     home: "صفحه اصلی",
     dashboards: "داشبوردها",
     descriptiveBuilder: "تولید داشبورد توصیفی",
@@ -131,7 +131,7 @@ export const TRANSLATIONS: Record<Locale, Record<string, string>> = {
     signIn: "ورود به سامانه",
     welcome: "مرکز کنترل و هوش تجاری سازمانی",
     initialSetupTitle: "راه‌اندازی اولیه حساب مدیر سیستم",
-    initialSetupSubtitle: "برای ایمن‌سازی نصب نکسوس BI، حساب مدیر ارشد (Super Admin) خود را بسازید.",
+    initialSetupSubtitle: "برای ایمن‌سازی نصب مدیریت داشبوردهای سازمان، حساب مدیر ارشد (Super Admin) خود را بسازید.",
     createAdminBtn: "ساخت حساب مدیر و ورود به سامانه",
     includeSampleLabel: "بارگذاری داشبوردها و دیتاست‌های نمونه (بدون ایجاد هیچ کاربر یا رمز پیش‌فرض)",
     switchTheme: "تم و قالب داشبورد",

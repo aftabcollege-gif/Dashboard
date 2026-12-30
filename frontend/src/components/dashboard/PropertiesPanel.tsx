@@ -8,7 +8,15 @@ import { CHART_REGISTRY } from "@/lib/chart-registry";
 import { useBi } from "@/lib/context";
 import { saveDemoWidgetEdit } from "@/lib/demoStore";
 import { parseBpmnXml } from "@/lib/bpmnParser";
-import { DashboardWidget, DatasetInfo } from "@/types/bi";
+import {
+  DashboardWidget,
+  DatasetInfo,
+  DrillLevelRule,
+  EnterpriseTableSettings,
+  VisibilityConditionRule,
+  WidgetLabelOverrides,
+  WidgetVisibilityRules,
+} from "@/types/bi";
 
 interface Props {
   widget: DashboardWidget;
@@ -46,12 +54,28 @@ export default function PropertiesPanel({ widget, datasets, pages, bpmnAnalytics
   const [style, setStyle] = useState<Record<string, any>>(widget.config.style || {});
   const [viz, setViz] = useState<Record<string, any>>(widget.config.visualization || {});
   const [interactions, setInteractions] = useState<Record<string, any>>(widget.config.interactions || {});
+  const [visibilityRules, setVisibilityRules] = useState<WidgetVisibilityRules>(
+    widget.config.visibility_rules || { enabled: false, logic: "AND", hide_mode: "collapse", conditions: [] }
+  );
+  const [labelOverrides, setLabelOverrides] = useState<WidgetLabelOverrides>(
+    widget.config.label_overrides || { columns: {}, values: {} }
+  );
+  const [tableSettings, setTableSettings] = useState<EnterpriseTableSettings>(
+    widget.config.table_settings || { page_size: 25, density: "comfortable", show_summary_footer: true }
+  );
   const [hierarchy, setHierarchy] = useState<{ field: string }[]>(widget.drill_rule.hierarchy || []);
-  const [levelRules, setLevelRules] = useState<{ level: number; chart_type: string }[]>(
+  const [levelRules, setLevelRules] = useState<DrillLevelRule[]>(
     widget.drill_rule.level_rules || []
+  );
+  const [rootAnalysisUnit, setRootAnalysisUnit] = useState<"row" | "case">(
+    (widget.drill_rule.root_analysis_unit === "case" ? "case" : "row")
   );
   const [drillThroughPage, setDrillThroughPage] = useState(widget.drill_rule.drill_through_page_id || "");
   const [fallbackFields, setFallbackFields] = useState<{ field_name: string; display_name?: string; data_type?: string }[]>([]);
+
+  // Value label override quick-add draft
+  const [valOvKey, setValOvKey] = useState("");
+  const [valOvLabel, setValOvLabel] = useState("");
 
   // Live Visual Preview inside PropertiesPanel
   const [showLivePreview, setShowLivePreview] = useState(true);
@@ -154,8 +178,12 @@ export default function PropertiesPanel({ widget, datasets, pages, bpmnAnalytics
           style_json: style,
           visualization_json: viz,
           interactions_json: interactions,
+          visibility_rules: visibilityRules,
+          label_overrides: labelOverrides,
+          table_settings: tableSettings,
           drill_hierarchy: hierarchy,
           drill_rules: levelRules,
+          root_analysis_unit: rootAnalysisUnit,
           drill_through_page_id: drillThroughPage || null,
         }),
       });
@@ -301,6 +329,8 @@ export default function PropertiesPanel({ widget, datasets, pages, bpmnAnalytics
                 styleConfig={style}
                 vizConfig={viz}
                 visualSpec={visualSpec}
+                tableSettings={tableSettings}
+                labelOverrides={labelOverrides}
                 datasetId={datasetId || undefined}
                 datasetFields={dsFields}
                 bpmnAnalytics={livePreviewData.bpmn_analytics}
@@ -422,6 +452,41 @@ export default function PropertiesPanel({ widget, datasets, pages, bpmnAnalytics
                     <option value="">{isFa ? "ندارد" : "None"}</option>
                     {dsFields.map((f) => <option key={f.field_name} value={f.field_name}>{f.display_name || f.field_name}</option>)}
                   </select>
+                </div>
+
+                {/* Analysis Grain (Row vs Case) & Case ID Field */}
+                <div className="p-2.5 rounded-lg border space-y-2 bg-slate-500/5" style={{ borderColor: "var(--bi-border)" }}>
+                  <div className="font-bold text-[11px]">
+                    {isFa ? "واحد تحلیل کوئری (سطح رویداد در برابر سطح پرونده)" : "Analysis Grain (Row vs Case)"}
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="block text-[10px] font-semibold mb-0.5">{isFa ? "واحد تحلیل" : "Analysis Unit"}</label>
+                      <select
+                        value={visualSpec.analysis_unit || "row"}
+                        onChange={(e) => setVisualSpec({ ...visualSpec, analysis_unit: e.target.value })}
+                        className="w-full px-2 py-1 rounded border bg-transparent text-[11px]"
+                        style={{ borderColor: "var(--bi-border)" }}
+                      >
+                        <option value="row">{isFa ? "ردیف / رویداد (Row)" : "Row / Event"}</option>
+                        <option value="case">{isFa ? "پرونده / شیء یکتا (Case)" : "Unique Case / Object"}</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-semibold mb-0.5">{isFa ? "ستون شناسه پرونده" : "Case ID Field"}</label>
+                      <select
+                        value={visualSpec.case_id_field || ""}
+                        onChange={(e) => setVisualSpec({ ...visualSpec, case_id_field: e.target.value || undefined })}
+                        className="w-full px-2 py-1 rounded border bg-transparent text-[11px]"
+                        style={{ borderColor: "var(--bi-border)" }}
+                      >
+                        <option value="">{isFa ? "تشخیص خودکار" : "Auto-detect"}</option>
+                        {dsFields.map((f) => (
+                          <option key={f.field_name} value={f.field_name}>{f.field_name}</option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
                 </div>
 
                 {(widget.chart_type === "bpmn" || visualSpec.bpmn_config) && (
@@ -742,6 +807,184 @@ export default function PropertiesPanel({ widget, datasets, pages, bpmnAnalytics
                 </div>
               </div>
             </div>
+
+            {/* Part 7: Label & Axis & Column Overrides */}
+            <div className="p-2.5 rounded-lg border space-y-2 pt-2 bg-blue-500/5" style={{ borderColor: "var(--bi-border)" }}>
+              <div className="font-bold text-[11px]">
+                {isFa ? "ویرایش برچسب‌های سفارشی (نمایش و خروجی Excel/PDF)" : "Custom Label Overrides (Chart, Table & Export)"}
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[10px] font-semibold mb-0.5">{isFa ? "عنوان جایگزین ویجت" : "Override Title"}</label>
+                  <input
+                    value={labelOverrides.title || ""}
+                    onChange={(e) => setLabelOverrides({ ...labelOverrides, title: e.target.value })}
+                    placeholder={title}
+                    className="w-full px-2 py-1 rounded border bg-transparent text-[11px]"
+                    style={{ borderColor: "var(--bi-border)" }}
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold mb-0.5">{isFa ? "عنوان محور X" : "X-Axis Label"}</label>
+                  <input
+                    value={labelOverrides.x_axis || ""}
+                    onChange={(e) => setLabelOverrides({ ...labelOverrides, x_axis: e.target.value })}
+                    className="w-full px-2 py-1 rounded border bg-transparent text-[11px]"
+                    style={{ borderColor: "var(--bi-border)" }}
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold mb-0.5">{isFa ? "عنوان محور Y" : "Y-Axis Label"}</label>
+                  <input
+                    value={labelOverrides.y_axis || ""}
+                    onChange={(e) => setLabelOverrides({ ...labelOverrides, y_axis: e.target.value })}
+                    className="w-full px-2 py-1 rounded border bg-transparent text-[11px]"
+                    style={{ borderColor: "var(--bi-border)" }}
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold mb-0.5">{isFa ? "برچسب سری" : "Series Label"}</label>
+                  <input
+                    value={labelOverrides.series || ""}
+                    onChange={(e) => setLabelOverrides({ ...labelOverrides, series: e.target.value })}
+                    className="w-full px-2 py-1 rounded border bg-transparent text-[11px]"
+                    style={{ borderColor: "var(--bi-border)" }}
+                  />
+                </div>
+              </div>
+
+              {dsFields.length > 0 && (
+                <div className="space-y-1">
+                  <div className="text-[10px] font-semibold">{isFa ? "تغییر نام ستون‌ها در جدول و خروجی:" : "Column Label Overrides:"}</div>
+                  <div className="max-h-28 overflow-y-auto space-y-1">
+                    {dsFields.slice(0, 14).map((f) => (
+                      <div key={f.field_name} className="grid grid-cols-2 gap-1.5 items-center">
+                        <span className="text-[10px] font-mono truncate opacity-75">{f.field_name}</span>
+                        <input
+                          value={labelOverrides.columns?.[f.field_name] || ""}
+                          onChange={(e) => {
+                            const nextCols = { ...(labelOverrides.columns || {}) };
+                            if (e.target.value) nextCols[f.field_name] = e.target.value;
+                            else delete nextCols[f.field_name];
+                            setLabelOverrides({ ...labelOverrides, columns: nextCols });
+                          }}
+                          placeholder={f.display_name || f.field_name}
+                          className="px-1.5 py-0.5 rounded border bg-transparent text-[10px]"
+                          style={{ borderColor: "var(--bi-border)" }}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Categorical Value Label Mapping */}
+              <div className="space-y-1 pt-1 border-t" style={{ borderColor: "var(--bi-border)" }}>
+                <div className="text-[10px] font-semibold">{isFa ? "ترجمه / برچسب مقادیر (مثلاً نام وضعیت‌ها):" : "Value Label Overrides:"}</div>
+                {Object.entries(labelOverrides.values || {}).map(([k, v]) => (
+                  <div key={k} className="flex items-center justify-between text-[10px] px-1.5 py-0.5 rounded bg-slate-500/10">
+                    <span><b>{k}</b> → {v}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nv = { ...(labelOverrides.values || {}) };
+                        delete nv[k];
+                        setLabelOverrides({ ...labelOverrides, values: nv });
+                      }}
+                      className="text-red-500"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                ))}
+                <div className="flex gap-1">
+                  <input
+                    value={valOvKey}
+                    onChange={(e) => setValOvKey(e.target.value)}
+                    placeholder={isFa ? "مقدار اصلی" : "Raw value"}
+                    className="flex-1 px-1.5 py-0.5 rounded border bg-transparent text-[10px]"
+                    style={{ borderColor: "var(--bi-border)" }}
+                  />
+                  <input
+                    value={valOvLabel}
+                    onChange={(e) => setValOvLabel(e.target.value)}
+                    placeholder={isFa ? "برچسب نمایشی" : "Display label"}
+                    className="flex-1 px-1.5 py-0.5 rounded border bg-transparent text-[10px]"
+                    style={{ borderColor: "var(--bi-border)" }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!valOvKey.trim() || !valOvLabel.trim()) return;
+                      setLabelOverrides({
+                        ...labelOverrides,
+                        values: { ...(labelOverrides.values || {}), [valOvKey.trim()]: valOvLabel.trim() },
+                      });
+                      setValOvKey("");
+                      setValOvLabel("");
+                    }}
+                    className="px-2 py-0.5 rounded text-white text-[10px] font-semibold"
+                    style={{ background: "var(--bi-primary)" }}
+                  >
+                    +
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Enterprise Table Settings */}
+            {(widget.chart_type === "table" || widget.chart_type === "enterprise_table") && (
+              <div className="p-2.5 rounded-lg border space-y-2 bg-slate-500/5" style={{ borderColor: "var(--bi-border)" }}>
+                <div className="font-bold text-[11px]">{isFa ? "تنظیمات تخصصی جدول داده" : "Enterprise Table Settings"}</div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[10px] font-semibold mb-0.5">{isFa ? "تعداد ردیف در صفحه" : "Page Size"}</label>
+                    <select
+                      value={tableSettings.page_size || 25}
+                      onChange={(e) => setTableSettings({ ...tableSettings, page_size: Number(e.target.value) })}
+                      className="w-full px-2 py-1 rounded border bg-transparent text-[11px]"
+                      style={{ borderColor: "var(--bi-border)" }}
+                    >
+                      {[15, 25, 50, 100, 200].map((ps) => <option key={ps} value={ps}>{ps}</option>)}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-semibold mb-0.5">{isFa ? "چگالی" : "Density"}</label>
+                    <select
+                      value={tableSettings.density || "comfortable"}
+                      onChange={(e) => setTableSettings({ ...tableSettings, density: e.target.value as any })}
+                      className="w-full px-2 py-1 rounded border bg-transparent text-[11px]"
+                      style={{ borderColor: "var(--bi-border)" }}
+                    >
+                      <option value="comfortable">{isFa ? "استاندارد" : "Comfortable"}</option>
+                      <option value="compact">{isFa ? "فشرده" : "Compact"}</option>
+                    </select>
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold mb-0.5">{isFa ? "ستون‌های ثابت (Pinned — با کاما جدا کنید)" : "Pinned Columns (comma-sep)"}</label>
+                  <input
+                    value={(tableSettings.pinned_columns || []).join(", ")}
+                    onChange={(e) =>
+                      setTableSettings({
+                        ...tableSettings,
+                        pinned_columns: e.target.value.split(",").map((s) => s.trim()).filter(Boolean),
+                      })
+                    }
+                    className="w-full px-2 py-1 rounded border bg-transparent text-[11px]"
+                    style={{ borderColor: "var(--bi-border)" }}
+                  />
+                </div>
+                <label className="flex items-center gap-2 cursor-pointer text-[11px]">
+                  <input
+                    type="checkbox"
+                    checked={tableSettings.show_summary_footer !== false}
+                    onChange={(e) => setTableSettings({ ...tableSettings, show_summary_footer: e.target.checked })}
+                  />
+                  <span>{isFa ? "نمایش فوتر جمع و میانگین ستون‌های عددی" : "Show Numeric Summary Footer"}</span>
+                </label>
+              </div>
+            )}
           </>
         )}
 
@@ -794,6 +1037,160 @@ export default function PropertiesPanel({ widget, datasets, pages, bpmnAnalytics
                 <Plus className="w-3.5 h-3.5" /> {isFa ? "افزودن فیلتر ویجت" : "Add Widget Filter"}
               </button>
             </div>
+
+            {/* Part 5: Conditional Widget Visibility & Dynamic Reflow */}
+            <div className="p-2.5 rounded-lg border space-y-2 bg-violet-500/5" style={{ borderColor: "var(--bi-border)" }}>
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-[11px]">
+                  {isFa ? "نمایش شرطی ویجت (Conditional Visibility)" : "Conditional Visibility Rules"}
+                </span>
+                <label className="flex items-center gap-1 cursor-pointer text-[11px]">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(visibilityRules.enabled)}
+                    onChange={(e) => setVisibilityRules({ ...visibilityRules, enabled: e.target.checked })}
+                  />
+                  <span>{isFa ? "فعال" : "Enabled"}</span>
+                </label>
+              </div>
+
+              {visibilityRules.enabled && (
+                <div className="space-y-2">
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <select
+                      value={visibilityRules.logic || "AND"}
+                      onChange={(e) => setVisibilityRules({ ...visibilityRules, logic: e.target.value as any })}
+                      className="px-2 py-1 rounded border bg-transparent text-[11px]"
+                      style={{ borderColor: "var(--bi-border)" }}
+                    >
+                      <option value="AND">{isFa ? "همه شروط برقرار باشند (AND)" : "All Match (AND)"}</option>
+                      <option value="OR">{isFa ? "حداقل یک شرط (OR)" : "Any Match (OR)"}</option>
+                    </select>
+                    <select
+                      value={visibilityRules.hide_mode || "collapse"}
+                      onChange={(e) => setVisibilityRules({ ...visibilityRules, hide_mode: e.target.value as any })}
+                      className="px-2 py-1 rounded border bg-transparent text-[11px]"
+                      style={{ borderColor: "var(--bi-border)" }}
+                    >
+                      <option value="collapse">{isFa ? "مخفی و بازچینی فضا (Collapse)" : "Collapse & Reflow"}</option>
+                      <option value="placeholder">{isFa ? "نمایش پیام راهنما" : "Placeholder Card"}</option>
+                    </select>
+                  </div>
+
+                  {visibilityRules.hide_mode === "placeholder" && (
+                    <input
+                      value={visibilityRules.placeholder_text || ""}
+                      onChange={(e) => setVisibilityRules({ ...visibilityRules, placeholder_text: e.target.value })}
+                      placeholder={isFa ? "متن جایگزین هنگام پنهان بودن..." : "Placeholder message..."}
+                      className="w-full px-2 py-1 rounded border bg-transparent text-[11px]"
+                      style={{ borderColor: "var(--bi-border)" }}
+                    />
+                  )}
+
+                  {(visibilityRules.conditions || []).map((cond, idx) => (
+                    <div key={idx} className="p-1.5 rounded border space-y-1 bg-transparent" style={{ borderColor: "var(--bi-border)" }}>
+                      <div className="flex items-center gap-1">
+                        <select
+                          value={cond.type}
+                          onChange={(e) => {
+                            const next = [...(visibilityRules.conditions || [])];
+                            next[idx] = { ...cond, type: e.target.value as any };
+                            setVisibilityRules({ ...visibilityRules, conditions: next });
+                          }}
+                          className="flex-1 px-1.5 py-0.5 rounded border bg-transparent text-[10px]"
+                          style={{ borderColor: "var(--bi-border)" }}
+                        >
+                          <option value="drill_level">{isFa ? "سطح دریل (Drill Level)" : "Drill Level"}</option>
+                          <option value="filter">{isFa ? "فیلتر فعال داشبورد" : "Active Filter"}</option>
+                          <option value="analysis_unit">{isFa ? "واحد تحلیل" : "Analysis Unit"}</option>
+                          <option value="role">{isFa ? "نقش کاربر" : "User Role"}</option>
+                        </select>
+                        <select
+                          value={cond.operator || "eq"}
+                          onChange={(e) => {
+                            const next = [...(visibilityRules.conditions || [])];
+                            next[idx] = { ...cond, operator: e.target.value };
+                            setVisibilityRules({ ...visibilityRules, conditions: next });
+                          }}
+                          className="w-20 px-1 py-0.5 rounded border bg-transparent text-[10px]"
+                          style={{ borderColor: "var(--bi-border)" }}
+                        >
+                          <option value="eq">=</option>
+                          <option value="neq">!=</option>
+                          <option value="gte">&gt;=</option>
+                          <option value="lte">&lt;=</option>
+                          <option value="gt">&gt;</option>
+                          <option value="not_empty">{isFa ? "پر باشد" : "not empty"}</option>
+                          <option value="empty">{isFa ? "خالی باشد" : "empty"}</option>
+                          <option value="in">IN</option>
+                        </select>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setVisibilityRules({
+                              ...visibilityRules,
+                              conditions: (visibilityRules.conditions || []).filter((_, j) => j !== idx),
+                            });
+                          }}
+                          className="text-red-500 p-0.5"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                      <div className="flex items-center gap-1">
+                        {cond.type === "filter" && (
+                          <input
+                            value={cond.field || ""}
+                            onChange={(e) => {
+                              const next = [...(visibilityRules.conditions || [])];
+                              next[idx] = { ...cond, field: e.target.value };
+                              setVisibilityRules({ ...visibilityRules, conditions: next });
+                            }}
+                            placeholder={isFa ? "نام ستون فیلتر" : "Filter field"}
+                            className="flex-1 px-1.5 py-0.5 rounded border bg-transparent text-[10px]"
+                            style={{ borderColor: "var(--bi-border)" }}
+                          />
+                        )}
+                        {cond.operator !== "empty" && cond.operator !== "not_empty" && (
+                          <input
+                            value={Array.isArray(cond.value) ? cond.value.join(",") : String(cond.value ?? "")}
+                            onChange={(e) => {
+                              const next = [...(visibilityRules.conditions || [])];
+                              const valRaw = e.target.value;
+                              const val =
+                                cond.type === "drill_level" && cond.operator !== "in"
+                                  ? Number(valRaw)
+                                  : cond.operator === "in"
+                                  ? valRaw.split(",").map((s) => s.trim()).filter(Boolean)
+                                  : valRaw;
+                              next[idx] = { ...cond, value: val };
+                              setVisibilityRules({ ...visibilityRules, conditions: next });
+                            }}
+                            placeholder={cond.type === "drill_level" ? "1" : isFa ? "مقدار شرط" : "Condition value"}
+                            className="flex-1 px-1.5 py-0.5 rounded border bg-transparent text-[10px]"
+                            style={{ borderColor: "var(--bi-border)" }}
+                          />
+                        )}
+                      </div>
+                    </div>
+                  ))}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextCond: VisibilityConditionRule = { type: "drill_level", operator: "gte", value: 1 };
+                      setVisibilityRules({
+                        ...visibilityRules,
+                        conditions: [...(visibilityRules.conditions || []), nextCond],
+                      });
+                    }}
+                    className="w-full py-1 rounded border text-[10px] font-semibold text-violet-500 border-violet-500/40 hover:bg-violet-500/10"
+                  >
+                    + {isFa ? "افزودن شرط نمایش" : "Add Visibility Condition"}
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         )}
 
@@ -809,8 +1206,23 @@ export default function PropertiesPanel({ widget, datasets, pages, bpmnAnalytics
             </label>
 
             <div>
+              <label className="block text-[11px] font-semibold mb-1">
+                {isFa ? "واحد تحلیل ریشه (سطح ۰ دریل)" : "Root Analysis Unit (Level 0)"}
+              </label>
+              <select
+                value={rootAnalysisUnit}
+                onChange={(e) => setRootAnalysisUnit(e.target.value as any)}
+                className="w-full px-2 py-1.5 rounded border bg-transparent"
+                style={{ borderColor: "var(--bi-border)" }}
+              >
+                <option value="row">{isFa ? "سطح رویداد / ردیف (Row)" : "Row / Event Level"}</option>
+                <option value="case">{isFa ? "سطح پرونده یکتا (Case / Object)" : "Unique Case / Object Level"}</option>
+              </select>
+            </div>
+
+            <div>
               <div className="flex items-center justify-between mb-1">
-                <span className="font-semibold">{isFa ? "سلسله‌مراتب Drill-Down" : "Drill-Down Hierarchy"}</span>
+                <span className="font-semibold">{isFa ? "سلسله‌مراتب و واحد تحلیل هر سطح Drill-Down" : "Per-Level Drill Hierarchy & Unit"}</span>
                 <button
                   type="button"
                   onClick={() => setHierarchy([...hierarchy, { field: dsFields[0]?.field_name || "year" }])}
@@ -819,40 +1231,66 @@ export default function PropertiesPanel({ widget, datasets, pages, bpmnAnalytics
                   {isFa ? "+ افزودن سطح" : "+ Level"}
                 </button>
               </div>
-              <div className="space-y-1.5">
-                {hierarchy.map((h, i) => (
-                  <div key={i} className="flex items-center gap-1.5">
-                    <span className="w-12 opacity-70">{isFa ? `سطح ${i}:` : `Lvl ${i}:`}</span>
-                    <select
-                      value={h.field}
-                      onChange={(e) => {
-                        const next = [...hierarchy];
-                        next[i] = { field: e.target.value };
-                        setHierarchy(next);
-                      }}
-                      className="flex-1 px-2 py-1 rounded border bg-transparent"
-                      style={{ borderColor: "var(--bi-border)" }}
-                    >
-                      {dsFields.map((f) => <option key={f.field_name} value={f.field_name}>{f.field_name}</option>)}
-                    </select>
-                    <select
-                      value={levelRules.find((r) => r.level === i)?.chart_type || ""}
-                      onChange={(e) => {
-                        const filtered = levelRules.filter((r) => r.level !== i);
-                        if (e.target.value) filtered.push({ level: i, chart_type: e.target.value });
-                        setLevelRules(filtered);
-                      }}
-                      className="w-24 px-1.5 py-1 rounded border bg-transparent"
-                      style={{ borderColor: "var(--bi-border)" }}
-                    >
-                      <option value="">{isFa ? "حفظ نمودار" : "Keep chart"}</option>
-                      {CHART_REGISTRY.map((c) => <option key={c.id} value={c.id}>{c.id}</option>)}
-                    </select>
-                    <button onClick={() => setHierarchy(hierarchy.filter((_, j) => j !== i))} className="text-red-500">
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
+              <div className="space-y-2">
+                {hierarchy.map((h, i) => {
+                  const rule = levelRules.find((r) => r.level === i) || { level: i, chart_type: "" };
+                  const updateRule = (patch: Partial<DrillLevelRule>) => {
+                    const others = levelRules.filter((r) => r.level !== i);
+                    const merged: DrillLevelRule = { ...rule, level: i, ...patch };
+                    setLevelRules([...others, merged]);
+                  };
+                  return (
+                    <div key={i} className="p-2 rounded border space-y-1.5" style={{ borderColor: "var(--bi-border)" }}>
+                      <div className="flex items-center gap-1.5">
+                        <span className="w-12 font-semibold opacity-75">{isFa ? `سطح ${i}:` : `Lvl ${i}:`}</span>
+                        <select
+                          value={h.field}
+                          onChange={(e) => {
+                            const next = [...hierarchy];
+                            next[i] = { field: e.target.value };
+                            setHierarchy(next);
+                          }}
+                          className="flex-1 px-2 py-1 rounded border bg-transparent"
+                          style={{ borderColor: "var(--bi-border)" }}
+                        >
+                          {dsFields.map((f) => <option key={f.field_name} value={f.field_name}>{f.field_name}</option>)}
+                        </select>
+                        <button onClick={() => setHierarchy(hierarchy.filter((_, j) => j !== i))} className="text-red-500">
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+                        <select
+                          value={rule.chart_type || ""}
+                          onChange={(e) => updateRule({ chart_type: e.target.value })}
+                          className="px-1.5 py-1 rounded border bg-transparent"
+                          style={{ borderColor: "var(--bi-border)" }}
+                        >
+                          <option value="">{isFa ? "حفظ نمودار" : "Keep chart"}</option>
+                          {CHART_REGISTRY.map((c) => <option key={c.id} value={c.id}>{c.id}</option>)}
+                        </select>
+                        <select
+                          value={rule.analysis_unit || ""}
+                          onChange={(e) => updateRule({ analysis_unit: e.target.value || undefined })}
+                          className="px-1.5 py-1 rounded border bg-transparent"
+                          style={{ borderColor: "var(--bi-border)" }}
+                        >
+                          <option value="">{isFa ? "واحد پیش‌فرض" : "Default Unit"}</option>
+                          <option value="row">{isFa ? "سطح ردیف (Row)" : "Row Level"}</option>
+                          <option value="case">{isFa ? "سطح پرونده (Case)" : "Case Level"}</option>
+                        </select>
+                      </div>
+                      <label className="flex items-center gap-1.5 text-[10px] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={rule.sync_filters !== false}
+                          onChange={(e) => updateRule({ sync_filters: e.target.checked })}
+                        />
+                        <span>{isFa ? "همگام‌سازی خودکار با فیلترهای داشبورد در این سطح" : "Sync drill selection with dashboard filters"}</span>
+                      </label>
+                    </div>
+                  );
+                })}
               </div>
             </div>
 

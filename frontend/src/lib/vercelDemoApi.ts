@@ -2008,7 +2008,7 @@ export async function handleVercelDemoApi(
 
   // Health & Auth
   if (method === "GET" && path === "/health") {
-    return { status: 200, body: { status: "healthy", api_version: "1.0.0-preview" } };
+    return { status: 200, body: { status: "healthy", api_version: `${APP_VERSION}-preview` } };
   }
   if (method === "GET" && path === "/auth/status") {
     return {
@@ -2047,7 +2047,7 @@ export async function handleVercelDemoApi(
     return { status: 200, body: { status: "logged_out" } };
   }
   if (method === "POST" && path === "/auth/mfa/setup") {
-    return { status: 200, body: { secret: "JBSWY3DPEHPK3PXP", provisioning_uri: "otpauth://totp/NexusBI:demo?secret=JBSWY3DPEHPK3PXP&issuer=NexusBI" } };
+    return { status: 200, body: { secret: "JBSWY3DPEHPK3PXP", provisioning_uri: "otpauth://totp/OrgDashboardMgmt:demo?secret=JBSWY3DPEHPK3PXP&issuer=OrgDashboardMgmt" } };
   }
   if (method === "POST" && path === "/auth/mfa/enable") {
     return { status: 200, body: { mfa_enabled: true } };
@@ -2371,10 +2371,13 @@ export async function handleVercelDemoApi(
     return {
       status: 200,
       body: {
-        name: "Enterprise BI Platform",
+        name: "مدیریت داشبوردهای سازمان",
         version: APP_VERSION,
         previous_version: PREVIOUS_VERSION,
+        schema_target: SCHEMA_VERSION,
         schema_version: SCHEMA_VERSION,
+        release_date: "2026-11-16",
+        release_notes: RELEASE_NOTES,
         releases: RELEASE_NOTES,
       },
     };
@@ -2602,6 +2605,75 @@ export async function handleVercelDemoApi(
   }
   if (method === "GET" && path === "/rbac/policies") {
     return { status: 200, body: demoData.rbac_policies || [] };
+  }
+  if (method === "GET" && path === "/rbac/session-policy") {
+    return {
+      status: 200,
+      body: {
+        idle_timeout_minutes: 120,
+        warning_before_seconds: 300,
+        allow_session_extend: true,
+        enforce_org_chart_rls: true,
+        source: "vercel_preview_default",
+      },
+    };
+  }
+  if ((method === "PUT" || method === "PATCH") && path === "/rbac/session-policy") {
+    return {
+      status: 200,
+      body: {
+        idle_timeout_minutes: Number(body?.idle_timeout_minutes ?? 120),
+        warning_before_seconds: Number(body?.warning_before_seconds ?? 300),
+        allow_session_extend: Boolean(body?.allow_session_extend ?? true),
+        enforce_org_chart_rls: Boolean(body?.enforce_org_chart_rls ?? true),
+        source: "vercel_preview_session",
+      },
+    };
+  }
+
+  // Dynamic Org-Chart & Hierarchical RLS Preview
+  if (method === "GET" && path === "/org-chart/sources") {
+    return { status: 200, body: { sources: [] } };
+  }
+  if (method === "GET" && path === "/org-chart/tree") {
+    const sampleUnits = [
+      { id: "u-root", external_unit_id: "ORG-HQ", unit_name: "ستاد مرکزی سازمان", unit_level: "domain", level_order: 1, parent_external_id: null },
+      { id: "u-d1", external_unit_id: "DEP-OPS", unit_name: "معاونت عملیات و پشتیبانی", unit_level: "deputy", level_order: 2, parent_external_id: "ORG-HQ" },
+      { id: "u-o1", external_unit_id: "OFF-PROC", unit_name: "اداره بهبود فرآیندها", unit_level: "office", level_order: 3, parent_external_id: "DEP-OPS" },
+    ];
+    return {
+      status: 200,
+      body: {
+        tree: [
+          {
+            ...sampleUnits[0],
+            assignments: [{ id: "a-admin", username: "admin", role_in_unit: "manager" }],
+            children: [
+              {
+                ...sampleUnits[1],
+                assignments: [],
+                children: [{ ...sampleUnits[2], assignments: [], children: [] }],
+              },
+            ],
+          },
+        ],
+        units: sampleUnits,
+        assignments: [{ id: "a-admin", unit_id: "u-root", unit_name: "ستاد مرکزی سازمان", username: "admin", role_in_unit: "manager" }],
+        validation: { valid: true, cycles: [], orphan_count: 0 },
+      },
+    };
+  }
+  if (method === "GET" && path === "/org-chart/my-scope") {
+    return {
+      status: 200,
+      body: {
+        is_admin: true,
+        scope_mode: "all",
+        allowed_unit_names: ["ستاد مرکزی سازمان", "معاونت عملیات و پشتیبانی", "اداره بهبود فرآیندها"],
+        allowed_unit_ids: ["ORG-HQ", "DEP-OPS", "OFF-PROC"],
+        fail_closed: false,
+      },
+    };
   }
 
   // Monitoring & Audit
