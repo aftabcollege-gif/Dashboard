@@ -1,13 +1,29 @@
 """Centralized Semantic Versioning & Release Continuity Metadata for مدیریت داشبوردهای سازمان."""
 
 APP_NAME = "مدیریت داشبوردهای سازمان"
-APP_VERSION = "2.0.0"
-PREVIOUS_VERSION = "1.5.0"
-API_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
+PREVIOUS_VERSION = "2.0.0"
+API_VERSION = "2.1.0"
 RELEASE_DATE = "2026-11-16"
 SCHEMA_HEAD_TARGET = "0013_enterprise_v2_comprehensive"
 
 RELEASE_NOTES = [
+    {
+        "version": "2.1.0",
+        "date": "2026-11-16",
+        "title_fa": "نسخه ۲.۱: موتور جامع جدول سازمانی سه‌دانه، گروه‌بندی و فیلتر ستونی، پیش‌نمایش و ممیزی چارت پویا، قوانین نمایش شرطی تو در تو و بنچمارک مقیاس ۱ میلیون ردیف",
+        "title_en": "Enterprise v2.1: 3-Grain Enterprise Data Table & Grouping, View-Parity XLSX Export, Org-Chart Dry-Run Diff & Conflict/Child Policies, Recursive 8-Type Visibility Rules & 1M-Row Scale Verification",
+        "breaking_changes": [],
+        "migrations": ["0013_enterprise_v2_comprehensive (backward-compatible zero-downtime enhancement on v2.0.0)"],
+        "upgrade_notes_fa": "ارتقای کاملاً سازگار و غیرمخرب روی نسخه ۲.۰.۰ بدون نیاز به تغییر در داده‌ها و ساختار جداول قبلی.",
+        "rollback_notes_fa": "در صورت نیاز به بازگشت به ۲.۰.۰، تعویض کد بدون تغییر در اسکیمای دیتابیس کافی است.",
+        "highlights_fa": [
+            "جدول سازمانی سه‌دانه (نوع فرایند / پرونده / مرحله) در DuckDB SQL با مرتب‌سازی چندستونی Shift+Click، فیلتر ستونی، گروه‌بندی چندسطحی با Breadcrumb، ستون‌های محاسباتی AST و صادرات اکسل منطبق با نمای فعلی",
+            "مدیریت کامل چارت سازمانی پویا شامل قرارداد استاندارد dataset، پیش‌نمایش Diff قبل از همگام‌سازی، سیاست تعارض ویرایش دستی، جابجایی واحد و پرسنل، حذف کنترل‌شده با child_policy و تاریخچه Audit چارت",
+            "بازطراحی موتور و ویرایشگر قوانین نمایش شرطی تو در توی AND/OR در ۸ نوع شرط به همراه بازچیدمان نسبی شبکه و ترکیب بین‌ویجتی AND/OR با Toggle فعال/غیرفعال چیپ‌های فیلتر متقابل",
+            "غیرفعالی مطلق و بدون قید `/auth/session-status` در سمت سرور برای رصد دقیق مهلت ۱۲۰ دقیقه‌ای و تنظیمات ادمین و تأیید عملکرد در مقیاس ۳۰۰هزار، ۵۰۰هزار و ۱ میلیون ردیف (پاسخ صفحه‌بندی زیر ۵۰ میلی‌ثانیه)",
+        ],
+    },
     {
         "version": "2.0.0",
         "date": "2026-11-16",

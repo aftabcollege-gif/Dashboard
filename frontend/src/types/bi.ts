@@ -249,11 +249,34 @@ export interface CompositeFilterGroup {
 }
 
 export interface VisibilityConditionRule {
-  type: "filter" | "drill_level" | "role" | "analysis_unit";
+  kind?: "rule";
+  id?: string;
+  type:
+    | "filter"
+    | "drill_level"
+    | "role"
+    | "analysis_unit"
+    | "widget_selection"
+    | "org_unit"
+    | "process_type"
+    | "execution_status";
   field?: string;
+  field_name?: string;
+  filter_id?: string;
   operator?: string;
   value?: any;
   widget_id?: string;
+  source_widget_id?: string;
+  enabled?: boolean;
+}
+
+export interface VisibilityConditionGroup {
+  kind?: "group";
+  id?: string;
+  logic: "AND" | "OR";
+  enabled?: boolean;
+  rules?: Array<VisibilityConditionRule | VisibilityConditionGroup>;
+  children?: Array<VisibilityConditionRule | VisibilityConditionGroup>;
 }
 
 export interface WidgetVisibilityRules {
@@ -261,7 +284,9 @@ export interface WidgetVisibilityRules {
   logic?: "AND" | "OR";
   hide_mode?: "collapse" | "placeholder";
   placeholder_text?: string;
-  conditions?: VisibilityConditionRule[];
+  conditions?: Array<VisibilityConditionRule | VisibilityConditionGroup>;
+  rules?: Array<VisibilityConditionRule | VisibilityConditionGroup>;
+  children?: Array<VisibilityConditionRule | VisibilityConditionGroup>;
 }
 
 export interface WidgetLabelOverrides {
@@ -274,16 +299,41 @@ export interface WidgetLabelOverrides {
   values?: Record<string, string>;
 }
 
+export interface EnterpriseTableSortSpec {
+  field: string;
+  dir: "asc" | "desc";
+}
+
+export interface EnterpriseTableComputedColumn {
+  id?: string;
+  name: string;
+  label?: string;
+  expression: string;
+  format?: string;
+  decimals?: number;
+  align?: "start" | "center" | "end";
+}
+
 export interface EnterpriseTableSettings {
   page_size?: number;
   density?: "comfortable" | "compact";
-  analysis_unit?: "row" | "case";
+  analysis_unit?: "process_type" | "process_instance" | "process_step" | "case" | "row" | string;
   case_id_field?: string;
+  process_type_field?: string;
+  wait_stat_mode?: "step" | "case_total" | "both";
   visible_columns?: string[];
   column_order?: string[];
   pinned_columns?: string[];
   hidden_columns?: string[];
   column_labels?: Record<string, string>;
+  column_formats?: Record<string, string>;
+  column_alignments?: Record<string, "start" | "center" | "end" | "left" | "right">;
+  column_widths?: Record<string, number>;
+  computed_columns?: EnterpriseTableComputedColumn[];
+  group_by?: string[];
+  group_sort_by?: string;
+  sort_specs?: EnterpriseTableSortSpec[];
+  include_footer_percentiles?: boolean;
   show_summary_footer?: boolean;
   summary_columns?: string[];
   summary_mode?: "sum" | "avg" | "both";
@@ -293,9 +343,10 @@ export interface DrillLevelRule {
   level: number;
   chart_type?: string;
   field?: string;
-  analysis_unit?: "row" | "case" | string;
+  analysis_unit?: "process_type" | "process_instance" | "process_step" | "row" | "case" | string;
   case_id_field?: string | null;
   sync_filters?: boolean;
+  table_settings?: EnterpriseTableSettings;
 }
 
 export interface EnterpriseTableResult {
@@ -303,15 +354,31 @@ export interface EnterpriseTableResult {
   columns: string[];
   column_labels?: Record<string, string>;
   column_types?: Record<string, string>;
+  column_formats?: Record<string, string>;
+  column_alignments?: Record<string, string>;
+  column_widths?: Record<string, number>;
   pinned_columns?: string[];
+  computed_columns?: EnterpriseTableComputedColumn[];
   rows: Record<string, any>[];
   page: number;
   page_size: number;
   total_rows: number;
   total_pages: number;
   analysis_unit?: string;
+  canonical_analysis_unit?: string;
   effective_case_id_field?: string | null;
-  summary_footer?: Record<string, { sum: number; avg: number; count: number; min?: number; max?: number }>;
+  effective_process_type_field?: string | null;
+  wait_stat_mode?: string;
+  sort_specs?: EnterpriseTableSortSpec[];
+  group_by?: string[];
+  group_path?: { field: string; value: any }[];
+  is_grouped?: boolean;
+  group_summary?: Record<string, any>;
+  summary_footer?: Record<
+    string,
+    { sum?: number; avg?: number; count?: number; min?: number; max?: number; median?: number; p90?: number }
+  >;
+  data_quality_summary?: Record<string, any>;
   execution_ms?: number;
 }
 

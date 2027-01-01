@@ -1,5 +1,5 @@
-export const APP_VERSION = "2.0.0";
-export const PREVIOUS_VERSION = "1.5.0";
+export const APP_VERSION = "2.1.0";
+export const PREVIOUS_VERSION = "2.0.0";
 export const RELEASE_DATE = "2026-11-16";
 export const SCHEMA_VERSION = "0013_enterprise_v2_comprehensive";
 
@@ -16,6 +16,24 @@ export interface ReleaseNoteEntry {
 }
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
+  {
+    version: "2.1.0",
+    date: "2026-11-16",
+    titleFa: "نسخه ۲.۱: جدول سازمانی سه‌دانه و گروه‌بندی چندسطحی، پیش‌نمایش و سیاست تعارض چارت پویا، قوانین نمایش شرطی تو در تو و مقیاس ۱ میلیون ردیفی",
+    titleEn: "v2.1 Release: 3-Grain Enterprise Data Table & Grouping, View-Parity XLSX Export, Org-Chart Dry-Run Diff & Conflict/Child Policies, Recursive 8-Type Visibility Rules & 1M-Row Verification",
+    migrations: ["0013_enterprise_v2_comprehensive (ارتقای سازگار بدون تغییر مخرب روی نسخه ۲.۰.۰)"],
+    breakingChanges: [],
+    upgradeNotesFa:
+      "ارتقای مستقیم و سازگار روی نسخه ۲.۰.۰ بدون حذف یا تغییر داده‌های قبلی داشبوردها، چارت و امنیت.",
+    rollbackNotesFa:
+      "در صورت نیاز، بازگشت به نسخه ۲.۰.۰ بدون نیاز به تغییر اسکیمای پایگاه داده امکان‌پذیر است.",
+    highlightsFa: [
+      "جدول داده سازمانی با تغییر لحظه‌ای ۳ واحد تحلیل (نوع فرایند / پرونده / مرحله)، مرتب‌سازی چندستونی، گروه‌بندی چندسطحی، فیلتر ستونی و خروجی اکسل دقیقاً هم‌تراز نمای فعال",
+      "پیش‌نمایش Diff پیش از همگام‌سازی چارت سازمانی پویا، حفظ/بازنویسی ویرایش‌های دستی، جابجایی و حذف کنترل‌شده با child_policy و نمایش تاریخچه Audit چارت",
+      "ویرایشگر بازگشتی قوانین نمایش شرطی AND/OR در ۸ نوع شرط با بازچیدمان نسبی ویجت‌ها و کنترل تعاملی چیپ‌های فیلتر متقابل AND/OR",
+      "تضمین مهلت غیرفعال بودن مطلق `/auth/session-status` روی نشست ۱۲۰ دقیقه‌ای و راستی‌آزمایی تساوی عددی Oracle تا مقیاس ۱ میلیون ردیف",
+    ],
+  },
   {
     version: "2.0.0",
     date: "2026-11-16",

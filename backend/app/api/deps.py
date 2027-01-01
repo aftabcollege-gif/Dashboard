@@ -201,7 +201,11 @@ def get_current_user(
         db.commit()
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session expired due to inactivity")
 
-    is_passive = (request.headers.get("x-session-check") or "").strip().lower() == "passive"
+    req_path = (request.url.path or "").rstrip("/").lower()
+    is_passive = (
+        (request.headers.get("x-session-check") or "").strip().lower() == "passive"
+        or req_path.endswith("/auth/session-status")
+    )
     touch_interval = min(30, max(5, policy.idle_timeout_seconds // 6))
     if not is_passive and (sess.last_activity_at is None or (now - last_act_utc).total_seconds() >= touch_interval):
         sess.last_activity_at = now

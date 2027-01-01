@@ -94,8 +94,18 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
   // Filter, Cross-Filter & Drill States
   const [filterValues, setFilterValues] = useState<Record<string, any>>({});
   const [crossFilters, setCrossFilters] = useState<
-    { field_name: string; operator: string; value: any; source_widget_id: string }[]
+    {
+      field_name: string;
+      operator: string;
+      value: any;
+      source_widget_id: string;
+      source_widget_title?: string;
+      scope?: "page" | "dashboard" | "widget";
+      drill_level?: number;
+      is_active?: boolean;
+    }[]
   >([]);
+  const [crossFilterLogic, setCrossFilterLogic] = useState<"AND" | "OR">("AND");
   const [compositeFilter, setCompositeFilter] = useState<CompositeFilterGroup | null>(null);
   const [drillStates, setDrillStates] = useState<
     Record<string, { field: string; value: any }[]>
@@ -309,18 +319,65 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
     return out;
   }, [dash, drillStates]);
 
-  const effectiveCrossFilters = useMemo(
-    () => [
-      ...crossFilters,
+  const activeCrossItems = useMemo(
+    () =>
+      [
+        ...crossFilters.filter((cf) => cf.is_active !== false),
+        ...drillSyncedFilters.map((df) => ({
+          field_name: df.field_name,
+          operator: df.operator,
+          value: df.value,
+          source_widget_id: df.source_widget_id,
+          source_widget_title: df.source_widget_title,
+          drill_level: df.drill_level,
+          is_active: true,
+        })),
+      ],
+    [crossFilters, drillSyncedFilters]
+  );
+
+  const effectiveCompositeFilter = useMemo<CompositeFilterGroup | null>(() => {
+    const activeManualCross = crossFilters.filter((cf) => cf.is_active !== false);
+    if (crossFilterLogic === "OR" && activeManualCross.length > 1) {
+      const orGroup: CompositeFilterGroup = {
+        kind: "group",
+        id: "cross-or-group",
+        logic: "OR",
+        children: activeManualCross.map((cf, idx) => ({
+          kind: "condition" as const,
+          id: `cf-${idx}`,
+          field_name: cf.field_name,
+          operator: cf.operator || "eq",
+          value: cf.value,
+          is_active: true,
+        })),
+      };
+      if (compositeFilter && Array.isArray(compositeFilter.children) && compositeFilter.children.length > 0) {
+        return {
+          kind: "group",
+          id: "root-merged",
+          logic: "AND",
+          children: [compositeFilter, orGroup],
+        };
+      }
+      return orGroup;
+    }
+    return compositeFilter;
+  }, [compositeFilter, crossFilters, crossFilterLogic]);
+
+  const effectiveCrossFilters = useMemo(() => {
+    const activeManualCross = crossFilters.filter((cf) => cf.is_active !== false);
+    const baseManual = crossFilterLogic === "OR" && activeManualCross.length > 1 ? [] : activeManualCross;
+    return [
+      ...baseManual,
       ...drillSyncedFilters.map((df) => ({
         field_name: df.field_name,
         operator: df.operator,
         value: df.value,
         source_widget_id: df.source_widget_id,
       })),
-    ],
-    [crossFilters, drillSyncedFilters]
-  );
+    ];
+  }, [crossFilters, crossFilterLogic, drillSyncedFilters]);
 
   const dashRef = useRef(dash);
   dashRef.current = dash;
@@ -328,8 +385,8 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
   compiledActiveFiltersRef.current = compiledActiveFilters;
   const crossFiltersRef = useRef(effectiveCrossFilters);
   crossFiltersRef.current = effectiveCrossFilters;
-  const compositeFilterRef = useRef(compositeFilter);
-  compositeFilterRef.current = compositeFilter;
+  const compositeFilterRef = useRef(effectiveCompositeFilter);
+  compositeFilterRef.current = effectiveCompositeFilter;
   const drillStatesRef = useRef(drillStates);
   drillStatesRef.current = drillStates;
   const bpmnProcessMapRef = useRef(bpmnProcessMap);
@@ -339,7 +396,7 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
 
   const compiledFiltersKey = useMemo(() => JSON.stringify(compiledActiveFilters), [compiledActiveFilters]);
   const crossFiltersKey = useMemo(() => JSON.stringify(effectiveCrossFilters), [effectiveCrossFilters]);
-  const compositeFilterKey = useMemo(() => JSON.stringify(compositeFilter), [compositeFilter]);
+  const compositeFilterKey = useMemo(() => JSON.stringify(effectiveCompositeFilter), [effectiveCompositeFilter]);
   const pageStructureSig = useMemo(() => {
     if (!dash || !activePageId) return "";
     return JSON.stringify(
@@ -479,6 +536,16 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
         delete copy[w.id];
         return copy;
       });
+      if (nextDrillStack.length < prevLen) {
+        // Strict drill-up / root cleanup: clear any cross-filters created at deeper drill levels of this widget
+        setCrossFilters((prev) =>
+          prev.filter(
+            (cf) =>
+              cf.source_widget_id !== w.id ||
+              (cf.drill_level !== undefined ? cf.drill_level <= nextDrillStack.length : nextDrillStack.length > 0)
+          )
+        );
+      }
     }
     setLoadingWidgets((p) => ({ ...p, [w.id]: true }));
     try {
@@ -495,7 +562,7 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
         body: JSON.stringify({
           active_filters: compiledActiveFilters,
           cross_filters: effectiveCrossFilters,
-          composite_filter: compositeFilter,
+          composite_filter: effectiveCompositeFilter,
           drill_stack: nextDrillStack,
           use_cache: useCache,
           bpmn_process_name: effectiveProc,
@@ -616,7 +683,19 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
         );
         const withoutThisWidget = prev.filter((cf) => cf.source_widget_id !== w.id);
         if (sameExact) return withoutThisWidget;
-        return [...withoutThisWidget, { field_name: field, operator: "eq", value, source_widget_id: w.id }];
+        return [
+          ...withoutThisWidget,
+          {
+            field_name: field,
+            operator: "eq",
+            value,
+            source_widget_id: w.id,
+            source_widget_title: w.config?.label_overrides?.title || w.title,
+            scope: "page",
+            drill_level: currentStack.length,
+            is_active: true,
+          },
+        ];
       });
     }
   };
@@ -626,11 +705,15 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
     if (stack.length === 0) return;
     setCrossFilters((prev) => {
       const withoutThisWidget = prev.filter((cf) => cf.source_widget_id !== w.id);
-      const nextEntries = stack.map((item) => ({
+      const nextEntries = stack.map((item, idx) => ({
         field_name: item.field,
         operator: "eq",
         value: item.value,
         source_widget_id: w.id,
+        source_widget_title: w.config?.label_overrides?.title || w.title,
+        scope: "dashboard" as const,
+        drill_level: idx + 1,
+        is_active: true,
       }));
       return [...withoutThisWidget, ...nextEntries];
     });
@@ -654,13 +737,24 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
 
   const visibilityMap = useMemo(() => {
     const out: Record<string, { visible: boolean; hideMode: "collapse" | "placeholder"; placeholderText?: string }> = {};
+    const widgetAnalysisUnits: Record<string, string> = {};
+    for (const pw of pageWidgets) {
+      const u =
+        widgetData[pw.id]?.table_data?.canonical_analysis_unit ||
+        widgetData[pw.id]?.drill?.effective_analysis_unit ||
+        pw.config?.table_settings?.analysis_unit ||
+        pw.drill_rule?.root_analysis_unit;
+      if (u) widgetAnalysisUnits[pw.id] = u;
+    }
     for (const w of pageWidgets) {
       const serverHidden = widgetData[w.id]?.hidden;
       const clientRes = evaluateWidgetVisibility(w, {
         activeFilters: compiledActiveFilters,
-        crossFilters: effectiveCrossFilters,
+        crossFilters: activeCrossItems,
         drillStates,
         userRoles: userRoleSlugs,
+        selectedProcesses: bpmnProcessMap,
+        widgetAnalysisUnits,
       });
       out[w.id] =
         typeof serverHidden === "boolean" && !serverHidden === clientRes.visible
@@ -668,7 +762,7 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
           : clientRes;
     }
     return out;
-  }, [pageWidgets, widgetData, compiledActiveFilters, effectiveCrossFilters, drillStates, userRoleSlugs]);
+  }, [pageWidgets, widgetData, compiledActiveFilters, activeCrossItems, drillStates, userRoleSlugs, bpmnProcessMap]);
 
   const visiblePageWidgets = useMemo(
     () =>
@@ -734,17 +828,36 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
       return (Number(la?.y || 0) - Number(lb?.y || 0)) || (Number(la?.x || 0) - Number(lb?.x || 0));
     });
 
+    // Proportional horizontal reflow map for rows with collapsed conditional widgets
+    const reflowedRowCoords: Record<string, { x: number; w: number }> = {};
+    if (!editMode && collapsedByY.size > 0) {
+      for (const cy of Array.from(collapsedByY)) {
+        const siblings = sorted.filter((sw) => Number(getEffLayout(sw)?.y || 0) === cy);
+        if (siblings.length === 0) continue;
+        const totalOrigW = siblings.reduce((acc, sw) => acc + Math.max(2, Number(getEffLayout(sw)?.w || 4)), 0);
+        if (totalOrigW > 0 && totalOrigW < colsCount) {
+          let cursorX = 0;
+          siblings.forEach((sw, idx) => {
+            const origW = Math.max(2, Number(getEffLayout(sw)?.w || 4));
+            const newW =
+              idx === siblings.length - 1
+                ? Math.max(2, colsCount - cursorX)
+                : Math.max(2, Math.floor((origW / totalOrigW) * colsCount));
+            reflowedRowCoords[sw.id] = { x: cursorX, w: newW };
+            cursorX += newW;
+          });
+        }
+      }
+    }
+
     const lg = sorted.map((w) => {
       const eff = getEffLayout(w);
       let rawW = Math.max(2, Math.min(Number(eff?.w || 4), colsCount));
       let rawX = Math.max(0, Math.min(Number(eff?.x || 0), Math.max(0, colsCount - rawW)));
       const rawY = Math.max(0, Number(eff?.y || 0));
-      if (!editMode && collapsedByY.has(rawY)) {
-        const siblingsInRow = sorted.filter((sw) => Number(getEffLayout(sw)?.y || 0) === rawY);
-        if (siblingsInRow.length === 1 && rawW < colsCount) {
-          rawW = colsCount;
-          rawX = 0;
-        }
+      if (!editMode && reflowedRowCoords[w.id]) {
+        rawW = reflowedRowCoords[w.id].w;
+        rawX = reflowedRowCoords[w.id].x;
       }
       const hasFooter = Boolean(
         w.config?.advanced?.narrative_fa ||
@@ -1675,31 +1788,40 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
                 </button>
               </div>
             ) : (
-              <WidgetRenderer
-                chartType={effType}
-                columns={wd?.columns || []}
-                rows={wd?.rows || []}
-                styleConfig={customStyle}
-                vizConfig={w.config.visualization}
-                visualSpec={w.query.visual_spec}
-                dashboardSettings={dash.settings}
-                tableSettings={w.config.table_settings}
-                labelOverrides={w.config.label_overrides}
-                initialTableData={wd?.table_data}
-                compositeFilter={compositeFilter}
-                drillStack={drillStates[w.id] || []}
-                personalOverride={personalOverlay}
-                onPointClick={(field, val) => handleWidgetPointClick(w, field, val)}
-                widgetId={w.id}
-                datasetId={w.dataset_id || undefined}
-                datasetFields={datasets.find((d) => d.id === w.dataset_id)?.fields}
-                activeFilters={compiledActiveFilters}
-                crossFilters={effectiveCrossFilters}
-                bpmnAnalytics={wd?.bpmn_analytics}
-                onProcessSelect={(proc) => handleBpmnProcessSelect(w, proc)}
-                onFieldMappingOverride={(ov) => handleBpmnFieldOverride(w, ov)}
-                onBpmnMappingSaved={(savedCfg) => handleBpmnMappingSaved(w, savedCfg)}
-              />
+              (() => {
+                const curDepth = (drillStates[w.id] || []).length;
+                const lvlRule = (w.drill_rule?.level_rules || []).find((r) => r.level === curDepth);
+                const mergedTableSettings = lvlRule?.table_settings
+                  ? { ...(w.config.table_settings || {}), ...lvlRule.table_settings }
+                  : w.config.table_settings;
+                return (
+                  <WidgetRenderer
+                    chartType={effType}
+                    columns={wd?.columns || []}
+                    rows={wd?.rows || []}
+                    styleConfig={customStyle}
+                    vizConfig={w.config.visualization}
+                    visualSpec={w.query.visual_spec}
+                    dashboardSettings={dash.settings}
+                    tableSettings={mergedTableSettings}
+                    labelOverrides={w.config.label_overrides}
+                    initialTableData={wd?.table_data}
+                    compositeFilter={effectiveCompositeFilter}
+                    drillStack={drillStates[w.id] || []}
+                    personalOverride={personalOverlay}
+                    onPointClick={(field, val) => handleWidgetPointClick(w, field, val)}
+                    widgetId={w.id}
+                    datasetId={w.dataset_id || undefined}
+                    datasetFields={datasets.find((d) => d.id === w.dataset_id)?.fields}
+                    activeFilters={compiledActiveFilters}
+                    crossFilters={effectiveCrossFilters}
+                    bpmnAnalytics={wd?.bpmn_analytics}
+                    onProcessSelect={(proc) => handleBpmnProcessSelect(w, proc)}
+                    onFieldMappingOverride={(ov) => handleBpmnFieldOverride(w, ov)}
+                    onBpmnMappingSaved={(savedCfg) => handleBpmnMappingSaved(w, savedCfg)}
+                  />
+                );
+              })()
             )}
           </ErrorBoundary>
         </div>
@@ -2194,6 +2316,7 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
         onResetAll={() => {
           setFilterValues({});
           setCrossFilters([]);
+          setCrossFilterLogic("AND");
           setCompositeFilter(null);
           setDrillStates({});
           setWidgetChartOverrides({});
@@ -2203,6 +2326,13 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
         onClearCrossFilter={(idx) =>
           setCrossFilters((prev) => (idx === undefined ? [] : prev.filter((_, i) => i !== idx)))
         }
+        onToggleCrossFilter={(idx) =>
+          setCrossFilters((prev) =>
+            prev.map((cf, i) => (i === idx ? { ...cf, is_active: cf.is_active === false } : cf))
+          )
+        }
+        crossFilterLogic={crossFilterLogic}
+        onChangeCrossFilterLogic={setCrossFilterLogic}
         compositeFilter={compositeFilter}
         onChangeCompositeFilter={setCompositeFilter}
         drillSyncedFilters={drillSyncedFilters}
@@ -2269,6 +2399,7 @@ export default function DashboardWorkspace({ dashboardId }: { dashboardId: strin
                 widget={selectedWidget}
                 datasets={datasets}
                 pages={dash.pages}
+                allWidgets={pageWidgets.map((pw) => ({ id: pw.id, title: pw.title, chart_type: pw.chart_type }))}
                 bpmnAnalytics={widgetData[selectedWidget.id]?.bpmn_analytics}
                 onClose={() => setSelectedWidgetId(null)}
                 onUpdated={loadDashboard}

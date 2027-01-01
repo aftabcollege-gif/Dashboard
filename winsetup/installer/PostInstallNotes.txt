@@ -1,4 +1,4 @@
-Org Dashboard Management (NexusBI) v2.0.0 has been installed!
+Org Dashboard Management (NexusBI) v2.1.0 has been installed!
 
 - Zero Prerequisites: Bundled Python 3.11, DuckDB, Node.js, and VC++ Runtime are self-contained.
 - Windows Server Mode (Automatic):

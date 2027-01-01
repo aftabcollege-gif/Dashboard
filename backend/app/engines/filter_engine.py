@@ -243,8 +243,13 @@ def evaluate_visibility_rules(
     user_role: Optional[str] = None,
     user_roles: Optional[list[str]] = None,
     analysis_unit: str = "row",
+    drill_states: Optional[dict[str, list[dict[str, Any]]]] = None,
+    cross_filters: Optional[list[dict[str, Any]]] = None,
+    widget_id: Optional[str] = None,
+    user_org_units: Optional[list[str]] = None,
+    selected_processes: Optional[dict[str, str]] = None,
 ) -> bool:
-    """Server-side mirror of Frontend conditional widget visibility engine (Part 5) used in Exports."""
+    """Server-side mirror of Frontend conditional widget visibility engine used in Exports."""
     if not visibility_rules or not isinstance(visibility_rules, dict):
         return True
     if visibility_rules.get("enabled") is False:
@@ -262,64 +267,15 @@ def evaluate_visibility_rules(
     if user_role:
         role_set.add(str(user_role).strip().lower())
 
-    def _eval_node(node: dict[str, Any]) -> bool:
-        if not isinstance(node, dict) or node.get("enabled") is False:
-            return True
-        sub = node.get("rules") or node.get("children") or node.get("conditions")
-        if isinstance(sub, list):
-            logic = str(node.get("logic") or "AND").upper()
-            active_subs = [c for c in sub if isinstance(c, dict) and c.get("enabled") is not False]
-            if not active_subs:
-                return True
-            if logic == "OR":
-                return any(_eval_node(c) for c in active_subs)
-            return all(_eval_node(c) for c in active_subs)
+    def _norm_unit_tok(u: Any) -> str:
+        s = str(u or "row").strip().lower()
+        if s in ("case", "process_instance", "object", "request"):
+            return "process_instance"
+        if s in ("row", "process_step", "step", "event", "record"):
+            return "process_step"
+        return s
 
-        rule_type = str(node.get("type") or "filter").lower()
-        op = str(node.get("operator") or "eq").lower()
-        target = node.get("value")
-
-        if rule_type == "drill_level":
-            try:
-                lvl = int(target or 0)
-            except Exception:
-                return True
-            if op == "eq":
-                return drill_depth == lvl
-            if op == "neq":
-                return drill_depth != lvl
-            if op == "gt":
-                return drill_depth > lvl
-            if op == "gte":
-                return drill_depth >= lvl
-            if op == "lt":
-                return drill_depth < lvl
-            if op == "lte":
-                return drill_depth <= lvl
-            return True
-
-        if rule_type == "role":
-            t_roles = {str(x).strip().lower() for x in (target if isinstance(target, list) else [target]) if x is not None and str(x).strip()}
-            if not t_roles:
-                return True
-            if op in ("eq", "in"):
-                return bool(role_set & t_roles)
-            if op in ("neq", "not_in"):
-                return not bool(role_set & t_roles)
-            return True
-
-        if rule_type == "analysis_unit":
-            cur_u = str(analysis_unit or "row").strip().lower()
-            t_u = str(target or "").strip().lower()
-            if op == "neq":
-                return cur_u != t_u
-            return cur_u == t_u
-
-        field_name = str(node.get("field_name") or node.get("field") or "")
-        filter_id = node.get("filter_id")
-        cur_vals = _extract_condition_values_from_filters(active_filters, field_name, filter_id=filter_id)
-        cur_str = [str(v).strip() for v in cur_vals if v is not None and str(v).strip() != ""]
-
+    def _match_str_values(cur_str: list[str], op: str, target: Any) -> bool:
         if op in ("is_empty", "is_null", "empty"):
             return len(cur_str) == 0
         if op in ("not_empty", "is_not_empty", "not_null"):
@@ -356,6 +312,130 @@ def evaluate_visibility_rules(
             except Exception:
                 return False
         return True
+
+    def _eval_node(node: dict[str, Any]) -> bool:
+        if not isinstance(node, dict) or node.get("enabled") is False:
+            return True
+        sub = node.get("rules") or node.get("children") or node.get("conditions")
+        if isinstance(sub, list):
+            logic = str(node.get("logic") or "AND").upper()
+            active_subs = [c for c in sub if isinstance(c, dict) and c.get("enabled") is not False]
+            if not active_subs:
+                return True
+            if logic == "OR":
+                return any(_eval_node(c) for c in active_subs)
+            return all(_eval_node(c) for c in active_subs)
+
+        rule_type = str(node.get("type") or "filter").lower()
+        op = str(node.get("operator") or "eq").lower()
+        target = node.get("value")
+
+        if rule_type == "drill_level":
+            target_wid = node.get("source_widget_id") or node.get("widget_id") or widget_id
+            if drill_states is not None and target_wid and target_wid in drill_states:
+                eff_depth = len(drill_states.get(target_wid) or [])
+            else:
+                eff_depth = drill_depth
+            try:
+                lvl = int(target or 0)
+            except Exception:
+                return True
+            if op == "in" and isinstance(target, list):
+                return eff_depth in [int(x) for x in target]
+            if op == "eq":
+                return eff_depth == lvl
+            if op == "neq":
+                return eff_depth != lvl
+            if op == "gt":
+                return eff_depth > lvl
+            if op == "gte":
+                return eff_depth >= lvl
+            if op == "lt":
+                return eff_depth < lvl
+            if op == "lte":
+                return eff_depth <= lvl
+            return True
+
+        if rule_type == "role":
+            t_roles = {str(x).strip().lower() for x in (target if isinstance(target, list) else [target]) if x is not None and str(x).strip()}
+            if not t_roles:
+                return True
+            if op in ("eq", "in"):
+                return bool(role_set & t_roles)
+            if op in ("neq", "not_in"):
+                return not bool(role_set & t_roles)
+            return True
+
+        if rule_type == "analysis_unit":
+            cur_u = _norm_unit_tok(analysis_unit)
+            if op == "in" and isinstance(target, list):
+                return cur_u in [_norm_unit_tok(x) for x in target]
+            t_u = _norm_unit_tok(target)
+            if op == "neq":
+                return cur_u != t_u
+            return cur_u == t_u
+
+        if rule_type == "widget_selection":
+            src_wid = str(node.get("source_widget_id") or node.get("widget_id") or "").strip()
+            field_name = str(node.get("field_name") or node.get("field") or "").strip()
+            pool = [
+                f for f in (cross_filters or active_filters or [])
+                if isinstance(f, dict)
+                and f.get("is_active") is not False
+                and (not src_wid or str(f.get("source_widget_id") or "") == src_wid)
+                and (not field_name or str(f.get("field_name") or f.get("field") or "") == field_name)
+            ]
+            cur_vals: list[Any] = []
+            for p in pool:
+                v = p.get("value")
+                if isinstance(v, list):
+                    cur_vals.extend(v)
+                elif v is not None and v != "":
+                    cur_vals.append(v)
+            cur_str = [str(v).strip() for v in cur_vals if v is not None and str(v).strip() != ""]
+            return _match_str_values(cur_str, op, target)
+
+        if rule_type == "org_unit":
+            f_hint = str(node.get("field_name") or node.get("field") or "").strip()
+            cand_fields = [f_hint] if f_hint else ["office_name", "office", "deputy_name", "deputy", "unit_name", "org_unit", "دفتر محل خدمت", "معاونت محل خدمت", "واحد سازمانی"]
+            vals: list[str] = [str(u).strip() for u in (user_org_units or []) if str(u).strip()]
+            for cf in cand_fields:
+                for v in _extract_condition_values_from_filters(active_filters, cf):
+                    if str(v).strip():
+                        vals.append(str(v).strip())
+            return _match_str_values(list(dict.fromkeys(vals)), op, target)
+
+        if rule_type == "process_type":
+            f_hint = str(node.get("field_name") or node.get("field") or "").strip()
+            cand_fields = [f_hint] if f_hint else ["process_name", "process_type", "workflow_name", "نام فرایند", "نوع فرایند"]
+            vals: list[str] = []
+            if selected_processes:
+                src_wid = str(node.get("source_widget_id") or "").strip()
+                if src_wid and selected_processes.get(src_wid):
+                    vals.append(str(selected_processes[src_wid]).strip())
+                elif not src_wid:
+                    vals.extend(str(v).strip() for v in selected_processes.values() if v)
+            for cf in cand_fields:
+                for v in _extract_condition_values_from_filters(active_filters, cf):
+                    if str(v).strip():
+                        vals.append(str(v).strip())
+            return _match_str_values(list(dict.fromkeys(vals)), op, target)
+
+        if rule_type == "execution_status":
+            f_hint = str(node.get("field_name") or node.get("field") or "").strip()
+            cand_fields = [f_hint] if f_hint else ["current_status", "status", "execution_status", "وضعیت", "وضعیت فعلی"]
+            vals: list[str] = []
+            for cf in cand_fields:
+                for v in _extract_condition_values_from_filters(active_filters, cf):
+                    if str(v).strip():
+                        vals.append(str(v).strip())
+            return _match_str_values(list(dict.fromkeys(vals)), op, target)
+
+        field_name = str(node.get("field_name") or node.get("field") or "")
+        filter_id = node.get("filter_id")
+        cur_vals = _extract_condition_values_from_filters(active_filters, field_name, filter_id=filter_id)
+        cur_str = [str(v).strip() for v in cur_vals if v is not None and str(v).strip() != ""]
+        return _match_str_values(cur_str, op, target)
 
     return _eval_node(visibility_rules)
 

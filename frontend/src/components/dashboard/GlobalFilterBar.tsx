@@ -20,6 +20,17 @@ interface DrillSyncedFilterItem {
   drill_level?: number;
 }
 
+interface CrossFilterChip {
+  field_name: string;
+  operator: string;
+  value: any;
+  source_widget_id: string;
+  source_widget_title?: string;
+  scope?: "page" | "dashboard" | "widget";
+  drill_level?: number;
+  is_active?: boolean;
+}
+
 interface Props {
   dashboardId: string;
   pageId: string;
@@ -28,8 +39,11 @@ interface Props {
   filterValues: Record<string, any>;
   onChangeValue: (filterId: string, val: any) => void;
   onResetAll: () => void;
-  crossFilters: { field_name: string; operator: string; value: any; source_widget_id: string }[];
+  crossFilters: CrossFilterChip[];
   onClearCrossFilter: (idx?: number) => void;
+  onToggleCrossFilter?: (idx: number) => void;
+  crossFilterLogic?: "AND" | "OR";
+  onChangeCrossFilterLogic?: (logic: "AND" | "OR") => void;
   compositeFilter?: CompositeFilterGroup | null;
   onChangeCompositeFilter?: (next: CompositeFilterGroup | null) => void;
   drillSyncedFilters?: DrillSyncedFilterItem[];
@@ -279,6 +293,9 @@ export default function GlobalFilterBar({
   onResetAll,
   crossFilters,
   onClearCrossFilter,
+  onToggleCrossFilter,
+  crossFilterLogic = "AND",
+  onChangeCrossFilterLogic,
   compositeFilter,
   onChangeCompositeFilter,
   drillSyncedFilters = [],
@@ -606,21 +623,63 @@ export default function GlobalFilterBar({
         </div>
       )}
 
-      {/* Active Cross-Filter Pills */}
+      {/* Active Cross-Filter Pills (with source widget metadata, active toggle & multi-widget AND/OR) */}
       {crossFilters.length > 0 && (
         <div className="flex flex-wrap items-center gap-2 pt-1 border-t" style={{ borderColor: "var(--bi-border)" }}>
           <span className="text-[11px] font-semibold flex items-center gap-1 text-sky-500">
-            <Sparkles className="w-3 h-3" /> {isFa ? "فیلتر متقاطع فعال روی داشبورد:" : "Cross-Filtering Active:"}
+            <Sparkles className="w-3 h-3" /> {isFa ? "فیلتر متقاطع ویجت‌ها:" : "Widget Cross-Filters:"}
           </span>
-          {crossFilters.map((cf, i) => (
-            <span
-              key={i}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-sky-500/15 text-sky-600 dark:text-sky-400"
-            >
-              {cf.field_name} = {String(cf.value)}
-              <button onClick={() => onClearCrossFilter(i)}><X className="w-3 h-3" /></button>
-            </span>
-          ))}
+          {crossFilters.length > 1 && onChangeCrossFilterLogic && (
+            <div className="inline-flex rounded border overflow-hidden text-[10px] font-bold" style={{ borderColor: "var(--bi-border)" }}>
+              {(["AND", "OR"] as const).map((lg) => (
+                <button
+                  key={lg}
+                  type="button"
+                  onClick={() => onChangeCrossFilterLogic(lg)}
+                  className="px-1.5 py-0.5 transition"
+                  style={{
+                    background: crossFilterLogic === lg ? (lg === "OR" ? "#7c3aed" : "var(--bi-primary)") : "transparent",
+                    color: crossFilterLogic === lg ? "#fff" : "var(--bi-text)",
+                  }}
+                >
+                  {lg}
+                </button>
+              ))}
+            </div>
+          )}
+          {crossFilters.map((cf, i) => {
+            const isActive = cf.is_active !== false;
+            return (
+              <span
+                key={`${cf.source_widget_id}-${cf.field_name}-${i}`}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border transition ${
+                  isActive
+                    ? "bg-sky-500/15 text-sky-600 dark:text-sky-400 border-sky-500/30"
+                    : "bg-slate-500/10 text-slate-500 line-through border-slate-500/20 opacity-65"
+                }`}
+              >
+                {onToggleCrossFilter && (
+                  <button
+                    type="button"
+                    onClick={() => onToggleCrossFilter(i)}
+                    className="text-[9px] px-1 rounded bg-black/10 dark:bg-white/10"
+                    title={isFa ? "فعال/غیرفعال موقت" : "Toggle active"}
+                  >
+                    {isActive ? "●" : "○"}
+                  </button>
+                )}
+                {cf.source_widget_title && <span className="opacity-75">[{cf.source_widget_title}]</span>}
+                {cf.drill_level !== undefined && <span className="text-[9px] opacity-70">L{cf.drill_level}</span>}
+                <span>{cf.field_name} = {String(cf.value)}</span>
+                {cf.scope && (
+                  <span className="text-[9px] opacity-70">
+                    ({cf.scope === "dashboard" ? (isFa ? "داشبورد" : "dash") : cf.scope === "widget" ? (isFa ? "ویجت" : "wid") : (isFa ? "صفحه" : "pg")})
+                  </span>
+                )}
+                <button onClick={() => onClearCrossFilter(i)}><X className="w-3 h-3" /></button>
+              </span>
+            );
+          })}
           <button onClick={() => onClearCrossFilter()} className="text-[11px] underline opacity-75">
             {isFa ? "پاک کردن همه" : "Clear all"}
           </button>

@@ -368,7 +368,8 @@ def build_visual_query_sql(
 
     proj_sql = ", ".join(base_proj_parts) if base_proj_parts else "*"
     eff_unit = str(override_analysis_unit or visual_spec.get("analysis_unit") or "row").strip().lower()
-    is_case_unit = eff_unit in ("case", "object", "request", "process_case")
+    is_process_type_unit = eff_unit in ("process_type", "process", "type")
+    is_case_unit = eff_unit in ("case", "object", "request", "process_case", "process_instance", "instance") or is_process_type_unit
 
     if is_case_unit and not raw_mode:
         suggested = suggest_canonical_mapping(

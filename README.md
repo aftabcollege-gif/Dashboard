@@ -1,14 +1,14 @@
-# Enterprise Intelligence Dashboard Platform (NexusBI Enterprise v1.2.0)
+# Enterprise Intelligence Dashboard Platform (مدیریت داشبوردهای سازمان / NexusBI Enterprise v2.1.0)
 
-Production-grade, decoupled Business Intelligence, Process Intelligence (BPMN), and SOC Tier 1/2 Platform built with **FastAPI**, **DuckDB OLAP Warehouse**, **PostgreSQL / SQLite Metadata DB (Alembic 0007)**, **Redis / Smart Cache**, **Next.js 16**, **Apache ECharts**, and **Active Directory / Persian Enterprise RBAC**.
+Production-grade, decoupled Business Intelligence, Process Intelligence (BPMN), Performance Evaluation, and SOC Tier 1/2 Platform built with **FastAPI**, **DuckDB OLAP Warehouse**, **PostgreSQL / SQLite Metadata DB (Alembic 0013)**, **Redis / Smart Cache**, **Next.js 16**, **Apache ECharts**, and **Dynamic Org-Chart Hierarchical RLS / Active Directory / Persian Enterprise RBAC**.
 
 ---
 
 ## Live Architecture Overview (Three-Layer Separation)
 
 1. **Layer 1 — Application Metadata DB (`backend/app/models/`, `backend/alembic/versions/`)**:
-   - SQLAlchemy 2.x + Alembic (`0007_enterprise_platform_v12`) supporting **PostgreSQL 16** and zero-config local **SQLite WAL**.
-   - Stores Users, Roles, Groups, Resource Permissions, AD Connections, RLS/CLS Policies, Workspaces, Dashboards, Named Layouts, Widgets, Themes, Composite Datasets, Background Jobs, BPMN Bottleneck Rules & Layouts, SOC Tier 1/2 Alerts/Incidents/CVE Exposures, Action Items, and Audit Telemetry.
+   - SQLAlchemy 2.x + Alembic (`0013_enterprise_v2_comprehensive`) supporting **PostgreSQL 16** and zero-config local **SQLite WAL**.
+   - Stores Users, Roles, Groups, Dynamic Org-Chart Sources/Units/Assignments, Unified Session Security Policy, Resource Permissions, AD Connections, RLS/CLS Policies, Workspaces, Dashboards, Named Layouts, Widgets (with conditional visibility, label overrides, enterprise table settings, and 3-grain drill rules), Themes, Composite Datasets, Background Jobs, BPMN Bottleneck Rules & Layouts, SOC Tier 1/2 Alerts/Incidents/CVE Exposures, Performance Evaluation Configs/Appeals, Action Items, and Audit Telemetry.
 2. **Layer 2 — Independent Analytical Data Warehouse (`backend/app/engines/warehouse.py`)**:
    - Powered by embedded **DuckDB** columnar OLAP engine.
    - Completely isolated from operational sources and application UI; updated exclusively via decoupled ETL pipelines and file ingestion with atomic staging-to-production table swaps.

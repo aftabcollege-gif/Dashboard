@@ -228,12 +228,18 @@ class WidgetTableRequest(BaseModel):
     drill_stack: list[dict[str, Any]] = []
     composite_filter: Optional[dict[str, Any]] = None
     analysis_unit: Optional[str] = None
+    analysis_unit_override: Optional[str] = None
     page: int = 1
     page_size: int = 50
     sort_by: Optional[str] = None
     sort_dir: str = "DESC"
+    sort_specs: Optional[list[dict[str, Any]]] = None
     search: Optional[str] = None
-    column_filters: Optional[dict[str, Any]] = None
+    column_filters: Optional[Any] = None
+    group_by: Optional[list[str]] = None
+    group_path: Optional[list[dict[str, Any]]] = None
+    group_sort_by: Optional[str] = None
+    group_sort_dir: str = "DESC"
 
 
 class WidgetDrillDetailsRequest(BaseModel):
@@ -281,6 +287,7 @@ class BatchExecuteRequest(BaseModel):
     composite_filter: Optional[dict[str, Any]] = None
     drill_states: dict[str, list[dict[str, Any]]] = {}  # widget_id -> drill_stack
     widget_analysis_units: dict[str, str] = {}
+    widget_table_params: dict[str, dict[str, Any]] = {}
     use_cache: bool = True
     bpmn_process_map: dict[str, str] = {}
     bpmn_field_overrides_map: dict[str, dict[str, Any]] = {}
@@ -1121,6 +1128,7 @@ def execute_public_dashboard_batch(
         )
         visual_spec = dict(wq.visual_spec_json) if wq and isinstance(wq.visual_spec_json, dict) else {}
         d_stack = body.drill_states.get(w.id, [])
+        raw_tbl_settings = (wcfg.table_settings_json if wcfg else None) or {}
         drill_info = resolve_drill_state(
             db,
             None,
@@ -1128,11 +1136,13 @@ def execute_public_dashboard_batch(
             wdr,
             d_stack,
             widget_default_analysis_unit=visual_spec.get("analysis_unit"),
+            table_settings=raw_tbl_settings,
             public_mode=True,
         )
         eff_dim = drill_info["effective_dimension"]
         eff_chart = drill_info["effective_chart_type"]
         eff_unit = (body.widget_analysis_units or {}).get(w.id) or drill_info["effective_analysis_unit"]
+        eff_tbl_settings = drill_info.get("effective_table_settings") or raw_tbl_settings
 
         eff_filters = list(body.active_filters or [])
         for cf in body.cross_filters or []:
@@ -1165,17 +1175,18 @@ def execute_public_dashboard_batch(
                         field_overrides=(body.bpmn_field_overrides_map or {}).get(w.id),
                         widget_id=w.id,
                     )
-                elif eff_chart == "table" and (
+                elif eff_chart in ("table", "enterprise_table") and (
                     drill_info["is_raw_level"]
                     or not visual_spec.get("x_field")
                     or visual_spec.get("aggregation") in (None, "", "RAW", "NONE")
-                    or (wcfg and (wcfg.table_settings_json or {}).get("mode") == "enterprise_table")
+                    or eff_tbl_settings.get("mode") == "enterprise_table"
+                    or eff_unit == "process_type"
                 ):
                     data = execute_enterprise_table_query(
                         db,
                         ds,
                         public_mode=True,
-                        table_settings=(wcfg.table_settings_json if wcfg else None) or {},
+                        table_settings=eff_tbl_settings,
                         visual_spec=visual_spec,
                         filters=eff_filters,
                         composite_filter=body.composite_filter or visual_spec.get("composite_filter"),
@@ -1220,6 +1231,8 @@ def execute_public_dashboard_batch(
                 "can_drill_down": drill_info["can_drill_down"],
                 "effective_dimension": eff_dim,
                 "effective_analysis_unit": eff_unit,
+                "canonical_analysis_unit": drill_info.get("canonical_analysis_unit"),
+                "effective_table_settings": eff_tbl_settings,
                 "sync_filters": drill_info["sync_filters"],
             },
             **data,
@@ -2073,6 +2086,7 @@ def _execute_single_widget(
                 detail=f"Permission denied for dataset '{ds.name}' ({ds_dec.reason})",
             )
 
+    raw_tbl_settings = (wcfg.table_settings_json if wcfg else None) or {}
     try:
         drill_info = resolve_drill_state(
             db,
@@ -2081,6 +2095,7 @@ def _execute_single_widget(
             wdr,
             drill_stack,
             widget_default_analysis_unit=visual_spec_raw.get("analysis_unit"),
+            table_settings=raw_tbl_settings,
         )
     except PermissionError as exc:
         record_audit(
@@ -2106,7 +2121,7 @@ def _execute_single_widget(
         composite_filter=composite_filter,
     )
     eff_unit = analysis_unit_override or drill_info.get("effective_analysis_unit") or "row"
-    tbl_settings = (wcfg.table_settings_json if wcfg else None) or {}
+    tbl_settings = drill_info.get("effective_table_settings") or raw_tbl_settings
     label_overrides = (wcfg.label_overrides_json if wcfg else None) or {}
 
     t0 = time.perf_counter()
@@ -2125,11 +2140,18 @@ def _execute_single_widget(
             visual_spec["composite_filter"] = scoped_comp
         is_bpmn_chart = drill_info["effective_chart_type"] == "bpmn"
         is_bpmn_raw = is_bpmn_chart and not drill_info["is_raw_level"]
-        is_enterprise_table = drill_info["effective_chart_type"] in ("table", "enterprise_table") and (
-            drill_info["is_raw_level"]
-            or not visual_spec.get("x_field")
-            or visual_spec.get("aggregation") in (None, "", "RAW", "NONE")
-            or tbl_settings.get("mode") == "enterprise_table"
+        is_enterprise_table = (
+            drill_info["effective_chart_type"] == "enterprise_table"
+            or (
+                drill_info["effective_chart_type"] == "table"
+                and (
+                    drill_info["is_raw_level"]
+                    or not visual_spec.get("x_field")
+                    or visual_spec.get("aggregation") in (None, "", "RAW", "NONE")
+                    or tbl_settings.get("mode") == "enterprise_table"
+                    or eff_unit == "process_type"
+                )
+            )
         )
         sec_bundle: dict[str, Any] = {}
         sql = ""
@@ -2242,11 +2264,18 @@ def _execute_single_widget(
                 )
             elif is_enterprise_table:
                 tp = dict(table_params or {})
+                eff_ts_exec = dict(tbl_settings or {})
+                if tp.get("hidden_columns"):
+                    eff_ts_exec["hidden_columns"] = list(
+                        dict.fromkeys(list(eff_ts_exec.get("hidden_columns") or []) + list(tp["hidden_columns"]))
+                    )
+                if tp.get("visible_columns"):
+                    eff_ts_exec["visible_columns"] = list(tp["visible_columns"])
                 res = execute_enterprise_table_query(
                     db,
                     ds,
                     user=user,
-                    table_settings=tbl_settings,
+                    table_settings=eff_ts_exec,
                     visual_spec=visual_spec,
                     filters=effective_filters,
                     composite_filter=scoped_comp,
@@ -2256,8 +2285,14 @@ def _execute_single_widget(
                     page_size=int(tp.get("page_size") or tbl_settings.get("page_size") or visual_spec.get("limit") or 50),
                     sort_by=tp.get("sort_by"),
                     sort_dir=str(tp.get("sort_dir") or "DESC"),
+                    sort_specs=tp.get("sort_specs"),
                     search=tp.get("search"),
                     column_filters=tp.get("column_filters"),
+                    group_by=tp.get("group_by"),
+                    group_path=tp.get("group_path"),
+                    group_sort_by=tp.get("group_sort_by"),
+                    group_sort_dir=str(tp.get("group_sort_dir") or "DESC"),
+                    export_limit=tp.get("export_limit"),
                 )
                 res["cache_hit"] = False
                 res["data_version"] = ds.data_version
@@ -2303,6 +2338,8 @@ def _execute_single_widget(
             "can_drill_down": drill_info["can_drill_down"],
             "effective_dimension": drill_info["effective_dimension"],
             "effective_analysis_unit": eff_unit,
+            "canonical_analysis_unit": drill_info.get("canonical_analysis_unit"),
+            "effective_table_settings": tbl_settings,
             "sync_filters": drill_info["sync_filters"],
             "drill_through_page_id": drill_info["drill_through_page_id"],
         },
@@ -2394,10 +2431,12 @@ def query_widget_enterprise_table(
     if not ds_dec.allowed and ds_dec.reason.startswith("explicit_deny"):
         raise HTTPException(status_code=403, detail=f"Permission denied for dataset '{ds.name}'")
 
+    raw_tbl_settings = (wcfg.table_settings_json if wcfg else None) or {}
     try:
         drill_info = resolve_drill_state(
             db, user, w, wdr, body.drill_stack,
             widget_default_analysis_unit=visual_spec.get("analysis_unit"),
+            table_settings=raw_tbl_settings,
         )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
@@ -2405,13 +2444,14 @@ def query_widget_enterprise_table(
     eff_filters, scoped_comp = _build_effective_widget_filters(
         db, w, body.active_filters, body.cross_filters, drill_info["drill_filters"], composite_filter=body.composite_filter
     )
-    eff_unit = body.analysis_unit or drill_info.get("effective_analysis_unit") or "row"
+    eff_unit = body.analysis_unit_override or body.analysis_unit or drill_info.get("effective_analysis_unit") or "row"
+    eff_tbl_settings = drill_info.get("effective_table_settings") or raw_tbl_settings
     try:
         return execute_enterprise_table_query(
             db,
             ds,
             user=user,
-            table_settings=(wcfg.table_settings_json if wcfg else None) or {},
+            table_settings=eff_tbl_settings,
             visual_spec=visual_spec,
             filters=eff_filters,
             composite_filter=scoped_comp,
@@ -2421,8 +2461,13 @@ def query_widget_enterprise_table(
             page_size=body.page_size,
             sort_by=body.sort_by,
             sort_dir=body.sort_dir,
+            sort_specs=body.sort_specs,
             search=body.search,
             column_filters=body.column_filters,
+            group_by=body.group_by,
+            group_path=body.group_path,
+            group_sort_by=body.group_sort_by,
+            group_sort_dir=body.group_sort_dir,
         )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
@@ -2462,18 +2507,23 @@ def query_public_widget_enterprise_table(
         raise HTTPException(status_code=400, detail="Widget has no underlying dataset")
     if not _has_verified_public_override(db, dash_org_id, dash):
         _assert_dataset_public_safe(db, dash_org_id, ds)
+    raw_tbl_settings = (wcfg.table_settings_json if wcfg else None) or {}
     drill_info = resolve_drill_state(
-        db, None, w, wdr, body.drill_stack, widget_default_analysis_unit=visual_spec.get("analysis_unit"), public_mode=True
+        db, None, w, wdr, body.drill_stack,
+        widget_default_analysis_unit=visual_spec.get("analysis_unit"),
+        table_settings=raw_tbl_settings,
+        public_mode=True,
     )
     eff_filters, scoped_comp = _build_effective_widget_filters(
         db, w, body.active_filters, body.cross_filters, drill_info["drill_filters"], composite_filter=body.composite_filter
     )
-    eff_unit = body.analysis_unit or drill_info.get("effective_analysis_unit") or "row"
+    eff_unit = body.analysis_unit_override or body.analysis_unit or drill_info.get("effective_analysis_unit") or "row"
+    eff_tbl_settings = drill_info.get("effective_table_settings") or raw_tbl_settings
     return execute_enterprise_table_query(
         db,
         ds,
         public_mode=True,
-        table_settings=(wcfg.table_settings_json if wcfg else None) or {},
+        table_settings=eff_tbl_settings,
         visual_spec=visual_spec,
         filters=eff_filters,
         composite_filter=scoped_comp,
@@ -2483,8 +2533,13 @@ def query_public_widget_enterprise_table(
         page_size=body.page_size,
         sort_by=body.sort_by,
         sort_dir=body.sort_dir,
+        sort_specs=body.sort_specs,
         search=body.search,
         column_filters=body.column_filters,
+        group_by=body.group_by,
+        group_path=body.group_path,
+        group_sort_by=body.group_sort_by,
+        group_sort_dir=body.group_sort_dir,
     )
 
 
@@ -3127,6 +3182,7 @@ def execute_dashboard_batch(
                 bpmn_field_overrides=(body.bpmn_field_overrides_map or {}).get(w.id),
                 composite_filter=body.composite_filter,
                 analysis_unit_override=(body.widget_analysis_units or {}).get(w.id),
+                table_params=(body.widget_table_params or {}).get(w.id),
             )
             results[w.id] = r
             if r.get("cache_hit"):

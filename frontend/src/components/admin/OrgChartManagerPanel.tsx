@@ -10,7 +10,10 @@ import {
   ChevronRight,
   Clock,
   Database,
+  Edit3,
+  Eye,
   GitBranch,
+  History,
   Plus,
   RefreshCw,
   Save,
@@ -50,38 +53,59 @@ export default function OrgChartManagerPanel({ users, datasets }: Props) {
   const [assignments, setAssignments] = useState<any[]>([]);
   const [myScope, setMyScope] = useState<any>(null);
   const [validationReport, setValidationReport] = useState<any>(null);
+  const [auditLogs, setAuditLogs] = useState<any[]>([]);
 
-  // Unified Session & Org-Chart RLS Security Policy (Part 4 & Part 8)
+  // Unified Session & Org-Chart RLS Security Policy
   const [idleTimeoutMinutes, setIdleTimeoutMinutes] = useState<number>(120);
   const [warningBeforeSec, setWarningBeforeSec] = useState<number>(300);
   const [allowSessionExtend, setAllowSessionExtend] = useState<boolean>(true);
   const [enforceOrgRls, setEnforceOrgRls] = useState<boolean>(true);
   const [policySaving, setPolicySaving] = useState(false);
 
-  // Dynamic Org Chart Source Form (matches backend OrgChartSourceCreate exactly)
+  // Dynamic Org Chart Source Form (canonical contract: datasource_query | dataset)
   const [srcName, setSrcName] = useState("چارت سازمانی پویا");
-  const [srcMode, setSrcMode] = useState<"datasource_query" | "dataset_query">("datasource_query");
+  const [srcMode, setSrcMode] = useState<"datasource_query" | "dataset">("datasource_query");
   const [srcDataSourceId, setSrcDataSourceId] = useState("");
   const [srcDatasetId, setSrcDatasetId] = useState("");
   const [srcSql, setSrcSql] = useState("SELECT unit_id, unit_name, parent_id, unit_level FROM org_units");
   const [srcPersonnelSql, setSrcPersonnelSql] = useState("");
+
+  // Mapping fields (required + optional)
   const [unitIdCol, setUnitIdCol] = useState("unit_id");
   const [unitNameCol, setUnitNameCol] = useState("unit_name");
   const [parentIdCol, setParentIdCol] = useState("parent_id");
   const [unitLevelCol, setUnitLevelCol] = useState("unit_level");
+  const [sortOrderCol, setSortOrderCol] = useState("");
+  const [rootUnitId, setRootUnitId] = useState("");
+
+  const [personIdCol, setPersonIdCol] = useState("");
   const [personNameCol, setPersonNameCol] = useState("");
   const [usernameCol, setUsernameCol] = useState("");
+  const [postTitleCol, setPostTitleCol] = useState("");
   const [positionRoleCol, setPositionRoleCol] = useState("");
+  const [managerIdCol, setManagerIdCol] = useState("");
+  const [isActiveCol, setIsActiveCol] = useState("");
+
+  const [personPlacementLevel, setPersonPlacementLevel] = useState<"mapped_unit" | "leaf_only">("mapped_unit");
+  const [managerLinkMode, setManagerLinkMode] = useState<"subtree_manager" | "unit_head">("subtree_manager");
+  const [allowMultiAssignment, setAllowMultiAssignment] = useState<boolean>(true);
+  const [conflictPolicy, setConflictPolicy] = useState<"preserve_manual" | "overwrite_from_source">("preserve_manual");
+
   const [enforceSourceScope, setEnforceSourceScope] = useState(true);
   const [discoveredCols, setDiscoveredCols] = useState<string[]>([]);
   const [discoveredPersCols, setDiscoveredPersCols] = useState<string[]>([]);
   const [previewRows, setPreviewRows] = useState<any[]>([]);
+  const [syncPreview, setSyncPreview] = useState<any>(null);
   const [syncingId, setSyncingId] = useState<string | null>(null);
 
-  // Interactive Tree state
+  // Interactive Tree state + Selected Unit Edit/Delete
   const [treeSearch, setTreeSearch] = useState("");
   const [collapsedNodes, setCollapsedNodes] = useState<Record<string, boolean>>({});
   const [selectedUnitId, setSelectedUnitId] = useState<string>("");
+  const [editUnitName, setEditUnitName] = useState("");
+  const [editUnitParentId, setEditUnitParentId] = useState("");
+  const [editUnitLevel, setEditUnitLevel] = useState("unit");
+  const [deleteChildPolicy, setDeleteChildPolicy] = useState<"reparent_to_parent" | "delete_subtree" | "block_if_children">("reparent_to_parent");
 
   // Quick Manual Unit Create Form
   const [newUnitExtId, setNewUnitExtId] = useState("");
@@ -89,7 +113,7 @@ export default function OrgChartManagerPanel({ users, datasets }: Props) {
   const [newUnitParentId, setNewUnitParentId] = useState("");
   const [newUnitLevel, setNewUnitLevel] = useState("department");
 
-  // User Assignment Form (matches backend OrgAssignmentCreate exactly: unit_id is UUID!)
+  // User Assignment Form
   const [assignUserId, setAssignUserId] = useState("");
   const [assignUnitId, setAssignUnitId] = useState("");
   const [assignScopeMode, setAssignScopeMode] = useState<"subtree" | "self_only">("subtree");
@@ -99,12 +123,13 @@ export default function OrgChartManagerPanel({ users, datasets }: Props) {
   const loadAllOrgData = useCallback(async () => {
     setLoading(true);
     try {
-      const [dsRes, srcRes, treeRes, scopeRes, polRes] = await Promise.allSettled([
+      const [dsRes, srcRes, treeRes, scopeRes, polRes, auditRes] = await Promise.allSettled([
         apiFetch<any[]>("/data-sources"),
         apiFetch<{ sources: any[] }>("/org-chart/sources"),
         apiFetch<any>("/org-chart/tree"),
         apiFetch<any>("/org-chart/my-scope"),
         apiFetch<any>("/rbac/session-policy"),
+        apiFetch<{ logs: any[] }>("/org-chart/audit-history?limit=40"),
       ]);
       if (dsRes.status === "fulfilled") {
         const list = Array.isArray(dsRes.value) ? dsRes.value : [];
@@ -119,22 +144,19 @@ export default function OrgChartManagerPanel({ users, datasets }: Props) {
         setTreeData(Array.isArray(treeRes.value.tree) ? treeRes.value.tree : []);
         const uList = Array.isArray(treeRes.value.units) ? treeRes.value.units : [];
         setFlatUnits(uList);
-        if (uList.length > 0 && !assignUnitId) {
-          setAssignUnitId(uList[0].id);
-        }
+        if (uList.length > 0 && !assignUnitId) setAssignUnitId(uList[0].id);
         setAssignments(Array.isArray(treeRes.value.assignments) ? treeRes.value.assignments : []);
-        if (treeRes.value.validation) {
-          setValidationReport(treeRes.value.validation);
-        }
+        if (treeRes.value.validation) setValidationReport(treeRes.value.validation);
       }
-      if (scopeRes.status === "fulfilled") {
-        setMyScope(scopeRes.value);
-      }
+      if (scopeRes.status === "fulfilled") setMyScope(scopeRes.value);
       if (polRes.status === "fulfilled" && polRes.value) {
         setIdleTimeoutMinutes(Number(polRes.value.idle_timeout_minutes ?? 120));
         setWarningBeforeSec(Number(polRes.value.warning_before_seconds ?? 300));
         setAllowSessionExtend(Boolean(polRes.value.allow_session_extend ?? true));
         setEnforceOrgRls(Boolean(polRes.value.enforce_org_chart_rls ?? true));
+      }
+      if (auditRes.status === "fulfilled") {
+        setAuditLogs(Array.isArray(auditRes.value?.logs) ? auditRes.value.logs : []);
       }
     } finally {
       setLoading(false);
@@ -149,6 +171,34 @@ export default function OrgChartManagerPanel({ users, datasets }: Props) {
     if (users.length > 0 && !assignUserId) setAssignUserId(users[0].id);
     if (datasets.length > 0 && !srcDatasetId) setSrcDatasetId(datasets[0].id);
   }, [users, datasets]);
+
+  useEffect(() => {
+    const su = flatUnits.find((u) => u.id === selectedUnitId);
+    if (su) {
+      setEditUnitName(su.unit_name || "");
+      setEditUnitParentId(su.parent_unit_id || "");
+      setEditUnitLevel(su.unit_level || "unit");
+    }
+  }, [selectedUnitId, flatUnits]);
+
+  const currentMappingPayload = () => ({
+    unit_id_col: unitIdCol,
+    unit_name_col: unitNameCol,
+    parent_id_col: parentIdCol || "",
+    unit_level_col: unitLevelCol || "",
+    sort_order_col: sortOrderCol || "",
+    root_unit_id: rootUnitId.trim() || "",
+    person_id_col: personIdCol || "",
+    person_name_col: personNameCol || "",
+    person_username_col: usernameCol || "",
+    post_title_col: postTitleCol || "",
+    role_in_unit_col: positionRoleCol || "",
+    manager_id_col: managerIdCol || "",
+    is_active_col: isActiveCol || "",
+    person_placement_level: personPlacementLevel,
+    manager_link_mode: managerLinkMode,
+    allow_multi_assignment: allowMultiAssignment,
+  });
 
   const handleSavePolicy = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -179,23 +229,28 @@ export default function OrgChartManagerPanel({ users, datasets }: Props) {
         body: JSON.stringify({
           source_mode: srcMode,
           data_source_id: srcMode === "datasource_query" ? srcDataSourceId : null,
-          dataset_id: srcMode === "dataset_query" ? srcDatasetId : null,
+          dataset_id: srcMode === "dataset" ? srcDatasetId : null,
           sql_query: srcSql,
           personnel_sql_query: srcPersonnelSql,
           limit: 50,
         }),
       });
       setDiscoveredCols(res.columns || []);
-      setDiscoveredPersCols(res.personnel_columns?.length ? res.personnel_columns : (res.columns || []));
+      setDiscoveredPersCols(res.personnel_columns?.length ? res.personnel_columns : res.columns || []);
       setPreviewRows(res.sample_rows || []);
       const sug = res.suggested_mapping || {};
       if (sug.unit_id_col) setUnitIdCol(sug.unit_id_col);
       if (sug.unit_name_col) setUnitNameCol(sug.unit_name_col);
       if (sug.parent_id_col) setParentIdCol(sug.parent_id_col);
       if (sug.unit_level_col) setUnitLevelCol(sug.unit_level_col);
+      if (sug.sort_order_col) setSortOrderCol(sug.sort_order_col);
+      if (sug.person_id_col) setPersonIdCol(sug.person_id_col);
       if (sug.person_name_col) setPersonNameCol(sug.person_name_col);
-      if (sug.person_username_col || sug.username_col) setUsernameCol(sug.person_username_col || sug.username_col);
-      if (sug.role_in_unit_col || sug.position_role_col) setPositionRoleCol(sug.role_in_unit_col || sug.position_role_col);
+      if (sug.person_username_col) setUsernameCol(sug.person_username_col);
+      if (sug.post_title_col) setPostTitleCol(sug.post_title_col);
+      if (sug.role_in_unit_col) setPositionRoleCol(sug.role_in_unit_col);
+      if (sug.manager_id_col) setManagerIdCol(sug.manager_id_col);
+      if (sug.is_active_col) setIsActiveCol(sug.is_active_col);
       showToast(
         isFa
           ? `${(res.columns || []).length} ستون کشف شد و نگاشت پیشنهادی اعمال گردید`
@@ -203,6 +258,30 @@ export default function OrgChartManagerPanel({ users, datasets }: Props) {
       );
     } catch (err: any) {
       showToast(err?.message || "Query preview failed");
+    }
+  };
+
+  const handlePreviewSync = async (sourceId?: string) => {
+    try {
+      const res = sourceId
+        ? await apiFetch<any>(`/org-chart/sources/${sourceId}/preview-sync?conflict_policy=${conflictPolicy}`, { method: "POST" })
+        : await apiFetch<any>("/org-chart/preview-sync", {
+            method: "POST",
+            body: JSON.stringify({
+              source_mode: srcMode,
+              data_source_id: srcMode === "datasource_query" ? srcDataSourceId : null,
+              dataset_id: srcMode === "dataset" ? srcDatasetId : null,
+              sql_query: srcSql,
+              personnel_sql_query: srcPersonnelSql,
+              mapping_json: currentMappingPayload(),
+              conflict_policy: conflictPolicy,
+            }),
+          });
+      setSyncPreview(res);
+      if (res?.validation) setValidationReport(res.validation);
+      showToast(isFa ? "پیش‌نمایش ساختار و تغییرات آماده شد" : "Sync diff preview ready");
+    } catch (err: any) {
+      showToast(err?.message || "Sync preview failed");
     }
   };
 
@@ -215,18 +294,10 @@ export default function OrgChartManagerPanel({ users, datasets }: Props) {
           name: srcName,
           source_mode: srcMode,
           data_source_id: srcMode === "datasource_query" ? srcDataSourceId : null,
-          dataset_id: srcMode === "dataset_query" ? srcDatasetId : null,
+          dataset_id: srcMode === "dataset" ? srcDatasetId : null,
           sql_query: srcSql,
           personnel_sql_query: srcPersonnelSql,
-          mapping_json: {
-            unit_id_col: unitIdCol,
-            unit_name_col: unitNameCol,
-            parent_id_col: parentIdCol || "",
-            unit_level_col: unitLevelCol || "",
-            person_name_col: personNameCol || "",
-            person_username_col: usernameCol || "",
-            role_in_unit_col: positionRoleCol || "",
-          },
+          mapping_json: currentMappingPayload(),
           enforce_mandatory_scope: enforceSourceScope,
           is_active: true,
         }),
@@ -245,14 +316,18 @@ export default function OrgChartManagerPanel({ users, datasets }: Props) {
   const handleSyncSource = async (sourceId: string) => {
     setSyncingId(sourceId);
     try {
-      const res = await apiFetch<any>(`/org-chart/sources/${sourceId}/sync`, { method: "POST" });
+      const res = await apiFetch<any>(
+        `/org-chart/sources/${sourceId}/sync?conflict_policy=${conflictPolicy}`,
+        { method: "POST" }
+      );
       setValidationReport(res.validation || null);
+      setSyncPreview(null);
       const sm = res.summary || {};
-      const uCount = (sm.added_units ?? 0) + (sm.updated_units ?? 0) || sm.units_synced || sm.total_units || 0;
-      const aCount = sm.synced_assignments ?? sm.assignments_synced ?? 0;
+      const uCount = (sm.added_units ?? 0) + (sm.updated_units ?? 0);
+      const aCount = sm.synced_assignments ?? 0;
       showToast(
         isFa
-          ? `همگام‌سازی موفق: ${uCount} واحد و ${aCount} انتساب`
+          ? `همگام‌سازی موفق: ${uCount} واحد، ${aCount} انتساب (حفظ‌شده دستی: ${sm.preserved_manual ?? 0})`
           : `Synced ${uCount} units & ${aCount} assignments`
       );
       await loadAllOrgData();
@@ -295,6 +370,39 @@ export default function OrgChartManagerPanel({ users, datasets }: Props) {
     }
   };
 
+  const handleUpdateSelectedUnit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedUnitId || !editUnitName.trim()) return;
+    try {
+      await apiFetch(`/org-chart/units/${selectedUnitId}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          unit_name: editUnitName.trim(),
+          parent_unit_id: editUnitParentId || "",
+          unit_level: editUnitLevel,
+        }),
+      });
+      showToast(isFa ? "تغییرات واحد سازمانی ذخیره شد" : "Unit updated");
+      await loadAllOrgData();
+    } catch (err: any) {
+      showToast(err?.message || "Failed to update unit");
+    }
+  };
+
+  const handleDeleteSelectedUnit = async () => {
+    if (!selectedUnitId) return;
+    try {
+      await apiFetch(`/org-chart/units/${selectedUnitId}?child_policy=${deleteChildPolicy}`, {
+        method: "DELETE",
+      });
+      setSelectedUnitId("");
+      showToast(isFa ? "واحد سازمانی حذف شد" : "Unit deleted");
+      await loadAllOrgData();
+    } catch (err: any) {
+      showToast(err?.message || "Failed to delete unit");
+    }
+  };
+
   const handleCreateAssignment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!assignUserId || !assignUnitId) return;
@@ -313,6 +421,19 @@ export default function OrgChartManagerPanel({ users, datasets }: Props) {
       await loadAllOrgData();
     } catch (err: any) {
       showToast(err?.message || "Assignment failed");
+    }
+  };
+
+  const handleMoveOrToggleAssignment = async (asg: any, patch: Record<string, any>) => {
+    try {
+      await apiFetch(`/org-chart/assignments/${asg.id}`, {
+        method: "PUT",
+        body: JSON.stringify(patch),
+      });
+      showToast(isFa ? "انتساب پرسنل به‌روزرسانی شد" : "Assignment updated");
+      await loadAllOrgData();
+    } catch (err: any) {
+      showToast(err?.message || "Failed to update assignment");
     }
   };
 
@@ -393,9 +514,7 @@ export default function OrgChartManagerPanel({ users, datasets }: Props) {
               <Building2 className="w-3.5 h-3.5 text-blue-500 shrink-0" />
               <span className="font-bold truncate">{n.unit_name}</span>
               <span className="text-[10px] font-mono opacity-60">#{n.external_unit_id}</span>
-              {n.unit_level && (
-                <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-500/15">{n.unit_level}</span>
-              )}
+              {n.unit_level && <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-500/15">{n.unit_level}</span>}
             </div>
             <div className="flex items-center gap-1.5 shrink-0 text-[10px]">
               {unitAssigns.length > 0 && (
@@ -476,22 +595,31 @@ export default function OrgChartManagerPanel({ users, datasets }: Props) {
         </div>
       </form>
 
-      {/* 2. Dynamic Org-Chart Source Builder (Zero-Hardcode) */}
+      {/* 2. Dynamic Org-Chart Source Builder + Sync Preview */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <form onSubmit={handleCreateSource} className="bi-card p-5 space-y-3">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-sm font-bold flex items-center gap-2">
               <Database className="w-4 h-4 text-violet-500" />
               {isFa ? "تعریف منبع چارت سازمانی پویا (SQL / دیتاست)" : "Connect Dynamic Org-Chart Source"}
             </h2>
-            <button
-              type="button"
-              onClick={handlePreviewQuery}
-              className="px-2.5 py-1 rounded border font-semibold flex items-center gap-1 hover:opacity-80"
-              style={{ borderColor: "var(--bi-primary)", color: "var(--bi-primary)" }}
-            >
-              <RefreshCw className="w-3 h-3" /> {isFa ? "کشف ستون‌ها و پیش‌نمایش" : "Preview & Map"}
-            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handlePreviewQuery}
+                className="px-2.5 py-1 rounded border font-semibold flex items-center gap-1 hover:opacity-80"
+                style={{ borderColor: "var(--bi-primary)", color: "var(--bi-primary)" }}
+              >
+                <RefreshCw className="w-3 h-3" /> {isFa ? "کشف ستون‌ها" : "Discover Cols"}
+              </button>
+              <button
+                type="button"
+                onClick={() => handlePreviewSync()}
+                className="px-2.5 py-1 rounded border font-semibold flex items-center gap-1 text-violet-500 border-violet-500/40 hover:bg-violet-500/10"
+              >
+                <Eye className="w-3 h-3" /> {isFa ? "پیش‌نمایش درخت و Diff" : "Preview Diff"}
+              </button>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -514,7 +642,7 @@ export default function OrgChartManagerPanel({ users, datasets }: Props) {
                 style={{ borderColor: "var(--bi-border)" }}
               >
                 <option value="datasource_query">{isFa ? "منبع داده (Data Source) + کوئری SQL" : "Data Source + SQL Query"}</option>
-                <option value="dataset_query">{isFa ? "دیتاست انبار داده + کوئری SQL" : "Warehouse Dataset Query"}</option>
+                <option value="dataset">{isFa ? "دیتاست انبار داده + کوئری SQL" : "Warehouse Dataset"}</option>
               </select>
             </div>
           </div>
@@ -573,21 +701,29 @@ export default function OrgChartManagerPanel({ users, datasets }: Props) {
               dir="ltr"
               value={srcPersonnelSql}
               onChange={(e) => setSrcPersonnelSql(e.target.value)}
-              placeholder="SELECT unit_id, person_name, username, role FROM org_staff"
+              placeholder="SELECT unit_id, person_id, person_name, username, post_title, role, manager_id, is_active FROM org_staff"
               className="w-full px-2.5 py-1.5 rounded border bg-transparent font-mono text-[11px]"
               style={{ borderColor: "var(--bi-border)" }}
             />
           </div>
 
+          <div className="text-[10px] font-bold opacity-75">
+            {isFa ? "نگاشت ستون‌ها (فیلدهای ستاره‌دار اجباری و بقیه اختیاری هستند):" : "Column Mapping (* required):"}
+          </div>
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
             {[
-              { label: isFa ? "ستون شناسه واحد*" : "unit_id_col*", val: unitIdCol, set: setUnitIdCol, cols: discoveredCols },
-              { label: isFa ? "ستون نام واحد*" : "unit_name_col*", val: unitNameCol, set: setUnitNameCol, cols: discoveredCols },
-              { label: isFa ? "ستون والد" : "parent_id_col", val: parentIdCol, set: setParentIdCol, cols: discoveredCols },
-              { label: isFa ? "ستون سطح واحد" : "unit_level_col", val: unitLevelCol, set: setUnitLevelCol, cols: discoveredCols },
-              { label: isFa ? "ستون نام شخص" : "person_name_col", val: personNameCol, set: setPersonNameCol, cols: discoveredPersCols },
-              { label: isFa ? "ستون نام کاربری" : "username_col", val: usernameCol, set: setUsernameCol, cols: discoveredPersCols },
-              { label: isFa ? "ستون نقش/پست" : "position_role_col", val: positionRoleCol, set: setPositionRoleCol, cols: discoveredPersCols },
+              { label: isFa ? "شناسه واحد* (unit_id)" : "unit_id_col*", val: unitIdCol, set: setUnitIdCol, cols: discoveredCols },
+              { label: isFa ? "نام واحد* (unit_name)" : "unit_name_col*", val: unitNameCol, set: setUnitNameCol, cols: discoveredCols },
+              { label: isFa ? "شناسه والد (parent_id)" : "parent_id_col", val: parentIdCol, set: setParentIdCol, cols: discoveredCols },
+              { label: isFa ? "سطح واحد (unit_level)" : "unit_level_col", val: unitLevelCol, set: setUnitLevelCol, cols: discoveredCols },
+              { label: isFa ? "ترتیب نمایش (sort_order)" : "sort_order_col", val: sortOrderCol, set: setSortOrderCol, cols: discoveredCols },
+              { label: isFa ? "شناسه شخص (person_id)" : "person_id_col", val: personIdCol, set: setPersonIdCol, cols: discoveredPersCols },
+              { label: isFa ? "نام شخص (person_name)" : "person_name_col", val: personNameCol, set: setPersonNameCol, cols: discoveredPersCols },
+              { label: isFa ? "نام کاربری (username)" : "username_col", val: usernameCol, set: setUsernameCol, cols: discoveredPersCols },
+              { label: isFa ? "عنوان سمت (post_title)" : "post_title_col", val: postTitleCol, set: setPostTitleCol, cols: discoveredPersCols },
+              { label: isFa ? "نقش در واحد (role)" : "role_in_unit_col", val: positionRoleCol, set: setPositionRoleCol, cols: discoveredPersCols },
+              { label: isFa ? "شناسه مدیر (manager_id)" : "manager_id_col", val: managerIdCol, set: setManagerIdCol, cols: discoveredPersCols },
+              { label: isFa ? "ستون فعال (is_active)" : "is_active_col", val: isActiveCol, set: setIsActiveCol, cols: discoveredPersCols },
             ].map((m) => (
               <div key={m.label}>
                 <label className="block text-[10px] font-semibold mb-0.5">{m.label}</label>
@@ -613,11 +749,54 @@ export default function OrgChartManagerPanel({ users, datasets }: Props) {
             ))}
           </div>
 
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-1">
+            <div>
+              <label className="block text-[10px] font-semibold mb-0.5">{isFa ? "شناسه ریشه مورد انتظار (اختیاری)" : "Expected root_unit_id"}</label>
+              <input
+                value={rootUnitId}
+                onChange={(e) => setRootUnitId(e.target.value)}
+                placeholder="ORG_ROOT"
+                className="w-full px-2 py-1 rounded border bg-transparent text-[11px]"
+                style={{ borderColor: "var(--bi-border)" }}
+              />
+            </div>
+            <div>
+              <label className="block text-[10px] font-semibold mb-0.5">{isFa ? "جایگذاری پرسنل" : "Person Placement"}</label>
+              <select
+                value={personPlacementLevel}
+                onChange={(e) => setPersonPlacementLevel(e.target.value as any)}
+                className="w-full px-2 py-1 rounded border bg-transparent text-[11px]"
+                style={{ borderColor: "var(--bi-border)" }}
+              >
+                <option value="mapped_unit">{isFa ? "واحد نگاشت‌شده" : "Mapped Unit"}</option>
+                <option value="leaf_only">{isFa ? "فقط واحدهای برگ" : "Leaf Units Only"}</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-[10px] font-semibold mb-0.5">{isFa ? "سیاست تعارض ویرایش دستی" : "Manual Conflict Policy"}</label>
+              <select
+                value={conflictPolicy}
+                onChange={(e) => setConflictPolicy(e.target.value as any)}
+                className="w-full px-2 py-1 rounded border bg-transparent text-[11px]"
+                style={{ borderColor: "var(--bi-border)" }}
+              >
+                <option value="preserve_manual">{isFa ? "حفظ ویرایش‌های دستی" : "Preserve Manual Edits"}</option>
+                <option value="overwrite_from_source">{isFa ? "بازنویسی کامل از منبع" : "Overwrite From Source"}</option>
+              </select>
+            </div>
+          </div>
+
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            <label className="flex items-center gap-1.5 cursor-pointer">
-              <input type="checkbox" checked={enforceSourceScope} onChange={(e) => setEnforceSourceScope(e.target.checked)} />
-              <span>{isFa ? "اعمال اجباری محدوده چارت روی کوئری‌ها" : "Enforce mandatory chart scope"}</span>
-            </label>
+            <div className="flex flex-wrap gap-3">
+              <label className="flex items-center gap-1.5 cursor-pointer">
+                <input type="checkbox" checked={enforceSourceScope} onChange={(e) => setEnforceSourceScope(e.target.checked)} />
+                <span>{isFa ? "الزام محدوده چارت" : "Enforce mandatory scope"}</span>
+              </label>
+              <label className="flex items-center gap-1.5 cursor-pointer">
+                <input type="checkbox" checked={allowMultiAssignment} onChange={(e) => setAllowMultiAssignment(e.target.checked)} />
+                <span>{isFa ? "اجازه چندانتسابی پرسنل" : "Allow Multi-Assignment"}</span>
+              </label>
+            </div>
             <button
               type="submit"
               className="px-4 py-1.5 rounded-lg text-white font-semibold flex items-center gap-1.5"
@@ -630,14 +809,14 @@ export default function OrgChartManagerPanel({ users, datasets }: Props) {
           {previewRows.length > 0 && (
             <div className="pt-2 border-t text-[10px]" style={{ borderColor: "var(--bi-border)" }}>
               <div className="font-semibold mb-1">{isFa ? "نمونه سطرهای کشف‌شده:" : "Sample discovered rows:"}</div>
-              <div className="max-h-24 overflow-auto font-mono opacity-80">
+              <div className="max-h-20 overflow-auto font-mono opacity-80">
                 {previewRows.slice(0, 3).map((r, i) => <div key={i}>{JSON.stringify(r)}</div>)}
               </div>
             </div>
           )}
         </form>
 
-        {/* Active Org Chart Sources + Validation Status */}
+        {/* Active Org Chart Sources + Preview Diff + Validation Status */}
         <div className="bi-card p-5 space-y-3">
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-bold flex items-center gap-2">
@@ -650,7 +829,7 @@ export default function OrgChartManagerPanel({ users, datasets }: Props) {
           </div>
 
           {sources.length === 0 ? (
-            <div className="py-8 text-center opacity-60">
+            <div className="py-6 text-center opacity-60">
               {isFa
                 ? "هنوز منبع چارت سازمانی پویایی ثبت نشده است. از فرم کناری یک منبع داده یا دیتاست متصل کنید یا واحد دستی بسازید."
                 : "No org-chart source configured yet."}
@@ -663,10 +842,17 @@ export default function OrgChartManagerPanel({ users, datasets }: Props) {
                     <div>
                       <div className="font-bold">{s.name}</div>
                       <div className="text-[10px] opacity-70">
-                        {s.source_mode} · {s.mapping_json?.unit_id_col || "?"} → {s.mapping_json?.unit_name_col || "?"}
+                        {s.source_mode === "dataset_query" ? "dataset" : s.source_mode} · {s.mapping_json?.unit_id_col || "?"} → {s.mapping_json?.unit_name_col || "?"}
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handlePreviewSync(s.id)}
+                        className="px-2 py-1 rounded border text-violet-500 border-violet-500/40 font-semibold flex items-center gap-1"
+                      >
+                        <Eye className="w-3 h-3" /> {isFa ? "پیش‌نمایش" : "Preview"}
+                      </button>
                       <button
                         type="button"
                         onClick={() => handleSyncSource(s.id)}
@@ -700,6 +886,22 @@ export default function OrgChartManagerPanel({ users, datasets }: Props) {
             </div>
           )}
 
+          {syncPreview && (
+            <div className="p-3 rounded-lg border border-violet-500/40 bg-violet-500/10 space-y-1.5 text-[11px]">
+              <div className="font-bold text-violet-600 dark:text-violet-300">
+                {isFa ? "نتیجه پیش‌نمایش Diff همگام‌سازی (بدون تغییر در دیتابیس):" : "Dry-Run Sync Diff Preview:"}
+              </div>
+              <div className="grid grid-cols-3 gap-2 text-[10px]">
+                <span>+ {syncPreview.diff?.to_add_units_count ?? 0} {isFa ? "واحد جدید" : "new units"}</span>
+                <span>~ {syncPreview.diff?.to_update_units_count ?? 0} {isFa ? "به‌روزرسانی" : "updated"}</span>
+                <span>- {syncPreview.diff?.to_deactivate_units_count ?? 0} {isFa ? "غیرفعال" : "deactivated"}</span>
+                <span>+ {syncPreview.diff?.to_add_assignments_count ?? 0} {isFa ? "انتساب جدید" : "new assign"}</span>
+                <span>~ {syncPreview.diff?.to_update_assignments_count ?? 0} {isFa ? "به‌روز انتساب" : "upd assign"}</span>
+                <span>⚠ {(syncPreview.diff?.manual_conflicts || []).length} {isFa ? "تعارض دستی" : "conflicts"}</span>
+              </div>
+            </div>
+          )}
+
           {validationReport && (
             <div
               className={`p-3 rounded-lg border text-[11px] space-y-1 ${
@@ -715,6 +917,14 @@ export default function OrgChartManagerPanel({ users, datasets }: Props) {
                 {isFa ? "اعتبارسنجی ساختار درختی چارت:" : "Tree Integrity Validation:"}{" "}
                 ({validationReport.total_unique_units ?? 0} {isFa ? "واحد یکتا" : "units"})
               </div>
+              <div className="flex flex-wrap gap-2 text-[10px] opacity-85">
+                <span>{isFa ? "تکراری:" : "Dup:"} {(validationReport.duplicate_unit_ids || []).length}</span>
+                <span>· {isFa ? "والد نامعتبر:" : "Orphan:"} {(validationReport.invalid_parent_ids || []).length}</span>
+                <span>· {isFa ? "حلقه:" : "Cycle:"} {(validationReport.cycles || []).length}</span>
+                <span>· {isFa ? "بی‌ریشه:" : "Rootless:"} {(validationReport.unauthorized_rootless_units || []).length}</span>
+                <span>· {isFa ? "پرسنل تکراری:" : "DupPerson:"} {(validationReport.duplicate_persons || []).length}</span>
+                <span>· {isFa ? "چندانتساب غیرمجاز:" : "MultiAsg:"} {(validationReport.unauthorized_multi_assignments || []).length}</span>
+              </div>
               {Array.isArray(validationReport.warnings) &&
                 validationReport.warnings.map((w: string, i: number) => <div key={i}>• {w}</div>)}
             </div>
@@ -729,9 +939,9 @@ export default function OrgChartManagerPanel({ users, datasets }: Props) {
               </div>
               <div className="text-[11px] opacity-85">
                 {myScope.unrestricted
-                  ? (isFa ? "دسترسی کامل سازمانی (مدیر ارشد)" : "Unrestricted Organization Access")
+                  ? isFa ? "دسترسی کامل سازمانی (مدیر ارشد)" : "Unrestricted Organization Access"
                   : myScope.deny_all
-                  ? (isFa ? "مسدودشده (فاقد انتساب فعال — Fail-Closed)" : "Denied (Unassigned — Fail-Closed)")
+                  ? isFa ? "مسدودشده (فاقد انتساب فعال — Fail-Closed)" : "Denied (Unassigned — Fail-Closed)"
                   : `${(myScope.allowed_unit_ids || []).length} ${isFa ? "واحد مجاز" : "allowed units"}`}
               </div>
               {!myScope.unrestricted && Array.isArray(myScope.allowed_unit_names) && myScope.allowed_unit_names.length > 0 && (
@@ -748,7 +958,7 @@ export default function OrgChartManagerPanel({ users, datasets }: Props) {
         </div>
       </div>
 
-      {/* 3. Interactive Hierarchy Tree & User Assignments */}
+      {/* 3. Interactive Hierarchy Tree + Unit Edit/Move/Delete & User Assignments */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <div className="bi-card p-5 space-y-3">
           <div className="flex items-center justify-between gap-2">
@@ -765,7 +975,7 @@ export default function OrgChartManagerPanel({ users, datasets }: Props) {
             />
           </div>
 
-          <div className="max-h-72 overflow-y-auto p-2 rounded-lg border" style={{ borderColor: "var(--bi-border)" }}>
+          <div className="max-h-64 overflow-y-auto p-2 rounded-lg border" style={{ borderColor: "var(--bi-border)" }}>
             {treeData.length === 0 ? (
               <div className="py-8 text-center opacity-60">
                 {isFa ? "واحدی در چارت سازمانی وجود ندارد." : "No org units available."}
@@ -774,6 +984,76 @@ export default function OrgChartManagerPanel({ users, datasets }: Props) {
               renderTreeNodes(treeData)
             )}
           </div>
+
+          {/* Selected Unit Edit / Move / Delete with child_policy */}
+          {selectedUnitId && (
+            <form onSubmit={handleUpdateSelectedUnit} className="p-2.5 rounded-lg border bg-blue-500/5 space-y-2" style={{ borderColor: "var(--bi-border)" }}>
+              <div className="font-bold text-[11px] flex items-center gap-1.5">
+                <Edit3 className="w-3.5 h-3.5 text-blue-500" />
+                {isFa ? "ویرایش / جابجایی / حذف واحد انتخاب‌شده" : "Edit / Move / Delete Selected Unit"}
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                <input
+                  value={editUnitName}
+                  onChange={(e) => setEditUnitName(e.target.value)}
+                  className="px-2 py-1 rounded border bg-transparent text-[11px]"
+                  style={{ borderColor: "var(--bi-border)" }}
+                  required
+                />
+                <select
+                  value={editUnitParentId}
+                  onChange={(e) => setEditUnitParentId(e.target.value)}
+                  className="px-2 py-1 rounded border bg-transparent text-[11px]"
+                  style={{ borderColor: "var(--bi-border)" }}
+                >
+                  <option value="">{isFa ? "ریشه (بدون والد)" : "Root Unit"}</option>
+                  {flatUnits.filter((u) => u.id !== selectedUnitId).map((u) => (
+                    <option key={u.id} value={u.id}>{u.unit_name}</option>
+                  ))}
+                </select>
+                <select
+                  value={editUnitLevel}
+                  onChange={(e) => setEditUnitLevel(e.target.value)}
+                  className="px-2 py-1 rounded border bg-transparent text-[11px]"
+                  style={{ borderColor: "var(--bi-border)" }}
+                >
+                  <option value="organization">{isFa ? "سازمان" : "Org"}</option>
+                  <option value="deputy">{isFa ? "معاونت" : "Deputy"}</option>
+                  <option value="office">{isFa ? "اداره/دفتر" : "Office"}</option>
+                  <option value="department">{isFa ? "بخش" : "Dept"}</option>
+                  <option value="unit">{isFa ? "واحد" : "Unit"}</option>
+                </select>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <button
+                  type="submit"
+                  className="px-3 py-1 rounded text-white font-semibold text-[11px]"
+                  style={{ background: "var(--bi-primary)" }}
+                >
+                  {isFa ? "ذخیره تغییر واحد" : "Save Unit"}
+                </button>
+                <div className="flex items-center gap-1">
+                  <select
+                    value={deleteChildPolicy}
+                    onChange={(e) => setDeleteChildPolicy(e.target.value as any)}
+                    className="px-1.5 py-1 rounded border bg-transparent text-[10px]"
+                    style={{ borderColor: "var(--bi-border)" }}
+                  >
+                    <option value="reparent_to_parent">{isFa ? "انتقال فرزندان به والد" : "Reparent children"}</option>
+                    <option value="delete_subtree">{isFa ? "حذف کل زیردرخت" : "Delete subtree"}</option>
+                    <option value="block_if_children">{isFa ? "ممانعت در صورت داشتن فرزند" : "Block if children"}</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={handleDeleteSelectedUnit}
+                    className="px-2.5 py-1 rounded border border-red-500/40 text-red-500 hover:bg-red-500/10 text-[11px] font-semibold"
+                  >
+                    {isFa ? "حذف واحد" : "Delete"}
+                  </button>
+                </div>
+              </div>
+            </form>
+          )}
 
           {/* Quick Manual Unit Creation */}
           <form onSubmit={handleCreateUnit} className="pt-2 border-t grid grid-cols-2 sm:grid-cols-4 gap-1.5" style={{ borderColor: "var(--bi-border)" }}>
@@ -831,7 +1111,7 @@ export default function OrgChartManagerPanel({ users, datasets }: Props) {
         <div className="bi-card p-5 space-y-4">
           <h2 className="text-sm font-bold flex items-center gap-2">
             <UserCheck className="w-4 h-4 text-emerald-500" />
-            {isFa ? "انتساب کاربران به واحدهای چارت و دامنه دسترسی" : "User-to-Unit Assignments & Subtree Scope"}
+            {isFa ? "انتساب و جابجایی کاربران در چارت و دامنه دسترسی" : "User-to-Unit Assignments & Subtree Scope"}
           </h2>
 
           <form onSubmit={handleCreateAssignment} className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -913,34 +1193,84 @@ export default function OrgChartManagerPanel({ users, datasets }: Props) {
               assignments.map((a) => (
                 <div
                   key={a.id}
-                  className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded border"
+                  className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded border"
                   style={{ borderColor: "var(--bi-border)" }}
                 >
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <div className="font-semibold truncate">
                       {a.person_name || a.username || a.user_id} →{" "}
                       <span className="text-blue-500">{unitNameById[a.unit_id] || a.unit_id}</span>
                     </div>
                     <div className="text-[10px] opacity-70">
-                      {a.scope_mode === "subtree"
-                        ? isFa ? "واحد و زیرمجموعه" : "Subtree"
-                        : isFa ? "فقط خود واحد" : "Self Only"}
-                      {a.position_role ? ` · ${a.position_role}` : ""}
+                      {a.position_role || "staff"}
                       {a.is_primary ? (isFa ? " · اصلی" : " · Primary") : ""}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => handleDeleteAssignment(a.id)}
-                    className="p-1 text-red-500 hover:bg-red-500/10 rounded"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+                  <div className="flex items-center gap-1">
+                    <select
+                      value={a.unit_id}
+                      onChange={(e) => handleMoveOrToggleAssignment(a, { unit_id: e.target.value })}
+                      className="px-1.5 py-0.5 rounded border bg-transparent text-[10px] max-w-[110px]"
+                      style={{ borderColor: "var(--bi-border)" }}
+                      title={isFa ? "جابجایی به واحد دیگر" : "Move to another unit"}
+                    >
+                      {flatUnits.map((u) => (
+                        <option key={u.id} value={u.id}>{u.unit_name}</option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleMoveOrToggleAssignment(a, {
+                          scope_mode: a.scope_mode === "subtree" ? "self_only" : "subtree",
+                        })
+                      }
+                      className="px-1.5 py-0.5 rounded border text-[10px] font-semibold"
+                      style={{ borderColor: "var(--bi-border)" }}
+                    >
+                      {a.scope_mode === "subtree" ? (isFa ? "زیردرخت" : "Subtree") : (isFa ? "فقط فرد" : "Self")}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteAssignment(a.id)}
+                      className="p-1 text-red-500 hover:bg-red-500/10 rounded"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
               ))
             )}
           </div>
         </div>
+      </div>
+
+      {/* 4. Org Chart Audit History */}
+      <div className="bi-card p-5 space-y-3">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-bold flex items-center gap-2">
+            <History className="w-4 h-4 text-amber-500" />
+            {isFa ? `تاریخچه تغییرات و همگام‌سازی چارت سازمانی (${auditLogs.length})` : `Org Chart Audit History (${auditLogs.length})`}
+          </h2>
+        </div>
+        {auditLogs.length === 0 ? (
+          <div className="py-4 text-center opacity-60">
+            {isFa ? "هنوز رخدادی در تاریخچه چارت ثبت نشده است." : "No org chart audit events yet."}
+          </div>
+        ) : (
+          <div className="max-h-48 overflow-y-auto space-y-1 text-[11px]">
+            {auditLogs.map((log) => (
+              <div key={log.id} className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded border" style={{ borderColor: "var(--bi-border)" }}>
+                <span>
+                  <b className="text-blue-500">{log.action}</b> · {log.username || "system"} ({log.resource_type})
+                </span>
+                <span className="opacity-65 font-mono text-[10px]">
+                  {log.created_at ? new Date(log.created_at).toLocaleString(isFa ? "fa-IR" : "en-US") : ""}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );

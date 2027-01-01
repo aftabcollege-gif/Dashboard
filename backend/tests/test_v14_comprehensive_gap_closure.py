@@ -121,8 +121,8 @@ def test_v14_about_and_migration_version(client, admin_headers):
     res = client.get("/api/v1/about", headers=admin_headers)
     assert res.status_code == 200
     body = res.json()
-    assert body["version"] == APP_VERSION == "2.0.0"
-    assert body["previous_version"] == PREVIOUS_VERSION == "1.5.0"
+    assert body["version"] == APP_VERSION == "2.1.0"
+    assert body["previous_version"] == PREVIOUS_VERSION == "2.0.0"
     assert body["schema_target"] == SCHEMA_HEAD_TARGET == "0013_enterprise_v2_comprehensive"
 
 

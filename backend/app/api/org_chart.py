@@ -13,12 +13,14 @@ from app.database import get_db
 from app.engines.org_chart_engine import (
     build_org_tree_payload,
     fetch_org_source_rows,
+    normalize_org_source_mode,
+    preview_org_chart_sync,
     resolve_user_org_scope,
     suggest_org_chart_mapping,
     sync_org_chart_from_source,
     validate_org_chart_structure,
 )
-from app.models.identity import User
+from app.models.identity import AuditLog, User
 from app.models.org_chart import (
     OrgChartAssignment,
     OrgChartSource,
@@ -72,6 +74,20 @@ class OrgChartSourceUpdate(BaseModel):
 class ValidateTreeBody(BaseModel):
     units: list[dict[str, Any]] = []
     assignments: list[dict[str, Any]] = []
+    expected_root_unit_id: Optional[str] = None
+    allow_multi_assignment: bool = True
+
+
+class PreviewSyncBody(BaseModel):
+    source_id: Optional[str] = None
+    source_mode: Optional[str] = None
+    data_source_id: Optional[str] = None
+    dataset_id: Optional[str] = None
+    sql_query: str = ""
+    personnel_sql_query: str = ""
+    source_table: str = ""
+    mapping_json: dict[str, Any] = {}
+    conflict_policy: str = "preserve_manual"
 
 
 class OrgUnitCreate(BaseModel):
@@ -227,7 +243,7 @@ def create_org_source(
     src = OrgChartSource(
         organization_id=user.organization_id,
         name=body.name.strip() or "چارت سازمانی اصلی",
-        source_mode=body.source_mode.strip().lower(),
+        source_mode=normalize_org_source_mode(body.source_mode),
         data_source_id=body.data_source_id or None,
         dataset_id=body.dataset_id or None,
         sql_query=body.sql_query or "",
@@ -276,7 +292,7 @@ def update_org_source(
     if body.name is not None:
         src.name = body.name.strip()
     if body.source_mode is not None:
-        src.source_mode = body.source_mode.strip().lower()
+        src.source_mode = normalize_org_source_mode(body.source_mode)
     if body.data_source_id is not None:
         src.data_source_id = body.data_source_id or None
     if body.dataset_id is not None:
@@ -332,11 +348,75 @@ def delete_org_source(
     return {"status": "deleted", "id": source_id}
 
 
+@router.post("/preview-sync")
+def preview_sync_inline(
+    body: PreviewSyncBody,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    enforce_permission(db, user, "admin", "*", "view")
+    if body.source_id:
+        src = (
+            db.query(OrgChartSource)
+            .filter(OrgChartSource.id == body.source_id, OrgChartSource.organization_id == user.organization_id)
+            .first()
+        )
+        if not src:
+            raise HTTPException(status_code=404, detail="Org chart source not found")
+    else:
+        src = OrgChartSource(
+            organization_id=user.organization_id,
+            name="پیش‌نمایش",
+            source_mode=normalize_org_source_mode(body.source_mode or "datasource_query"),
+            data_source_id=body.data_source_id or None,
+            dataset_id=body.dataset_id or None,
+            sql_query=body.sql_query or "",
+            personnel_sql_query=body.personnel_sql_query or "",
+            source_table=body.source_table or "",
+            mapping_json=body.mapping_json or {},
+        )
+    try:
+        return preview_org_chart_sync(
+            db,
+            user.organization_id,
+            src,
+            conflict_policy=body.conflict_policy or "preserve_manual",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"پیش‌نمایش همگام‌سازی ناموفق بود: {exc}")
+
+
+@router.post("/sources/{source_id}/preview-sync")
+def preview_sync_for_source(
+    source_id: str,
+    conflict_policy: str = "preserve_manual",
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    enforce_permission(db, user, "admin", "*", "view")
+    src = (
+        db.query(OrgChartSource)
+        .filter(OrgChartSource.id == source_id, OrgChartSource.organization_id == user.organization_id)
+        .first()
+    )
+    if not src:
+        raise HTTPException(status_code=404, detail="Org chart source not found")
+    try:
+        return preview_org_chart_sync(db, user.organization_id, src, conflict_policy=conflict_policy)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"پیش‌نمایش همگام‌سازی ناموفق بود: {exc}")
+
+
 @router.post("/sources/{source_id}/sync")
 def sync_org_source(
     source_id: str,
     request: Request,
     strict: bool = False,
+    conflict_policy: str = "preserve_manual",
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -350,7 +430,7 @@ def sync_org_source(
     if not src:
         raise HTTPException(status_code=404, detail="Org chart source not found")
     try:
-        res = sync_org_chart_from_source(db, user, src, strict=strict)
+        res = sync_org_chart_from_source(db, user, src, strict=strict, conflict_policy=conflict_policy)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
@@ -378,7 +458,12 @@ def validate_org_tree(
     db: Session = Depends(get_db),
 ):
     enforce_permission(db, user, "admin", "*", "view")
-    return validate_org_chart_structure(body.units, body.assignments)
+    return validate_org_chart_structure(
+        body.units,
+        body.assignments,
+        expected_root_unit_id=body.expected_root_unit_id,
+        allow_multi_assignment=body.allow_multi_assignment,
+    )
 
 
 @router.get("/tree")
@@ -540,7 +625,20 @@ def update_org_unit(
     if body.is_active is not None:
         unit.is_active = bool(body.is_active)
 
+    unit.metadata_json = {**(unit.metadata_json or {}), "manual_edited": True}
     _invalidate_org_scope_caches(db, user.organization_id)
+    record_audit(
+        db,
+        user.organization_id,
+        "org_chart_unit_updated",
+        "org_chart_unit",
+        resource_id=unit.id,
+        user_id=user.id,
+        username=user.username,
+        ip_address=ip,
+        after_state={"unit_name": unit.unit_name, "parent_unit_id": unit.parent_unit_id, "unit_level": unit.unit_level},
+        commit=False,
+    )
     db.commit()
     return {"status": "updated", "id": unit.id}
 
@@ -549,6 +647,7 @@ def update_org_unit(
 def delete_org_unit(
     unit_id: str,
     request: Request,
+    child_policy: str = "reparent_to_parent",
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -561,18 +660,81 @@ def delete_org_unit(
     )
     if not unit:
         raise HTTPException(status_code=404, detail="Org chart unit not found")
-    # Promote direct children to this unit's parent to avoid accidental orphans
-    db.query(OrgChartUnit).filter(
-        OrgChartUnit.organization_id == user.organization_id,
-        OrgChartUnit.parent_unit_id == unit.id,
-    ).update(
-        {"parent_unit_id": unit.parent_unit_id, "parent_external_id": unit.parent_external_id},
-        synchronize_session=False,
+
+    direct_children = (
+        db.query(OrgChartUnit)
+        .filter(
+            OrgChartUnit.organization_id == user.organization_id,
+            OrgChartUnit.parent_unit_id == unit.id,
+            OrgChartUnit.is_active == True,
+        )
+        .all()
     )
+
+    if child_policy == "block_if_children" and direct_children:
+        raise HTTPException(
+            status_code=400,
+            detail=f"این واحد دارای {len(direct_children)} زیرمجموعه فعال است. ابتدا زیرمجموعه‌ها را منتقل کنید یا سیاست انتقال/حذف کل زیردرخت را انتخاب نمایید.",
+        )
+
+    deleted_subtree_ids: list[str] = [unit.id]
+    if child_policy == "delete_subtree":
+        # Collect entire subtree via safe BFS
+        all_org_units = db.query(OrgChartUnit).filter(OrgChartUnit.organization_id == user.organization_id).all()
+        by_parent: dict[str, list[OrgChartUnit]] = {}
+        for ou in all_org_units:
+            if ou.parent_unit_id:
+                by_parent.setdefault(ou.parent_unit_id, []).append(ou)
+        queue = [unit.id]
+        visited: set[str] = set()
+        while queue:
+            cid = queue.pop(0)
+            if cid in visited:
+                continue
+            visited.add(cid)
+            for ch in by_parent.get(cid, []):
+                if ch.id not in visited:
+                    deleted_subtree_ids.append(ch.id)
+                    queue.append(ch.id)
+        db.query(OrgChartAssignment).filter(
+            OrgChartAssignment.organization_id == user.organization_id,
+            OrgChartAssignment.unit_id.in_(deleted_subtree_ids),
+        ).delete(synchronize_session=False)
+        for sid in reversed(deleted_subtree_ids):
+            if sid != unit.id:
+                db.query(OrgChartUnit).filter(OrgChartUnit.id == sid).delete(synchronize_session=False)
+    else:
+        # Promote direct children to this unit's parent to avoid accidental orphans
+        db.query(OrgChartUnit).filter(
+            OrgChartUnit.organization_id == user.organization_id,
+            OrgChartUnit.parent_unit_id == unit.id,
+        ).update(
+            {"parent_unit_id": unit.parent_unit_id, "parent_external_id": unit.parent_external_id},
+            synchronize_session=False,
+        )
+        if unit.parent_unit_id:
+            db.query(OrgChartAssignment).filter(
+                OrgChartAssignment.organization_id == user.organization_id,
+                OrgChartAssignment.unit_id == unit.id,
+            ).update({"unit_id": unit.parent_unit_id}, synchronize_session=False)
+
+    uname_snap = unit.unit_name
     db.delete(unit)
     _invalidate_org_scope_caches(db, user.organization_id)
+    record_audit(
+        db,
+        user.organization_id,
+        "org_chart_unit_deleted",
+        "org_chart_unit",
+        resource_id=unit_id,
+        user_id=user.id,
+        username=user.username,
+        ip_address=ip,
+        before_state={"unit_name": uname_snap, "child_policy": child_policy, "affected_units": len(deleted_subtree_ids)},
+        commit=False,
+    )
     db.commit()
-    return {"status": "deleted", "id": unit_id}
+    return {"status": "deleted", "id": unit_id, "child_policy": child_policy, "affected_units": len(deleted_subtree_ids)}
 
 
 @router.post("/assignments")
@@ -700,7 +862,20 @@ def update_org_assignment(
     if body.is_active is not None:
         asg.is_active = bool(body.is_active)
 
+    asg.metadata_json = {**(asg.metadata_json or {}), "manual_edited": True}
     _invalidate_org_scope_caches(db, user.organization_id)
+    record_audit(
+        db,
+        user.organization_id,
+        "org_chart_assignment_updated",
+        "org_chart_assignment",
+        resource_id=asg.id,
+        user_id=user.id,
+        username=user.username,
+        ip_address=ip,
+        after_state={"unit_id": asg.unit_id, "person_name": asg.person_name, "scope_mode": asg.scope_mode},
+        commit=False,
+    )
     db.commit()
     return {"status": "updated", "id": asg.id}
 
@@ -721,7 +896,58 @@ def delete_org_assignment(
     )
     if not asg:
         raise HTTPException(status_code=404, detail="Org chart assignment not found")
+    pname = asg.person_name
     db.delete(asg)
     _invalidate_org_scope_caches(db, user.organization_id)
+    record_audit(
+        db,
+        user.organization_id,
+        "org_chart_assignment_deleted",
+        "org_chart_assignment",
+        resource_id=assignment_id,
+        user_id=user.id,
+        username=user.username,
+        ip_address=ip,
+        before_state={"person_name": pname},
+        commit=False,
+    )
     db.commit()
     return {"status": "deleted", "id": assignment_id}
+
+
+@router.get("/audit-history")
+def get_org_chart_audit_history(
+    limit: int = 100,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    enforce_permission(db, user, "admin", "*", "view")
+    bounded = max(1, min(int(limit or 100), 300))
+    rows = (
+        db.query(AuditLog)
+        .filter(
+            AuditLog.organization_id == user.organization_id,
+            AuditLog.resource_type.in_(["org_chart_source", "org_chart_unit", "org_chart_assignment", "session_security_policy"]),
+        )
+        .order_by(AuditLog.created_at.desc())
+        .limit(bounded)
+        .all()
+    )
+    return {
+        "logs": [
+            {
+                "id": r.id,
+                "action": r.action,
+                "resource_type": r.resource_type,
+                "resource_id": r.resource_id,
+                "username": r.username,
+                "status": r.status,
+                "ip_address": r.ip_address,
+                "before": r.before_json,
+                "after": r.after_json,
+                "details": r.details_json,
+                "created_at": r.created_at,
+            }
+            for r in rows
+        ]
+    }

@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { Download, Eye, Loader2, Plus, Trash2, X } from "lucide-react";
+import { Download, Eye, GitMerge, Loader2, Plus, Trash2, X } from "lucide-react";
 import WidgetRenderer from "@/components/charts/WidgetRenderer";
 import { apiDownload, apiFetch } from "@/lib/api";
 import { CHART_REGISTRY } from "@/lib/chart-registry";
@@ -12,7 +12,9 @@ import {
   DashboardWidget,
   DatasetInfo,
   DrillLevelRule,
+  EnterpriseTableComputedColumn,
   EnterpriseTableSettings,
+  VisibilityConditionGroup,
   VisibilityConditionRule,
   WidgetLabelOverrides,
   WidgetVisibilityRules,
@@ -22,13 +24,230 @@ interface Props {
   widget: DashboardWidget;
   datasets: DatasetInfo[];
   pages: { id: string; title: string }[];
+  allWidgets?: { id: string; title: string; chart_type: string }[];
   bpmnAnalytics?: any;
   onClose: () => void;
   onUpdated: () => void;
   onChartSwitched?: (widgetId: string, chartType: string) => void;
 }
 
-export default function PropertiesPanel({ widget, datasets, pages, bpmnAnalytics, onClose, onUpdated, onChartSwitched }: Props) {
+function VisibilityGroupEditor({
+  group,
+  dsFields,
+  allWidgets,
+  isFa,
+  depth = 0,
+  onChange,
+  onRemove,
+}: {
+  group: { logic: "AND" | "OR"; children: Array<VisibilityConditionRule | VisibilityConditionGroup> };
+  dsFields: { field_name: string }[];
+  allWidgets: { id: string; title: string; chart_type: string }[];
+  isFa: boolean;
+  depth?: number;
+  onChange: (next: { logic: "AND" | "OR"; children: Array<VisibilityConditionRule | VisibilityConditionGroup> }) => void;
+  onRemove?: () => void;
+}) {
+  const children = group.children || [];
+  const updateChild = (idx: number, nextChild: VisibilityConditionRule | VisibilityConditionGroup) => {
+    const next = [...children];
+    next[idx] = nextChild;
+    onChange({ ...group, children: next });
+  };
+  const removeChild = (idx: number) => {
+    onChange({ ...group, children: children.filter((_, i) => i !== idx) });
+  };
+
+  return (
+    <div
+      className="p-2 rounded border space-y-1.5"
+      style={{
+        borderColor: group.logic === "OR" ? "rgba(139,92,246,0.45)" : "var(--bi-border)",
+        background: depth > 0 ? "rgba(139,92,246,0.04)" : "transparent",
+      }}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-1">
+        <div className="inline-flex rounded border overflow-hidden text-[10px] font-bold" style={{ borderColor: "var(--bi-border)" }}>
+          {(["AND", "OR"] as const).map((lg) => (
+            <button
+              key={lg}
+              type="button"
+              onClick={() => onChange({ ...group, logic: lg })}
+              className="px-2 py-0.5"
+              style={{
+                background: group.logic === lg ? (lg === "OR" ? "#7c3aed" : "var(--bi-primary)") : "transparent",
+                color: group.logic === lg ? "#fff" : "var(--bi-text)",
+              }}
+            >
+              {lg}
+            </button>
+          ))}
+        </div>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() =>
+              onChange({
+                ...group,
+                children: [...children, { kind: "rule", type: "drill_level", operator: "gte", value: 1, enabled: true }],
+              })
+            }
+            className="px-1.5 py-0.5 rounded border text-[10px] font-semibold text-violet-500 border-violet-500/40"
+          >
+            + {isFa ? "شرط" : "Rule"}
+          </button>
+          {depth < 2 && (
+            <button
+              type="button"
+              onClick={() =>
+                onChange({
+                  ...group,
+                  children: [
+                    ...children,
+                    {
+                      kind: "group",
+                      logic: group.logic === "AND" ? "OR" : "AND",
+                      enabled: true,
+                      rules: [{ kind: "rule", type: "filter", field: dsFields[0]?.field_name || "", operator: "not_empty", value: "", enabled: true }],
+                    },
+                  ],
+                })
+              }
+              className="px-1.5 py-0.5 rounded border text-[10px] font-semibold text-blue-500 border-blue-500/40 flex items-center gap-0.5"
+            >
+              <GitMerge className="w-2.5 h-2.5" /> {isFa ? "گروه" : "Group"}
+            </button>
+          )}
+          {onRemove && (
+            <button type="button" onClick={onRemove} className="text-red-500 p-0.5">
+              <X className="w-3 h-3" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {children.map((node, idx) => {
+        const sub = (node as VisibilityConditionGroup).rules || (node as VisibilityConditionGroup).children;
+        if (Array.isArray(sub) || (node as VisibilityConditionGroup).kind === "group") {
+          const g = node as VisibilityConditionGroup;
+          return (
+            <VisibilityGroupEditor
+              key={idx}
+              group={{ logic: g.logic || "AND", children: sub || [] }}
+              dsFields={dsFields}
+              allWidgets={allWidgets}
+              isFa={isFa}
+              depth={depth + 1}
+              onChange={(ng) => updateChild(idx, { kind: "group", logic: ng.logic, enabled: g.enabled !== false, rules: ng.children })}
+              onRemove={() => removeChild(idx)}
+            />
+          );
+        }
+
+        const cond = node as VisibilityConditionRule;
+        const needField = ["filter", "widget_selection", "org_unit", "process_type", "execution_status"].includes(cond.type);
+        const needWidget = ["drill_level", "widget_selection", "process_type"].includes(cond.type);
+        const needValue = cond.operator !== "empty" && cond.operator !== "is_empty" && cond.operator !== "not_empty";
+
+        return (
+          <div key={idx} className="p-1.5 rounded border space-y-1 bg-transparent" style={{ borderColor: "var(--bi-border)" }}>
+            <div className="flex items-center gap-1">
+              <input
+                type="checkbox"
+                checked={cond.enabled !== false}
+                onChange={(e) => updateChild(idx, { ...cond, enabled: e.target.checked })}
+                title={isFa ? "فعال/غیرفعال" : "Enable/Disable"}
+              />
+              <select
+                value={cond.type}
+                onChange={(e) => updateChild(idx, { ...cond, type: e.target.value as any })}
+                className="flex-1 px-1.5 py-0.5 rounded border bg-transparent text-[10px]"
+                style={{ borderColor: "var(--bi-border)" }}
+              >
+                <option value="drill_level">{isFa ? "سطح دریل (Drill Level)" : "Drill Level"}</option>
+                <option value="filter">{isFa ? "فیلتر فعال داشبورد" : "Active Filter"}</option>
+                <option value="widget_selection">{isFa ? "انتخاب در ویجت مبدا" : "Widget Selection"}</option>
+                <option value="org_unit">{isFa ? "واحد سازمانی" : "Org Unit"}</option>
+                <option value="process_type">{isFa ? "نوع فرایند" : "Process Type"}</option>
+                <option value="execution_status">{isFa ? "وضعیت اجرا" : "Execution Status"}</option>
+                <option value="analysis_unit">{isFa ? "واحد تحلیل" : "Analysis Unit"}</option>
+                <option value="role">{isFa ? "نقش کاربر" : "User Role"}</option>
+              </select>
+              <select
+                value={cond.operator || "eq"}
+                onChange={(e) => updateChild(idx, { ...cond, operator: e.target.value })}
+                className="w-20 px-1 py-0.5 rounded border bg-transparent text-[10px]"
+                style={{ borderColor: "var(--bi-border)" }}
+              >
+                <option value="eq">=</option>
+                <option value="neq">!=</option>
+                <option value="gte">&gt;=</option>
+                <option value="lte">&lt;=</option>
+                <option value="gt">&gt;</option>
+                <option value="contains">{isFa ? "شامل" : "contains"}</option>
+                <option value="not_empty">{isFa ? "پر باشد" : "not empty"}</option>
+                <option value="empty">{isFa ? "خالی باشد" : "empty"}</option>
+                <option value="in">IN</option>
+                <option value="not_in">NOT IN</option>
+              </select>
+              <button type="button" onClick={() => removeChild(idx)} className="text-red-500 p-0.5">
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+            <div className="flex flex-wrap items-center gap-1">
+              {needWidget && allWidgets.length > 0 && (
+                <select
+                  value={cond.source_widget_id || cond.widget_id || ""}
+                  onChange={(e) => updateChild(idx, { ...cond, source_widget_id: e.target.value || undefined, widget_id: e.target.value || undefined })}
+                  className="flex-1 min-w-[100px] px-1.5 py-0.5 rounded border bg-transparent text-[10px]"
+                  style={{ borderColor: "var(--bi-border)" }}
+                >
+                  <option value="">{cond.type === "drill_level" ? (isFa ? "خود ویجت" : "Self Widget") : (isFa ? "همه ویجت‌ها" : "Any Widget")}</option>
+                  {allWidgets.map((aw) => (
+                    <option key={aw.id} value={aw.id}>{aw.title}</option>
+                  ))}
+                </select>
+              )}
+              {needField && (
+                <input
+                  value={cond.field_name || cond.field || ""}
+                  onChange={(e) => updateChild(idx, { ...cond, field_name: e.target.value, field: e.target.value })}
+                  placeholder={isFa ? "نام ستون..." : "Field name..."}
+                  list="pp-ds-fields-list"
+                  className="flex-1 min-w-[90px] px-1.5 py-0.5 rounded border bg-transparent text-[10px]"
+                  style={{ borderColor: "var(--bi-border)" }}
+                />
+              )}
+              {needValue && (
+                <input
+                  value={Array.isArray(cond.value) ? cond.value.join(",") : String(cond.value ?? "")}
+                  onChange={(e) => {
+                    const valRaw = e.target.value;
+                    const val =
+                      cond.type === "drill_level" && cond.operator !== "in"
+                        ? Number(valRaw)
+                        : cond.operator === "in" || cond.operator === "not_in"
+                        ? valRaw.split(",").map((s) => s.trim()).filter(Boolean)
+                        : valRaw;
+                    updateChild(idx, { ...cond, value: val });
+                  }}
+                  placeholder={cond.type === "drill_level" ? "1" : isFa ? "مقدار شرط" : "Condition value"}
+                  className="flex-1 min-w-[90px] px-1.5 py-0.5 rounded border bg-transparent text-[10px]"
+                  style={{ borderColor: "var(--bi-border)" }}
+                />
+              )}
+            </div>
+          </div>
+        );
+      })}
+      <datalist id="pp-ds-fields-list">
+        {dsFields.map((f) => <option key={f.field_name} value={f.field_name} />)}
+      </datalist>
+    </div>
+  );
+}
+
+export default function PropertiesPanel({ widget, datasets, pages, allWidgets = [], bpmnAnalytics, onClose, onUpdated, onChartSwitched }: Props) {
   const { t, locale, authStatus, showToast } = useBi();
   const isFa = locale === "fa";
   const [tab, setTab] = useState<"data" | "viz" | "style" | "filters" | "drill" | "advanced">("data");
@@ -54,21 +273,27 @@ export default function PropertiesPanel({ widget, datasets, pages, bpmnAnalytics
   const [style, setStyle] = useState<Record<string, any>>(widget.config.style || {});
   const [viz, setViz] = useState<Record<string, any>>(widget.config.visualization || {});
   const [interactions, setInteractions] = useState<Record<string, any>>(widget.config.interactions || {});
-  const [visibilityRules, setVisibilityRules] = useState<WidgetVisibilityRules>(
-    widget.config.visibility_rules || { enabled: false, logic: "AND", hide_mode: "collapse", conditions: [] }
-  );
+  const [visibilityRules, setVisibilityRules] = useState<WidgetVisibilityRules>(() => {
+    const raw = widget.config.visibility_rules || { enabled: false, logic: "AND", hide_mode: "collapse", conditions: [] };
+    const kids = raw.rules || raw.conditions || raw.children || [];
+    return { ...raw, rules: kids, conditions: kids };
+  });
   const [labelOverrides, setLabelOverrides] = useState<WidgetLabelOverrides>(
     widget.config.label_overrides || { columns: {}, values: {} }
   );
   const [tableSettings, setTableSettings] = useState<EnterpriseTableSettings>(
     widget.config.table_settings || { page_size: 25, density: "comfortable", show_summary_footer: true }
   );
+  const [compColName, setCompColName] = useState("");
+  const [compColLabel, setCompColLabel] = useState("");
+  const [compColExpr, setCompColExpr] = useState("");
+  const [compColFmt, setCompColFmt] = useState("number");
   const [hierarchy, setHierarchy] = useState<{ field: string }[]>(widget.drill_rule.hierarchy || []);
   const [levelRules, setLevelRules] = useState<DrillLevelRule[]>(
     widget.drill_rule.level_rules || []
   );
-  const [rootAnalysisUnit, setRootAnalysisUnit] = useState<"row" | "case">(
-    (widget.drill_rule.root_analysis_unit === "case" ? "case" : "row")
+  const [rootAnalysisUnit, setRootAnalysisUnit] = useState<string>(
+    widget.drill_rule.root_analysis_unit || "process_step"
   );
   const [drillThroughPage, setDrillThroughPage] = useState(widget.drill_rule.drill_through_page_id || "");
   const [fallbackFields, setFallbackFields] = useState<{ field_name: string; display_name?: string; data_type?: string }[]>([]);
@@ -934,9 +1159,59 @@ export default function PropertiesPanel({ widget, datasets, pages, bpmnAnalytics
 
             {/* Enterprise Table Settings */}
             {(widget.chart_type === "table" || widget.chart_type === "enterprise_table") && (
-              <div className="p-2.5 rounded-lg border space-y-2 bg-slate-500/5" style={{ borderColor: "var(--bi-border)" }}>
-                <div className="font-bold text-[11px]">{isFa ? "تنظیمات تخصصی جدول داده" : "Enterprise Table Settings"}</div>
+              <div className="p-2.5 rounded-lg border space-y-2.5 bg-slate-500/5" style={{ borderColor: "var(--bi-border)" }}>
+                <div className="font-bold text-[11px]">{isFa ? "تنظیمات تخصصی جدول داده (۳ گرین و ستون محاسباتی)" : "Enterprise Table Settings"}</div>
                 <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[10px] font-semibold mb-0.5">{isFa ? "واحد تحلیل پیش‌فرض" : "Analysis Unit"}</label>
+                    <select
+                      value={tableSettings.analysis_unit || "process_step"}
+                      onChange={(e) => setTableSettings({ ...tableSettings, analysis_unit: e.target.value })}
+                      className="w-full px-2 py-1 rounded border bg-transparent text-[11px]"
+                      style={{ borderColor: "var(--bi-border)" }}
+                    >
+                      <option value="process_step">{isFa ? "سطح مرحله / ردیف" : "Process Step / Row"}</option>
+                      <option value="process_instance">{isFa ? "سطح پرونده یکتا" : "Process Instance / Case"}</option>
+                      <option value="process_type">{isFa ? "سطح نوع فرایند" : "Process Type Summary"}</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-semibold mb-0.5">{isFa ? "آمار زمان انتظار" : "Wait Stat Mode"}</label>
+                    <select
+                      value={tableSettings.wait_stat_mode || "step"}
+                      onChange={(e) => setTableSettings({ ...tableSettings, wait_stat_mode: e.target.value as any })}
+                      className="w-full px-2 py-1 rounded border bg-transparent text-[11px]"
+                      style={{ borderColor: "var(--bi-border)" }}
+                    >
+                      <option value="step">{isFa ? "انتظار مرحله" : "Step Wait"}</option>
+                      <option value="case_total">{isFa ? "مجموع انتظار پرونده" : "Case Total Wait"}</option>
+                      <option value="both">{isFa ? "هر دو" : "Both"}</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-semibold mb-0.5">{isFa ? "ستون شناسه پرونده" : "Case ID Field"}</label>
+                    <select
+                      value={tableSettings.case_id_field || ""}
+                      onChange={(e) => setTableSettings({ ...tableSettings, case_id_field: e.target.value || undefined })}
+                      className="w-full px-2 py-1 rounded border bg-transparent text-[11px]"
+                      style={{ borderColor: "var(--bi-border)" }}
+                    >
+                      <option value="">{isFa ? "تشخیص خودکار" : "Auto-detect"}</option>
+                      {dsFields.map((f) => <option key={f.field_name} value={f.field_name}>{f.field_name}</option>)}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-semibold mb-0.5">{isFa ? "ستون نوع فرایند" : "Process Type Field"}</label>
+                    <select
+                      value={tableSettings.process_type_field || ""}
+                      onChange={(e) => setTableSettings({ ...tableSettings, process_type_field: e.target.value || undefined })}
+                      className="w-full px-2 py-1 rounded border bg-transparent text-[11px]"
+                      style={{ borderColor: "var(--bi-border)" }}
+                    >
+                      <option value="">{isFa ? "تشخیص خودکار" : "Auto-detect"}</option>
+                      {dsFields.map((f) => <option key={f.field_name} value={f.field_name}>{f.field_name}</option>)}
+                    </select>
+                  </div>
                   <div>
                     <label className="block text-[10px] font-semibold mb-0.5">{isFa ? "تعداد ردیف در صفحه" : "Page Size"}</label>
                     <select
@@ -961,28 +1236,220 @@ export default function PropertiesPanel({ widget, datasets, pages, bpmnAnalytics
                     </select>
                   </div>
                 </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[10px] font-semibold mb-0.5">{isFa ? "گروه‌بندی پیش‌فرض (با کاما)" : "Group By (comma-sep)"}</label>
+                    <input
+                      value={(tableSettings.group_by || []).join(", ")}
+                      onChange={(e) =>
+                        setTableSettings({
+                          ...tableSettings,
+                          group_by: e.target.value.split(",").map((s) => s.trim()).filter(Boolean),
+                        })
+                      }
+                      placeholder="process_name, office_name"
+                      className="w-full px-2 py-1 rounded border bg-transparent text-[11px]"
+                      style={{ borderColor: "var(--bi-border)" }}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-semibold mb-0.5">{isFa ? "ستون‌های ثابت (Pinned)" : "Pinned Columns"}</label>
+                    <input
+                      value={(tableSettings.pinned_columns || []).join(", ")}
+                      onChange={(e) =>
+                        setTableSettings({
+                          ...tableSettings,
+                          pinned_columns: e.target.value.split(",").map((s) => s.trim()).filter(Boolean),
+                        })
+                      }
+                      className="w-full px-2 py-1 rounded border bg-transparent text-[11px]"
+                      style={{ borderColor: "var(--bi-border)" }}
+                    />
+                  </div>
+                </div>
+
                 <div>
-                  <label className="block text-[10px] font-semibold mb-0.5">{isFa ? "ستون‌های ثابت (Pinned — با کاما جدا کنید)" : "Pinned Columns (comma-sep)"}</label>
+                  <label className="block text-[10px] font-semibold mb-0.5">{isFa ? "ستون‌های مخفی (Hidden — با کاما)" : "Hidden Columns (comma-sep)"}</label>
                   <input
-                    value={(tableSettings.pinned_columns || []).join(", ")}
+                    value={(tableSettings.hidden_columns || []).join(", ")}
                     onChange={(e) =>
                       setTableSettings({
                         ...tableSettings,
-                        pinned_columns: e.target.value.split(",").map((s) => s.trim()).filter(Boolean),
+                        hidden_columns: e.target.value.split(",").map((s) => s.trim()).filter(Boolean),
                       })
                     }
                     className="w-full px-2 py-1 rounded border bg-transparent text-[11px]"
                     style={{ borderColor: "var(--bi-border)" }}
                   />
                 </div>
-                <label className="flex items-center gap-2 cursor-pointer text-[11px]">
-                  <input
-                    type="checkbox"
-                    checked={tableSettings.show_summary_footer !== false}
-                    onChange={(e) => setTableSettings({ ...tableSettings, show_summary_footer: e.target.checked })}
-                  />
-                  <span>{isFa ? "نمایش فوتر جمع و میانگین ستون‌های عددی" : "Show Numeric Summary Footer"}</span>
-                </label>
+
+                {/* Computed Columns Builder */}
+                <div className="pt-1 border-t space-y-1.5" style={{ borderColor: "var(--bi-border)" }}>
+                  <div className="text-[10px] font-bold">{isFa ? "ستون‌های محاسباتی جدول (Computed Columns):" : "Table Computed Columns:"}</div>
+                  {(tableSettings.computed_columns || []).map((cc, ci) => (
+                    <div key={ci} className="flex items-center justify-between gap-1 px-2 py-1 rounded bg-slate-500/10 text-[10px]">
+                      <span className="truncate font-mono">
+                        <b>{cc.label || cc.name}</b> = {cc.expression} ({cc.format || "number"})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setTableSettings({
+                            ...tableSettings,
+                            computed_columns: (tableSettings.computed_columns || []).filter((_, j) => j !== ci),
+                          })
+                        }
+                        className="text-red-500"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ))}
+                  <div className="grid grid-cols-2 gap-1">
+                    <input
+                      value={compColName}
+                      onChange={(e) => setCompColName(e.target.value)}
+                      placeholder={isFa ? "نام فنی (مثلاً avg_per_step)" : "Field name"}
+                      className="px-1.5 py-1 rounded border bg-transparent text-[10px]"
+                      style={{ borderColor: "var(--bi-border)" }}
+                    />
+                    <input
+                      value={compColLabel}
+                      onChange={(e) => setCompColLabel(e.target.value)}
+                      placeholder={isFa ? "عنوان نمایشی" : "Display label"}
+                      className="px-1.5 py-1 rounded border bg-transparent text-[10px]"
+                      style={{ borderColor: "var(--bi-border)" }}
+                    />
+                  </div>
+                  <div className="flex gap-1">
+                    <input
+                      dir="ltr"
+                      value={compColExpr}
+                      onChange={(e) => setCompColExpr(e.target.value)}
+                      placeholder="valid_total_wait / step_count"
+                      className="flex-1 px-1.5 py-1 rounded border bg-transparent font-mono text-[10px]"
+                      style={{ borderColor: "var(--bi-border)" }}
+                    />
+                    <select
+                      value={compColFmt}
+                      onChange={(e) => setCompColFmt(e.target.value)}
+                      className="px-1 py-1 rounded border bg-transparent text-[10px]"
+                      style={{ borderColor: "var(--bi-border)" }}
+                    >
+                      <option value="number">Number</option>
+                      <option value="percentage">%</option>
+                      <option value="currency">Currency</option>
+                      <option value="duration_hours">Hours</option>
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!compColName.trim() || !compColExpr.trim()) return;
+                        const nextCol: EnterpriseTableComputedColumn = {
+                          name: compColName.trim(),
+                          label: compColLabel.trim() || compColName.trim(),
+                          expression: compColExpr.trim(),
+                          format: compColFmt,
+                        };
+                        setTableSettings({
+                          ...tableSettings,
+                          computed_columns: [...(tableSettings.computed_columns || []), nextCol],
+                        });
+                        setCompColName("");
+                        setCompColLabel("");
+                        setCompColExpr("");
+                      }}
+                      className="px-2 py-1 rounded text-white text-[10px] font-semibold"
+                      style={{ background: "var(--bi-primary)" }}
+                    >
+                      +
+                    </button>
+                  </div>
+                </div>
+
+                {/* Per-column Format & Alignment overrides */}
+                {dsFields.length > 0 && (
+                  <div className="pt-1 border-t space-y-1" style={{ borderColor: "var(--bi-border)" }}>
+                    <div className="text-[10px] font-semibold">{isFa ? "فرمت / تراز / عرض هر ستون:" : "Per-Column Format / Align / Width:"}</div>
+                    <div className="max-h-28 overflow-y-auto space-y-1">
+                      {dsFields.slice(0, 10).map((f) => (
+                        <div key={f.field_name} className="grid grid-cols-4 gap-1 items-center text-[10px]">
+                          <span className="font-mono truncate opacity-80">{f.field_name}</span>
+                          <select
+                            value={tableSettings.column_formats?.[f.field_name] || ""}
+                            onChange={(e) => {
+                              const next = { ...(tableSettings.column_formats || {}) };
+                              if (e.target.value) next[f.field_name] = e.target.value;
+                              else delete next[f.field_name];
+                              setTableSettings({ ...tableSettings, column_formats: next });
+                            }}
+                            className="px-1 py-0.5 rounded border bg-transparent"
+                            style={{ borderColor: "var(--bi-border)" }}
+                          >
+                            <option value="">Auto</option>
+                            <option value="number">Num</option>
+                            <option value="currency">Currency</option>
+                            <option value="percentage">%</option>
+                            <option value="duration_hours">Hours</option>
+                            <option value="boolean">Bool</option>
+                          </select>
+                          <select
+                            value={tableSettings.column_alignments?.[f.field_name] || ""}
+                            onChange={(e) => {
+                              const next = { ...(tableSettings.column_alignments || {}) };
+                              if (e.target.value) next[f.field_name] = e.target.value as any;
+                              else delete next[f.field_name];
+                              setTableSettings({ ...tableSettings, column_alignments: next });
+                            }}
+                            className="px-1 py-0.5 rounded border bg-transparent"
+                            style={{ borderColor: "var(--bi-border)" }}
+                          >
+                            <option value="">Align</option>
+                            <option value="start">Start</option>
+                            <option value="center">Center</option>
+                            <option value="end">End</option>
+                          </select>
+                          <input
+                            type="number"
+                            min={60}
+                            max={600}
+                            placeholder="px"
+                            value={tableSettings.column_widths?.[f.field_name] ?? ""}
+                            onChange={(e) => {
+                              const next = { ...(tableSettings.column_widths || {}) };
+                              const val = Number(e.target.value);
+                              if (val > 0) next[f.field_name] = val;
+                              else delete next[f.field_name];
+                              setTableSettings({ ...tableSettings, column_widths: next });
+                            }}
+                            className="px-1 py-0.5 rounded border bg-transparent"
+                            style={{ borderColor: "var(--bi-border)" }}
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap gap-3 pt-1">
+                  <label className="flex items-center gap-1.5 cursor-pointer text-[11px]">
+                    <input
+                      type="checkbox"
+                      checked={tableSettings.show_summary_footer !== false}
+                      onChange={(e) => setTableSettings({ ...tableSettings, show_summary_footer: e.target.checked })}
+                    />
+                    <span>{isFa ? "فوتر جمع و میانگین" : "Summary Footer"}</span>
+                  </label>
+                  <label className="flex items-center gap-1.5 cursor-pointer text-[11px]">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(tableSettings.include_footer_percentiles)}
+                      onChange={(e) => setTableSettings({ ...tableSettings, include_footer_percentiles: e.target.checked })}
+                    />
+                    <span>{isFa ? "میانه و P90 در فوتر" : "Median & P90 Footer"}</span>
+                  </label>
+                </div>
               </div>
             )}
           </>
@@ -1087,107 +1554,23 @@ export default function PropertiesPanel({ widget, datasets, pages, bpmnAnalytics
                     />
                   )}
 
-                  {(visibilityRules.conditions || []).map((cond, idx) => (
-                    <div key={idx} className="p-1.5 rounded border space-y-1 bg-transparent" style={{ borderColor: "var(--bi-border)" }}>
-                      <div className="flex items-center gap-1">
-                        <select
-                          value={cond.type}
-                          onChange={(e) => {
-                            const next = [...(visibilityRules.conditions || [])];
-                            next[idx] = { ...cond, type: e.target.value as any };
-                            setVisibilityRules({ ...visibilityRules, conditions: next });
-                          }}
-                          className="flex-1 px-1.5 py-0.5 rounded border bg-transparent text-[10px]"
-                          style={{ borderColor: "var(--bi-border)" }}
-                        >
-                          <option value="drill_level">{isFa ? "سطح دریل (Drill Level)" : "Drill Level"}</option>
-                          <option value="filter">{isFa ? "فیلتر فعال داشبورد" : "Active Filter"}</option>
-                          <option value="analysis_unit">{isFa ? "واحد تحلیل" : "Analysis Unit"}</option>
-                          <option value="role">{isFa ? "نقش کاربر" : "User Role"}</option>
-                        </select>
-                        <select
-                          value={cond.operator || "eq"}
-                          onChange={(e) => {
-                            const next = [...(visibilityRules.conditions || [])];
-                            next[idx] = { ...cond, operator: e.target.value };
-                            setVisibilityRules({ ...visibilityRules, conditions: next });
-                          }}
-                          className="w-20 px-1 py-0.5 rounded border bg-transparent text-[10px]"
-                          style={{ borderColor: "var(--bi-border)" }}
-                        >
-                          <option value="eq">=</option>
-                          <option value="neq">!=</option>
-                          <option value="gte">&gt;=</option>
-                          <option value="lte">&lt;=</option>
-                          <option value="gt">&gt;</option>
-                          <option value="not_empty">{isFa ? "پر باشد" : "not empty"}</option>
-                          <option value="empty">{isFa ? "خالی باشد" : "empty"}</option>
-                          <option value="in">IN</option>
-                        </select>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setVisibilityRules({
-                              ...visibilityRules,
-                              conditions: (visibilityRules.conditions || []).filter((_, j) => j !== idx),
-                            });
-                          }}
-                          className="text-red-500 p-0.5"
-                        >
-                          <X className="w-3 h-3" />
-                        </button>
-                      </div>
-                      <div className="flex items-center gap-1">
-                        {cond.type === "filter" && (
-                          <input
-                            value={cond.field || ""}
-                            onChange={(e) => {
-                              const next = [...(visibilityRules.conditions || [])];
-                              next[idx] = { ...cond, field: e.target.value };
-                              setVisibilityRules({ ...visibilityRules, conditions: next });
-                            }}
-                            placeholder={isFa ? "نام ستون فیلتر" : "Filter field"}
-                            className="flex-1 px-1.5 py-0.5 rounded border bg-transparent text-[10px]"
-                            style={{ borderColor: "var(--bi-border)" }}
-                          />
-                        )}
-                        {cond.operator !== "empty" && cond.operator !== "not_empty" && (
-                          <input
-                            value={Array.isArray(cond.value) ? cond.value.join(",") : String(cond.value ?? "")}
-                            onChange={(e) => {
-                              const next = [...(visibilityRules.conditions || [])];
-                              const valRaw = e.target.value;
-                              const val =
-                                cond.type === "drill_level" && cond.operator !== "in"
-                                  ? Number(valRaw)
-                                  : cond.operator === "in"
-                                  ? valRaw.split(",").map((s) => s.trim()).filter(Boolean)
-                                  : valRaw;
-                              next[idx] = { ...cond, value: val };
-                              setVisibilityRules({ ...visibilityRules, conditions: next });
-                            }}
-                            placeholder={cond.type === "drill_level" ? "1" : isFa ? "مقدار شرط" : "Condition value"}
-                            className="flex-1 px-1.5 py-0.5 rounded border bg-transparent text-[10px]"
-                            style={{ borderColor: "var(--bi-border)" }}
-                          />
-                        )}
-                      </div>
-                    </div>
-                  ))}
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const nextCond: VisibilityConditionRule = { type: "drill_level", operator: "gte", value: 1 };
+                  <VisibilityGroupEditor
+                    group={{
+                      logic: visibilityRules.logic || "AND",
+                      children: visibilityRules.rules || visibilityRules.conditions || [],
+                    }}
+                    dsFields={dsFields}
+                    allWidgets={allWidgets}
+                    isFa={isFa}
+                    onChange={(ng) =>
                       setVisibilityRules({
                         ...visibilityRules,
-                        conditions: [...(visibilityRules.conditions || []), nextCond],
-                      });
-                    }}
-                    className="w-full py-1 rounded border text-[10px] font-semibold text-violet-500 border-violet-500/40 hover:bg-violet-500/10"
-                  >
-                    + {isFa ? "افزودن شرط نمایش" : "Add Visibility Condition"}
-                  </button>
+                        logic: ng.logic,
+                        rules: ng.children,
+                        conditions: ng.children,
+                      })
+                    }
+                  />
                 </div>
               )}
             </div>
@@ -1211,18 +1594,19 @@ export default function PropertiesPanel({ widget, datasets, pages, bpmnAnalytics
               </label>
               <select
                 value={rootAnalysisUnit}
-                onChange={(e) => setRootAnalysisUnit(e.target.value as any)}
+                onChange={(e) => setRootAnalysisUnit(e.target.value)}
                 className="w-full px-2 py-1.5 rounded border bg-transparent"
                 style={{ borderColor: "var(--bi-border)" }}
               >
-                <option value="row">{isFa ? "سطح رویداد / ردیف (Row)" : "Row / Event Level"}</option>
-                <option value="case">{isFa ? "سطح پرونده یکتا (Case / Object)" : "Unique Case / Object Level"}</option>
+                <option value="process_step">{isFa ? "سطح مرحله / ردیف (Step / Row)" : "Step / Row Level"}</option>
+                <option value="process_instance">{isFa ? "سطح پرونده یکتا (Case / Instance)" : "Process Instance / Case Level"}</option>
+                <option value="process_type">{isFa ? "سطح نوع فرایند (Process Type)" : "Process Type Summary"}</option>
               </select>
             </div>
 
             <div>
               <div className="flex items-center justify-between mb-1">
-                <span className="font-semibold">{isFa ? "سلسله‌مراتب و واحد تحلیل هر سطح Drill-Down" : "Per-Level Drill Hierarchy & Unit"}</span>
+                <span className="font-semibold">{isFa ? "سلسله‌مراتب، واحد تحلیل و جدول هر سطح Drill-Down" : "Per-Level Drill Hierarchy, Unit & Table"}</span>
                 <button
                   type="button"
                   onClick={() => setHierarchy([...hierarchy, { field: dsFields[0]?.field_name || "year" }])}
@@ -1239,6 +1623,11 @@ export default function PropertiesPanel({ widget, datasets, pages, bpmnAnalytics
                     const merged: DrillLevelRule = { ...rule, level: i, ...patch };
                     setLevelRules([...others, merged]);
                   };
+                  const isTableInLevel =
+                    rule.chart_type === "table" ||
+                    rule.chart_type === "enterprise_table" ||
+                    (!rule.chart_type && (widget.chart_type === "table" || widget.chart_type === "enterprise_table"));
+                  const lvlTable = rule.table_settings || {};
                   return (
                     <div key={i} className="p-2 rounded border space-y-1.5" style={{ borderColor: "var(--bi-border)" }}>
                       <div className="flex items-center gap-1.5">
@@ -1276,10 +1665,46 @@ export default function PropertiesPanel({ widget, datasets, pages, bpmnAnalytics
                           style={{ borderColor: "var(--bi-border)" }}
                         >
                           <option value="">{isFa ? "واحد پیش‌فرض" : "Default Unit"}</option>
-                          <option value="row">{isFa ? "سطح ردیف (Row)" : "Row Level"}</option>
-                          <option value="case">{isFa ? "سطح پرونده (Case)" : "Case Level"}</option>
+                          <option value="process_step">{isFa ? "سطح مرحله (Step)" : "Step / Row"}</option>
+                          <option value="process_instance">{isFa ? "سطح پرونده (Case)" : "Case / Instance"}</option>
+                          <option value="process_type">{isFa ? "سطح نوع فرایند" : "Process Type"}</option>
                         </select>
                       </div>
+                      {isTableInLevel && (
+                        <div className="p-1.5 rounded bg-slate-500/5 border space-y-1 text-[10px]" style={{ borderColor: "var(--bi-border)" }}>
+                          <div className="font-semibold opacity-80">{isFa ? `تنظیمات جدول سطح ${i}:` : `Level ${i} Table Settings:`}</div>
+                          <div className="grid grid-cols-2 gap-1">
+                            <input
+                              value={(lvlTable.group_by || []).join(", ")}
+                              onChange={(e) =>
+                                updateRule({
+                                  table_settings: {
+                                    ...lvlTable,
+                                    group_by: e.target.value.split(",").map((s) => s.trim()).filter(Boolean),
+                                  },
+                                })
+                              }
+                              placeholder={isFa ? "گروه‌بندی (با کاما)" : "group_by"}
+                              className="px-1.5 py-0.5 rounded border bg-transparent"
+                              style={{ borderColor: "var(--bi-border)" }}
+                            />
+                            <input
+                              value={(lvlTable.hidden_columns || []).join(", ")}
+                              onChange={(e) =>
+                                updateRule({
+                                  table_settings: {
+                                    ...lvlTable,
+                                    hidden_columns: e.target.value.split(",").map((s) => s.trim()).filter(Boolean),
+                                  },
+                                })
+                              }
+                              placeholder={isFa ? "ستون‌های مخفی" : "hidden_columns"}
+                              className="px-1.5 py-0.5 rounded border bg-transparent"
+                              style={{ borderColor: "var(--bi-border)" }}
+                            />
+                          </div>
+                        </div>
+                      )}
                       <label className="flex items-center gap-1.5 text-[10px] cursor-pointer">
                         <input
                           type="checkbox"

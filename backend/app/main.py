@@ -7,6 +7,7 @@ import threading
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
+from alembic import command as alembic_command
 from alembic.config import Config as AlembicConfig
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
@@ -79,6 +80,30 @@ def _verify_production_schema_at_head() -> None:
         )
 
 
+def _auto_upgrade_dev_schema_if_needed() -> None:
+    """In dev/desktop mode, upgrade pre-existing Alembic DBs cleanly to head before create_all."""
+    try:
+        inspector = sa_inspect(engine)
+        if not inspector.has_table("alembic_version"):
+            return
+        backend_root = Path(__file__).resolve().parents[1]
+        alembic_cfg = AlembicConfig(str(backend_root / "alembic.ini"))
+        alembic_cfg.set_main_option("script_location", str(backend_root / "alembic"))
+        alembic_cfg.set_main_option("sqlalchemy.url", str(settings.DATABASE_URL))
+        expected_heads = set(ScriptDirectory.from_config(alembic_cfg).get_heads())
+        with engine.connect() as conn:
+            current_heads = set(MigrationContext.configure(conn).get_current_heads())
+        if current_heads != expected_heads:
+            logger.info(
+                "Auto-upgrading dev metadata schema from %s to head %s",
+                sorted(current_heads),
+                sorted(expected_heads),
+            )
+            alembic_command.upgrade(alembic_cfg, "head")
+    except Exception as exc:
+        logger.warning("Dev schema auto-upgrade check skipped/warned: %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Enforce secret & data directory checks before booting
@@ -86,6 +111,7 @@ async def lifespan(app: FastAPI):
     # In non-production (or explicit BI_AUTO_CREATE_SCHEMA=1), ensure Layer 1 tables exist.
     # Production deployments must run `alembic upgrade head` prior to booting workers.
     if settings.AUTO_CREATE_SCHEMA:
+        _auto_upgrade_dev_schema_if_needed()
         Base.metadata.create_all(bind=engine)
     else:
         _verify_production_schema_at_head()

@@ -45,6 +45,24 @@ class ExportFilterBody(BaseModel):
     composite_filter: Optional[dict[str, Any]] = None
     drill_states: dict[str, list[dict[str, Any]]] = {}
     drill_stack: list[dict[str, Any]] = []
+    analysis_unit: Optional[str] = None
+    analysis_unit_override: Optional[str] = None
+    widget_analysis_units: dict[str, str] = {}
+    table_params: dict[str, Any] = {}
+    widget_table_params: dict[str, dict[str, Any]] = {}
+    # Top-level view-parity table export fields (sent directly by EnterpriseDataTable.tsx)
+    search: Optional[str] = None
+    column_filters: Optional[Any] = None
+    sort_specs: Optional[list[dict[str, Any]]] = None
+    sort_by: Optional[str] = None
+    sort_dir: Optional[str] = None
+    group_by: Optional[list[str]] = None
+    group_path: Optional[list[dict[str, Any]]] = None
+    group_sort_by: Optional[str] = None
+    group_sort_dir: Optional[str] = None
+    hidden_columns: Optional[list[str]] = None
+    visible_columns: Optional[list[str]] = None
+    export_limit: Optional[int] = None
 
 
 def _apply_export_label_overrides(
@@ -52,10 +70,13 @@ def _apply_export_label_overrides(
     default_title: str,
     columns: list[str],
     rows: list[dict[str, Any]],
+    extra_col_labels: Optional[dict[str, str]] = None,
 ) -> tuple[str, list[str], list[dict[str, Any]]]:
     lo = (cfg.label_overrides_json if cfg else None) or {}
     ts = (cfg.table_settings_json if cfg else None) or {}
     col_map: dict[str, str] = {}
+    if isinstance(extra_col_labels, dict):
+        col_map.update({str(k): str(v) for k, v in extra_col_labels.items() if str(v).strip()})
     if isinstance(ts.get("column_labels"), dict):
         col_map.update({str(k): str(v) for k, v in ts["column_labels"].items() if str(v).strip()})
     if isinstance(lo.get("columns"), dict):
@@ -114,6 +135,8 @@ def _run_dashboard_export(
     cross_filters: Optional[list[dict[str, Any]]] = None,
     composite_filter: Optional[dict[str, Any]] = None,
     drill_states: Optional[dict[str, list[dict[str, Any]]]] = None,
+    widget_analysis_units: Optional[dict[str, str]] = None,
+    widget_table_params: Optional[dict[str, dict[str, Any]]] = None,
 ) -> Response:
     dash = get_dashboard_for_org(db, dashboard_id, user.organization_id)
     fmt_low = fmt.lower()
@@ -157,16 +180,22 @@ def _run_dashboard_export(
         w_drill = eff_drills.get(w.id, [])
         wq_obj = wq_map.get(w.id)
         vspec = (wq_obj.visual_spec_json if wq_obj else None) or {}
-        a_unit = str(vspec.get("analysis_unit") or "row")
+        a_unit = str((widget_analysis_units or {}).get(w.id) or vspec.get("analysis_unit") or "row")
         if wcfg and not evaluate_visibility_rules(
             wcfg.visibility_rules_json,
-            eff_active,
+            eff_active + eff_cross,
             drill_depth=len(w_drill),
             user_role=primary_role,
             user_roles=user_roles,
             analysis_unit=a_unit,
+            drill_states=eff_drills,
+            cross_filters=eff_cross,
+            widget_id=w.id,
         ):
             continue
+        w_tp = dict((widget_table_params or {}).get(w.id) or {})
+        if w.chart_type in ("table", "enterprise_table"):
+            w_tp.setdefault("export_limit", settings.MAX_QUERY_ROWS)
         res = _execute_single_widget(
             db,
             user,
@@ -174,12 +203,14 @@ def _run_dashboard_export(
             eff_active,
             eff_cross,
             w_drill,
-            use_cache=True,
+            use_cache=(not bool(w_tp)),
             ip_address=ip,
             composite_filter=composite_filter,
+            analysis_unit_override=(widget_analysis_units or {}).get(w.id),
+            table_params=w_tp or None,
         )
         eff_title, exp_cols, exp_rows = _apply_export_label_overrides(
-            wcfg, w.title, res.get("columns", []), res.get("rows", [])
+            wcfg, w.title, res.get("columns", []), res.get("rows", []), extra_col_labels=res.get("column_labels")
         )
         sections.append({"name": eff_title, "columns": exp_cols, "rows": exp_rows})
 
@@ -280,6 +311,8 @@ def export_dashboard_filtered(
         cross_filters=body.cross_filters,
         composite_filter=body.composite_filter,
         drill_states=body.drill_states,
+        widget_analysis_units=body.widget_analysis_units,
+        widget_table_params=body.widget_table_params,
     )
 
 
@@ -294,6 +327,8 @@ def _run_widget_export(
     cross_filters: Optional[list[dict[str, Any]]] = None,
     composite_filter: Optional[dict[str, Any]] = None,
     drill_stack: Optional[list[dict[str, Any]]] = None,
+    analysis_unit: Optional[str] = None,
+    table_params: Optional[dict[str, Any]] = None,
 ) -> Response:
     w, dash = get_widget_for_org(db, widget_id, user.organization_id)
     parent_chain = [("dashboard", dash.id), ("dashboard_page", w.page_id)]
@@ -301,6 +336,9 @@ def _run_widget_export(
         enforce_permission(db, user, "dashboard", dash.id, "export", ip_address=ip)
 
     wcfg = db.query(WidgetConfig).filter(WidgetConfig.widget_id == w.id).first()
+    eff_tp = dict(table_params or {})
+    if w.chart_type in ("table", "enterprise_table"):
+        eff_tp.setdefault("export_limit", settings.MAX_QUERY_ROWS)
     res = _execute_single_widget(
         db,
         user,
@@ -308,12 +346,14 @@ def _run_widget_export(
         list(active_filters or []),
         list(cross_filters or []),
         list(drill_stack or []),
-        use_cache=True,
+        use_cache=(not bool(eff_tp)),
         ip_address=ip,
         composite_filter=composite_filter,
+        analysis_unit_override=analysis_unit,
+        table_params=eff_tp or None,
     )
     eff_title, exp_cols, exp_rows = _apply_export_label_overrides(
-        wcfg, w.title, res.get("columns", []), res.get("rows", [])
+        wcfg, w.title, res.get("columns", []), res.get("rows", []), extra_col_labels=res.get("column_labels")
     )
     fmt_low = fmt.lower()
     record_audit(
@@ -373,6 +413,24 @@ def export_widget_filtered(
         user_limit=settings.RATE_LIMIT_SQL_PER_MIN // 2 or 30,
         org_limit=settings.RATE_LIMIT_SQL_PER_MIN * 3,
     )
+    merged_tp = dict(body.table_params or {})
+    for k in (
+        "search",
+        "column_filters",
+        "sort_specs",
+        "sort_by",
+        "sort_dir",
+        "group_by",
+        "group_path",
+        "group_sort_by",
+        "group_sort_dir",
+        "hidden_columns",
+        "visible_columns",
+        "export_limit",
+    ):
+        v = getattr(body, k, None)
+        if v is not None:
+            merged_tp[k] = v
     return _run_widget_export(
         db,
         user,
@@ -383,6 +441,8 @@ def export_widget_filtered(
         cross_filters=body.cross_filters,
         composite_filter=body.composite_filter,
         drill_stack=body.drill_stack,
+        analysis_unit=body.analysis_unit_override or body.analysis_unit,
+        table_params=merged_tp,
     )
 
 
