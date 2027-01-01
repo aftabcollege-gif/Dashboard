@@ -115,6 +115,8 @@ if (Test-Path $PublicSrc) {
 
 Write-Host "=== Step 3/7: Staging clean backend application (excluding dev data & venv) ==="
 Copy-Item -Path (Join-Path $BackendDir "app") -Destination (Join-Path $StageDir "backend\app") -Recurse -Force
+Copy-Item -Path (Join-Path $BackendDir "alembic") -Destination (Join-Path $StageDir "backend\alembic") -Recurse -Force
+Copy-Item -Path (Join-Path $BackendDir "alembic.ini") -Destination (Join-Path $StageDir "backend\alembic.ini") -Force
 Copy-Item -Path (Join-Path $BackendDir "migrations") -Destination (Join-Path $StageDir "backend\migrations") -Recurse -Force
 Copy-Item -Path (Join-Path $BackendDir "requirements.txt") -Destination (Join-Path $StageDir "backend\requirements.txt") -Force
 Get-ChildItem -Path (Join-Path $StageDir "backend") -Include "__pycache__", "*.pyc", ".pytest_cache" -Recurse -Force |
@@ -142,7 +144,7 @@ if ($LASTEXITCODE -ne 0) { throw "pip upgrade failed" }
 if ($LASTEXITCODE -ne 0) { throw "pip install requirements failed" }
 
 # Smoke-check critical Python C-extension imports inside bundled runtime
-& $BundledPython -c "import fastapi, uvicorn, sqlalchemy, duckdb, pandas, openpyxl, reportlab, cryptography, bcrypt, apscheduler, sqlparse, ldap3; print('PYTHON_RUNTIME_OK')"
+& $BundledPython -c "import fastapi, uvicorn, sqlalchemy, alembic, duckdb, pandas, openpyxl, reportlab, cryptography, bcrypt, apscheduler, sqlparse, sqlglot, defusedxml, ldap3; print('PYTHON_RUNTIME_OK')"
 if ($LASTEXITCODE -ne 0) { throw "Bundled Python dependency smoke check failed" }
 
 # Strip __pycache__ inside site-packages to keep installer compact
@@ -193,13 +195,13 @@ if (-not $SkipDownloadVcRedist) {
     Copy-Item -Path $VcRedist -Destination (Join-Path $StageDir "prereqs\vc_redist.x64.exe") -Force
 }
 
-Write-Host "=== Step 6/7: Compiling native x64 NexusBI.exe supervisor launcher ==="
+Write-Host "=== Step 6/7: Compiling native x64 NexusBI.exe supervisor launcher & Windows Service ==="
 $CscExe = Resolve-CscExe
 $LauncherSrc = Join-Path $WinSetupDir "launcher\Program.cs"
 $Manifest = Join-Path $WinSetupDir "launcher\app.manifest"
 $LauncherOut = Join-Path $StageDir "NexusBI.exe"
 & $CscExe /nologo /target:winexe /platform:x64 /optimize+ "/win32manifest:$Manifest" `
-    /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Security.dll `
+    /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Security.dll /r:System.ServiceProcess.dll /r:System.Web.Extensions.dll `
     "/out:$LauncherOut" $LauncherSrc
 if ($LASTEXITCODE -ne 0) { throw "Failed to compile NexusBI.exe launcher" }
 

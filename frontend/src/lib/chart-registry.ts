@@ -10,6 +10,7 @@ export interface ChartTypeMeta {
 export const CHART_REGISTRY: ChartTypeMeta[] = [
   { id: "bar", label: "Bar Chart", labelFa: "نمودار ستونی", category: "Basic" },
   { id: "horizontal_bar", label: "Horizontal Bar", labelFa: "نمودار میله‌ای افقی", category: "Basic" },
+  { id: "grouped_bar", label: "Grouped Bar", labelFa: "ستونی خوشه‌ای", category: "Comparison", requiresSeries: true },
   { id: "stacked_bar", label: "Stacked Bar", labelFa: "ستونی انباشته", category: "Comparison", requiresSeries: true },
   { id: "stacked_bar_100", label: "100% Stacked Bar", labelFa: "ستونی انباشته ۱۰۰٪", category: "Comparison", requiresSeries: true },
   { id: "line", label: "Line Chart", labelFa: "نمودار خطی", category: "Basic" },
@@ -34,12 +35,65 @@ export const CHART_REGISTRY: ChartTypeMeta[] = [
   { id: "sankey", label: "Sankey Diagram", labelFa: "نمودار جریان سنکی", category: "Specialized", requiresSeries: true },
   { id: "bpmn", label: "BPMN Process & Bottlenecks", labelFa: "فرایند BPMN و گلوگاه‌ها", category: "Specialized" },
   { id: "gauge", label: "Gauge", labelFa: "عقربه‌ای (Gauge)", category: "KPI & Table" },
+  { id: "bullet", label: "Bullet Chart", labelFa: "نمودار بولِت (هدف در برابر عملکرد)", category: "KPI & Table" },
   { id: "kpi", label: "KPI Card", labelFa: "کارت شاخص KPI", category: "KPI & Table" },
   { id: "progress", label: "Progress Bar", labelFa: "نوار پیشرفت", category: "KPI & Table" },
   { id: "table", label: "Data Table", labelFa: "جدول داده", category: "KPI & Table" },
   { id: "pivot_table", label: "Pivot Table", labelFa: "جدول محوری (Pivot)", category: "KPI & Table", requiresSeries: true },
   { id: "matrix", label: "Matrix", labelFa: "جدول ماتریسی", category: "KPI & Table", requiresSeries: true },
 ];
+
+export type NumberDisplayMode = "inherit" | "exact" | "abbreviate";
+
+export interface PersonalWidgetOverlay {
+  chart_type?: string;
+  abbreviate_mode?: NumberDisplayMode;
+  sort_order?: "default" | "desc" | "asc";
+  top_n?: number | null;
+  data_labels?: boolean;
+  show_legend?: boolean;
+}
+
+export function normalizePersonalOverlay(
+  raw: string | PersonalWidgetOverlay | undefined | null
+): PersonalWidgetOverlay {
+  if (!raw) return {};
+  if (typeof raw === "string") return { chart_type: raw };
+  return raw;
+}
+
+export function resolveNumberAbbreviation(
+  widgetStyle?: Record<string, any> | null,
+  dashboardSettings?: Record<string, any> | null,
+  userPrefAbbreviate?: boolean | null
+): boolean {
+  const wMode = widgetStyle?.abbreviate_mode as NumberDisplayMode | undefined;
+  if (wMode === "exact") return false;
+  if (wMode === "abbreviate") return true;
+  if (typeof widgetStyle?.abbreviate === "boolean") {
+    return widgetStyle.abbreviate;
+  }
+  const dMode = dashboardSettings?.number_display_mode as NumberDisplayMode | undefined;
+  if (dMode === "exact") return false;
+  if (dMode === "abbreviate") return true;
+  if (typeof dashboardSettings?.abbreviate_numbers === "boolean") {
+    return dashboardSettings.abbreviate_numbers;
+  }
+  return Boolean(userPrefAbbreviate ?? false);
+}
+
+export function formatBIExactTooltip(
+  raw: any,
+  fmt: string = "number",
+  decimals: number = 0,
+  unit: string = ""
+): string {
+  return formatBIValue(raw, fmt, decimals, unit, false);
+}
+
+function trimCompactDecimals(rawStr: string): string {
+  return rawStr.includes(".") ? rawStr.replace(/\.?0+$/, "") : rawStr;
+}
 
 export function formatBIValue(
   raw: any,
@@ -52,13 +106,20 @@ export function formatBIValue(
   const num = Number(raw);
   if (Number.isNaN(num)) return String(raw);
 
+  if (abbreviate && Math.abs(num) >= 1_000_000_000) {
+    const val = trimCompactDecimals((num / 1_000_000_000).toFixed(Math.max(1, decimals)));
+    if (fmt === "currency") return unit ? `${val}B ${unit}` : `$${val}B`;
+    return `${val}B ${unit}`.trim();
+  }
   if (abbreviate && Math.abs(num) >= 1_000_000) {
-    const val = (num / 1_000_000).toFixed(Math.max(1, decimals));
-    return fmt === "currency" ? `$${val}M` : `${val}M ${unit}`.trim();
+    const val = trimCompactDecimals((num / 1_000_000).toFixed(Math.max(1, decimals)));
+    if (fmt === "currency") return unit ? `${val}M ${unit}` : `$${val}M`;
+    return `${val}M ${unit}`.trim();
   }
   if (abbreviate && Math.abs(num) >= 1_000) {
-    const val = (num / 1_000).toFixed(Math.max(1, decimals));
-    return fmt === "currency" ? `$${val}K` : `${val}K ${unit}`.trim();
+    const val = trimCompactDecimals((num / 1_000).toFixed(Math.max(1, decimals)));
+    if (fmt === "currency") return unit ? `${val}K ${unit}` : `$${val}K`;
+    return `${val}K ${unit}`.trim();
   }
 
   const formatted = num.toLocaleString("en-US", {
@@ -66,7 +127,7 @@ export function formatBIValue(
     maximumFractionDigits: decimals,
   });
 
-  if (fmt === "currency") return `$${formatted}`;
+  if (fmt === "currency") return unit ? `${formatted} ${unit}` : `$${formatted}`;
   if (fmt === "percentage") return `${formatted}%`;
   if (fmt === "custom" && unit) return `${formatted} ${unit}`;
   return unit ? `${formatted} ${unit}` : formatted;

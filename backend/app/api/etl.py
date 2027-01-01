@@ -1,17 +1,27 @@
+import re
+import uuid
 from typing import Any, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from app.api.deps import enforce_permission, get_client_ip, get_current_user
 from app.core.audit import record_audit
+from app.core.sql_guard import validate_readonly_sql_ast
+from app.core.tenant import (
+    get_data_source_for_org,
+    get_dataset_for_org,
+    get_pipeline_for_org,
+)
 from app.database import get_db
+from app.engines.connectors import sql_dialect_for_source
 from app.engines.etl_engine import run_etl_pipeline
 from app.engines.scheduler import get_scheduler_status, sync_scheduler_jobs
-from app.engines.warehouse import warehouse
+from app.engines.warehouse import sanitize_identifier, warehouse
 from app.models.data import DataSource, Dataset
 from app.models.etl import (
     EtlCheckpoint,
     EtlError,
+    EtlJob,
     EtlJobRun,
     EtlMetric,
     EtlPipeline,
@@ -28,7 +38,9 @@ class PipelineCreate(BaseModel):
     name: str
     description: str = ""
     data_source_id: str
-    target_dataset_id: str
+    target_dataset_id: Optional[str] = None
+    auto_create_target_dataset: bool = False
+    target_dataset_name: Optional[str] = None
     extract_mode: str = "incremental"  # full | incremental | cdc_hash
     incremental_column: Optional[str] = None
     primary_key_column: Optional[str] = None
@@ -54,13 +66,50 @@ def etl_monitoring_dashboard(user: User = Depends(get_current_user), db: Session
     sources = db.query(DataSource).filter(DataSource.organization_id == user.organization_id).all()
     datasets = db.query(Dataset).filter(Dataset.organization_id == user.organization_id).all()
     pipelines = db.query(EtlPipeline).filter(EtlPipeline.organization_id == user.organization_id).all()
-    runs = db.query(EtlJobRun).order_by(EtlJobRun.started_at.desc()).limit(30).all()
-    errors = db.query(EtlError).order_by(EtlError.created_at.desc()).limit(20).all()
-    mvs = db.query(MaterializedViewMetadata).all()
 
-    succeeded = db.query(EtlJobRun).filter(EtlJobRun.status == "succeeded").count()
-    failed = db.query(EtlJobRun).filter(EtlJobRun.status == "failed").count()
-    running = db.query(EtlPipeline).filter(EtlPipeline.is_running == True).count()
+    org_pipeline_ids = [p.id for p in pipelines]
+    org_dataset_ids = [d.id for d in datasets]
+
+    if org_pipeline_ids:
+        runs = (
+            db.query(EtlJobRun)
+            .filter(EtlJobRun.pipeline_id.in_(org_pipeline_ids))
+            .order_by(EtlJobRun.started_at.desc())
+            .limit(30)
+            .all()
+        )
+        errors = (
+            db.query(EtlError)
+            .filter(EtlError.pipeline_id.in_(org_pipeline_ids))
+            .order_by(EtlError.created_at.desc())
+            .limit(20)
+            .all()
+        )
+        succeeded = (
+            db.query(EtlJobRun)
+            .filter(EtlJobRun.pipeline_id.in_(org_pipeline_ids), EtlJobRun.status == "succeeded")
+            .count()
+        )
+        failed = (
+            db.query(EtlJobRun)
+            .filter(EtlJobRun.pipeline_id.in_(org_pipeline_ids), EtlJobRun.status == "failed")
+            .count()
+        )
+    else:
+        runs, errors, succeeded, failed = [], [], 0, 0
+
+    mvs = (
+        db.query(MaterializedViewMetadata)
+        .filter(MaterializedViewMetadata.dataset_id.in_(org_dataset_ids))
+        .all()
+        if org_dataset_ids
+        else []
+    )
+    running = (
+        db.query(EtlPipeline)
+        .filter(EtlPipeline.organization_id == user.organization_id, EtlPipeline.is_running == True)
+        .count()
+    )
 
     pl_list = []
     for pl in pipelines:
@@ -148,14 +197,48 @@ def create_pipeline(
     body: PipelineCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)
 ):
     enforce_permission(db, user, "dataset", "*", "edit")
+    src = get_data_source_for_org(db, body.data_source_id, user.organization_id)
+    if body.target_dataset_id:
+        ds = get_dataset_for_org(db, body.target_dataset_id, user.organization_id)
+    elif body.auto_create_target_dataset or (body.target_dataset_name and body.target_dataset_name.strip()):
+        enforce_permission(db, user, "dataset", "*", "add")
+        org_short = re.sub(r"[^a-z0-9]", "", user.organization_id.lower())[:6] or "org"
+        ds_title = (body.target_dataset_name or "").strip() or f"ETL Target: {body.name}"
+        slug = re.sub(r"_+", "_", sanitize_identifier(ds_title)).strip("_")[:36] or "etl"
+        wh_table = f"wh_etl_{org_short}_{slug}_{uuid.uuid4().hex[:8]}"
+        ds = Dataset(
+            organization_id=user.organization_id,
+            data_source_id=src.id,
+            name=ds_title[:180],
+            description=body.description or f"Auto-created ETL dataset from {src.name}",
+            warehouse_table=wh_table,
+            schema_type="etl_target",
+            refresh_policy="scheduled",
+            row_count=0,
+            freshness_status="pending",
+        )
+        db.add(ds)
+        db.flush()
+    else:
+        raise HTTPException(status_code=400, detail="انتخاب دیتاست مقصد یا فعال‌سازی ایجاد خودکار دیتاست الزامی است.")
+    if body.source_query and body.source_query.strip():
+        src_dialect = sql_dialect_for_source(src.source_type)
+        try:
+            validate_readonly_sql_ast(body.source_query, dialect=src_dialect, require_table_allowlist=False)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid source_query: {exc}")
+
+    eff_inc_col = body.incremental_column or (
+        body.primary_key_column if body.extract_mode == "incremental" else None
+    )
     pl = EtlPipeline(
         organization_id=user.organization_id,
         name=body.name,
         description=body.description,
-        data_source_id=body.data_source_id,
-        target_dataset_id=body.target_dataset_id,
+        data_source_id=src.id,
+        target_dataset_id=ds.id,
         extract_mode=body.extract_mode,
-        incremental_column=body.incremental_column,
+        incremental_column=eff_inc_col,
         primary_key_column=body.primary_key_column,
         source_query=body.source_query,
         retry_policy_json=body.retry_policy_json,
@@ -185,12 +268,13 @@ def trigger_pipeline(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    enforce_permission(db, user, "dataset", "*", "refresh", ip_address=get_client_ip(request))
+    pl = get_pipeline_for_org(db, pipeline_id, user.organization_id)
+    enforce_permission(db, user, "dataset", pl.target_dataset_id, "refresh", ip_address=get_client_ip(request))
     try:
-        res = run_etl_pipeline(db, pipeline_id, trigger_type="manual")
+        res = run_etl_pipeline(db, pl.id, trigger_type="manual")
         record_audit(
             db, user.organization_id, "etl_pipeline_run", "etl_pipeline",
-            resource_id=pipeline_id, user_id=user.id, username=user.username,
+            resource_id=pl.id, user_id=user.id, username=user.username,
             ip_address=get_client_ip(request), details={"status": res.get("status")}
         )
         return res
@@ -202,10 +286,13 @@ def trigger_pipeline(
 def update_pipeline_schedule(
     pipeline_id: str, body: ScheduleUpdate, user: User = Depends(get_current_user), db: Session = Depends(get_db)
 ):
-    enforce_permission(db, user, "dataset", "*", "edit")
-    sched = db.query(EtlSchedule).filter(EtlSchedule.pipeline_id == pipeline_id).first()
+    pl = get_pipeline_for_org(db, pipeline_id, user.organization_id)
+    enforce_permission(db, user, "dataset", pl.target_dataset_id, "edit")
+    if body.depends_on_pipeline_id:
+        get_pipeline_for_org(db, body.depends_on_pipeline_id, user.organization_id)
+    sched = db.query(EtlSchedule).filter(EtlSchedule.pipeline_id == pl.id).first()
     if not sched:
-        sched = EtlSchedule(pipeline_id=pipeline_id)
+        sched = EtlSchedule(pipeline_id=pl.id)
         db.add(sched)
     sched.schedule_type = body.schedule_type
     sched.interval_minutes = body.interval_minutes
@@ -217,3 +304,27 @@ def update_pipeline_schedule(
     db.commit()
     sync_scheduler_jobs()
     return {"status": "schedule_updated"}
+
+
+@router.delete("/pipelines/{pipeline_id}")
+def delete_pipeline(
+    pipeline_id: str,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    pl = get_pipeline_for_org(db, pipeline_id, user.organization_id)
+    enforce_permission(db, user, "dataset", pl.target_dataset_id or "*", "edit", ip_address=get_client_ip(request))
+    if pl.is_running:
+        raise HTTPException(status_code=409, detail="پایپ‌لاین در حال اجرا است؛ پس از پایان اجرا حذف کنید.")
+    db.query(EtlError).filter(EtlError.pipeline_id == pl.id).delete(synchronize_session=False)
+    db.query(EtlMetric).filter(EtlMetric.pipeline_id == pl.id).delete(synchronize_session=False)
+    db.query(EtlJobRun).filter(EtlJobRun.pipeline_id == pl.id).delete(synchronize_session=False)
+    db.query(EtlJob).filter(EtlJob.pipeline_id == pl.id).delete(synchronize_session=False)
+    db.query(EtlSchedule).filter(EtlSchedule.pipeline_id == pl.id).delete(synchronize_session=False)
+    db.query(EtlCheckpoint).filter(EtlCheckpoint.pipeline_id == pl.id).delete(synchronize_session=False)
+    db.query(EtlPipelineStep).filter(EtlPipelineStep.pipeline_id == pl.id).delete(synchronize_session=False)
+    db.delete(pl)
+    db.commit()
+    sync_scheduler_jobs()
+    return {"status": "deleted", "id": pipeline_id}

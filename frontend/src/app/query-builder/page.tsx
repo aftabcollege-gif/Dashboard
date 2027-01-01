@@ -5,6 +5,7 @@ import CodeMirror from "@uiw/react-codemirror";
 import { sql } from "@codemirror/lang-sql";
 import { Code2, LayoutGrid, Play, Save, Sparkles, Wand2 } from "lucide-react";
 import AppShell from "@/components/layout/AppShell";
+import PermissionGuard from "@/components/common/PermissionGuard";
 import WidgetRenderer from "@/components/charts/WidgetRenderer";
 import { apiFetch } from "@/lib/api";
 import { CHART_REGISTRY } from "@/lib/chart-registry";
@@ -13,7 +14,7 @@ import { addDemoCustomWidget } from "@/lib/demoStore";
 import { inferBpmnFieldMapping } from "@/lib/bpmnParser";
 
 export default function QueryBuilderPage() {
-  const { user, activeThemeMode, authStatus, showToast } = useBi();
+  const { user, activeThemeMode, authStatus, showToast, dataRevision } = useBi();
   const [datasets, setDatasets] = useState<any[]>([]);
   const [dashboards, setDashboards] = useState<any[]>([]);
   const [savedQueries, setSavedQueries] = useState<any[]>([]);
@@ -43,13 +44,23 @@ export default function QueryBuilderPage() {
   const [widgetChart, setWidgetChart] = useState("bar");
 
   const load = () => {
-    apiFetch("/datasets").then((ds) => {
+    apiFetch<any[]>("/datasets").then((ds) => {
       setDatasets(ds);
-      if (ds[0] && !selectedDsId) setSelectedDsId(ds[0].id);
-    }).catch(() => {});
-    apiFetch("/dashboards").then((d) => {
+      if (selectedDsId && !ds.some((x) => x.id === selectedDsId)) {
+        setSelectedDsId(ds[0]?.id || "");
+        setResult(null);
+        setPlan([]);
+      } else if (ds[0] && !selectedDsId) {
+        setSelectedDsId(ds[0].id);
+      }
+    }).catch((err: any) => showToast(err?.message || "خطا در بارگذاری دیتاست‌ها"));
+    apiFetch<any[]>("/dashboards").then((d) => {
       setDashboards(d);
-      if (d[0] && !targetDashId) setTargetDashId(d[0].id);
+      if (targetDashId && !d.some((x) => x.id === targetDashId)) {
+        setTargetDashId(d[0]?.id || "");
+      } else if (d[0] && !targetDashId) {
+        setTargetDashId(d[0].id);
+      }
     }).catch(() => {});
     apiFetch("/queries/saved").then(setSavedQueries).catch(() => {});
     apiFetch("/queries/history").then(setHistory).catch(() => {});
@@ -57,7 +68,8 @@ export default function QueryBuilderPage() {
 
   useEffect(() => {
     if (user) load();
-  }, [user]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, dataRevision]);
 
   const currentDs = datasets.find((d) => d.id === selectedDsId);
 
@@ -77,8 +89,9 @@ export default function QueryBuilderPage() {
         }),
       });
       setResult(res);
-      if (res.explain_plan) {
-        setPlan(Array.isArray(res.explain_plan) ? res.explain_plan : [String(res.explain_plan)]);
+      const rawPlan = res.query_plan ?? res.explain_plan;
+      if (rawPlan) {
+        setPlan(Array.isArray(rawPlan) ? rawPlan : [String(rawPlan)]);
       }
       load();
     } catch (err: any) {
@@ -225,6 +238,7 @@ export default function QueryBuilderPage() {
 
   return (
     <AppShell>
+      <PermissionGuard anyOf={[["query", "execute"], ["query", "view"]]} fallbackPath="/dashboards">
       <div className="space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -442,7 +456,7 @@ export default function QueryBuilderPage() {
                 <div className="space-y-1 max-h-36 overflow-y-auto">
                   {history.slice(0, 10).map((h) => (
                     <div key={h.id} className="flex justify-between p-2 rounded border text-[11px]" style={{ borderColor: "var(--bi-border)" }}>
-                      <span className="font-mono truncate max-w-md">{h.sql_text}</span>
+                      <span className="font-mono truncate max-w-md">{h.sql_text || (h.query_hash ? `hash:${h.query_hash}` : h.id)}</span>
                       <span>{h.status} · {h.execution_ms} ms ({h.rows_returned} rows)</span>
                     </div>
                   ))}
@@ -452,6 +466,7 @@ export default function QueryBuilderPage() {
           </div>
         </div>
       </div>
+      </PermissionGuard>
     </AppShell>
   );
 }

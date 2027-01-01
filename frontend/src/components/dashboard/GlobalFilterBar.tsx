@@ -1,10 +1,35 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { Filter, Lock, Plus, RotateCcw, Sparkles, X } from "lucide-react";
+import { Filter, GitMerge, Lock, Plus, RotateCcw, Sparkles, Trash2, X } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import { useBi } from "@/lib/context";
-import { DashboardFilterDef, DatasetInfo } from "@/types/bi";
+import {
+  CompositeFilterCondition,
+  CompositeFilterGroup,
+  DashboardFilterDef,
+  DatasetInfo,
+} from "@/types/bi";
+
+interface DrillSyncedFilterItem {
+  field_name: string;
+  operator: string;
+  value: any;
+  source_widget_id: string;
+  source_widget_title?: string;
+  drill_level?: number;
+}
+
+interface CrossFilterChip {
+  field_name: string;
+  operator: string;
+  value: any;
+  source_widget_id: string;
+  source_widget_title?: string;
+  scope?: "page" | "dashboard" | "widget";
+  drill_level?: number;
+  is_active?: boolean;
+}
 
 interface Props {
   dashboardId: string;
@@ -14,10 +39,248 @@ interface Props {
   filterValues: Record<string, any>;
   onChangeValue: (filterId: string, val: any) => void;
   onResetAll: () => void;
-  crossFilters: { field_name: string; operator: string; value: any; source_widget_id: string }[];
+  crossFilters: CrossFilterChip[];
   onClearCrossFilter: (idx?: number) => void;
+  onToggleCrossFilter?: (idx: number) => void;
+  crossFilterLogic?: "AND" | "OR";
+  onChangeCrossFilterLogic?: (logic: "AND" | "OR") => void;
+  compositeFilter?: CompositeFilterGroup | null;
+  onChangeCompositeFilter?: (next: CompositeFilterGroup | null) => void;
+  drillSyncedFilters?: DrillSyncedFilterItem[];
+  onClearDrillSyncedFilter?: (widgetId?: string, idx?: number) => void;
   editMode: boolean;
   onFilterAdded: () => void;
+}
+
+const OP_LABELS = [
+  { v: "eq", fa: "مساوی (=)", en: "Equals (=)" },
+  { v: "neq", fa: "نامساوی (!=)", en: "Not Equal (!=)" },
+  { v: "in", fa: "شامل لیست (IN)", en: "In (comma-sep)" },
+  { v: "not_in", fa: "خارج از لیست", en: "Not In" },
+  { v: "contains", fa: "دارای عبارت", en: "Contains" },
+  { v: "starts_with", fa: "شروع با", en: "Starts With" },
+  { v: "ends_with", fa: "پایان با", en: "Ends With" },
+  { v: "gt", fa: "بزرگ‌تر (>)", en: "Greater (>)" },
+  { v: "gte", fa: "بزرگ‌تر مساوی (≥)", en: "Greater/Eq (≥)" },
+  { v: "lt", fa: "کوچک‌تر (<)", en: "Less (<)" },
+  { v: "lte", fa: "کوچک‌تر مساوی (≤)", en: "Less/Eq (≤)" },
+  { v: "between", fa: "بین دو مقدار (min,max)", en: "Between (a,b)" },
+  { v: "is_null", fa: "خالی است", en: "Is Null" },
+  { v: "not_null", fa: "خالی نیست", en: "Not Null" },
+];
+
+function makeId() {
+  return Math.random().toString(36).slice(2, 9);
+}
+
+function countCompositeConditions(g: CompositeFilterGroup | null | undefined): number {
+  if (!g || !Array.isArray(g.children)) return 0;
+  let total = 0;
+  for (const ch of g.children) {
+    if ("children" in ch) {
+      total += countCompositeConditions(ch);
+    } else if (ch.is_active !== false && ch.field_name) {
+      total += 1;
+    }
+  }
+  return total;
+}
+
+function CompositeGroupEditor({
+  group,
+  allFields,
+  isFa,
+  depth = 0,
+  onChange,
+  onRemove,
+}: {
+  group: CompositeFilterGroup;
+  allFields: string[];
+  isFa: boolean;
+  depth?: number;
+  onChange: (next: CompositeFilterGroup) => void;
+  onRemove?: () => void;
+}) {
+  const addCondition = () => {
+    const cond: CompositeFilterCondition = {
+      kind: "condition",
+      id: makeId(),
+      field_name: allFields[0] || "",
+      operator: "eq",
+      value: "",
+      is_active: true,
+    };
+    onChange({ ...group, children: [...(group.children || []), cond] });
+  };
+
+  const addSubGroup = () => {
+    const sub: CompositeFilterGroup = {
+      kind: "group",
+      id: makeId(),
+      logic: group.logic === "AND" ? "OR" : "AND",
+      children: [
+        {
+          kind: "condition",
+          id: makeId(),
+          field_name: allFields[0] || "",
+          operator: "eq",
+          value: "",
+          is_active: true,
+        },
+      ],
+    };
+    onChange({ ...group, children: [...(group.children || []), sub] });
+  };
+
+  const updateChild = (idx: number, nextChild: CompositeFilterCondition | CompositeFilterGroup) => {
+    const next = [...group.children];
+    next[idx] = nextChild;
+    onChange({ ...group, children: next });
+  };
+
+  const removeChild = (idx: number) => {
+    onChange({ ...group, children: group.children.filter((_, i) => i !== idx) });
+  };
+
+  return (
+    <div
+      className="p-2.5 rounded-lg border space-y-2 text-xs"
+      style={{
+        borderColor: group.logic === "OR" ? "rgba(139,92,246,0.45)" : "var(--bi-border)",
+        background: depth % 2 === 0 ? "rgba(37,99,235,0.03)" : "rgba(139,92,246,0.04)",
+      }}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
+          <span className="text-[11px] font-bold opacity-75">
+            {depth === 0 ? (isFa ? "منطق ترکیب ریشه:" : "Root Logic:") : (isFa ? "زیرگروه:" : "Sub-group:")}
+          </span>
+          <div className="inline-flex rounded border overflow-hidden text-[11px] font-bold" style={{ borderColor: "var(--bi-border)" }}>
+            {(["AND", "OR"] as const).map((lg) => (
+              <button
+                key={lg}
+                type="button"
+                onClick={() => onChange({ ...group, logic: lg })}
+                className="px-2.5 py-0.5 transition"
+                style={{
+                  background: group.logic === lg ? (lg === "OR" ? "#7c3aed" : "var(--bi-primary)") : "transparent",
+                  color: group.logic === lg ? "#fff" : "var(--bi-text)",
+                }}
+              >
+                {lg === "AND" ? (isFa ? "AND (و)" : "AND") : (isFa ? "OR (یا)" : "OR")}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={addCondition}
+            className="px-2 py-0.5 rounded border text-[11px] font-semibold flex items-center gap-1 hover:opacity-80"
+            style={{ borderColor: "var(--bi-primary)", color: "var(--bi-primary)" }}
+          >
+            <Plus className="w-3 h-3" /> {isFa ? "افزودن شرط" : "Condition"}
+          </button>
+          {depth < 3 && (
+            <button
+              type="button"
+              onClick={addSubGroup}
+              className="px-2 py-0.5 rounded border text-[11px] font-semibold flex items-center gap-1 text-violet-500 border-violet-500/40 hover:bg-violet-500/10"
+            >
+              <GitMerge className="w-3 h-3" /> {isFa ? "زیرگروه (AND/OR)" : "Sub-group"}
+            </button>
+          )}
+          {onRemove && (
+            <button type="button" onClick={onRemove} className="p-1 text-red-500 hover:bg-red-500/10 rounded">
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="space-y-1.5">
+        {(group.children || []).map((child, idx) => {
+          if ("children" in child) {
+            return (
+              <CompositeGroupEditor
+                key={child.id || idx}
+                group={child}
+                allFields={allFields}
+                isFa={isFa}
+                depth={depth + 1}
+                onChange={(ng) => updateChild(idx, ng)}
+                onRemove={() => removeChild(idx)}
+              />
+            );
+          }
+
+          const needsValue = child.operator !== "is_null" && child.operator !== "not_null";
+          return (
+            <div key={child.id || idx} className="flex flex-wrap items-center gap-1.5">
+              <select
+                value={child.field_name}
+                onChange={(e) => updateChild(idx, { ...child, field_name: e.target.value })}
+                className="px-2 py-1 rounded border bg-transparent min-w-[120px] flex-1"
+                style={{ borderColor: "var(--bi-border)" }}
+              >
+                <option value="">{isFa ? "انتخاب ستون..." : "Select field..."}</option>
+                {allFields.map((f) => (
+                  <option key={f} value={f}>{f}</option>
+                ))}
+              </select>
+
+              <select
+                value={child.operator}
+                onChange={(e) => updateChild(idx, { ...child, operator: e.target.value })}
+                className="px-2 py-1 rounded border bg-transparent min-w-[120px]"
+                style={{ borderColor: "var(--bi-border)" }}
+              >
+                {OP_LABELS.map((op) => (
+                  <option key={op.v} value={op.v}>{isFa ? op.fa : op.en}</option>
+                ))}
+              </select>
+
+              {needsValue && (
+                <input
+                  value={Array.isArray(child.value) ? child.value.join(",") : String(child.value ?? "")}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    let parsed: any = raw;
+                    if (child.operator === "in" || child.operator === "not_in") {
+                      parsed = raw.split(",").map((s) => s.trim()).filter(Boolean);
+                    } else if (child.operator === "between") {
+                      const parts = raw.split(",").map((s) => s.trim());
+                      parsed = { min: parts[0] ?? "", max: parts[1] ?? "" };
+                    }
+                    updateChild(idx, { ...child, value: parsed });
+                  }}
+                  placeholder={
+                    child.operator === "in" || child.operator === "not_in"
+                      ? (isFa ? "مقدار۱, مقدار۲" : "val1, val2")
+                      : child.operator === "between"
+                      ? (isFa ? "حداقل, حداکثر" : "min, max")
+                      : (isFa ? "مقدار..." : "Value...")
+                  }
+                  className="px-2 py-1 rounded border bg-transparent flex-1 min-w-[120px]"
+                  style={{ borderColor: "var(--bi-border)" }}
+                />
+              )}
+
+              <button
+                type="button"
+                onClick={() => removeChild(idx)}
+                className="p-1 text-red-500 hover:bg-red-500/10 rounded"
+                title={isFa ? "حذف شرط" : "Remove condition"}
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
 }
 
 export default function GlobalFilterBar({
@@ -30,12 +293,25 @@ export default function GlobalFilterBar({
   onResetAll,
   crossFilters,
   onClearCrossFilter,
+  onToggleCrossFilter,
+  crossFilterLogic = "AND",
+  onChangeCrossFilterLogic,
+  compositeFilter,
+  onChangeCompositeFilter,
+  drillSyncedFilters = [],
+  onClearDrillSyncedFilter,
   editMode,
   onFilterAdded,
 }: Props) {
   const { locale, t, showToast } = useBi();
+  const isFa = locale === "fa";
   const [optionsMap, setOptionsMap] = useState<Record<string, any[]>>({});
   const [showAdd, setShowAdd] = useState(false);
+  const [showComposite, setShowComposite] = useState(false);
+  const [draftComposite, setDraftComposite] = useState<CompositeFilterGroup>(
+    compositeFilter || { kind: "group", id: "root", logic: "AND", children: [] }
+  );
+
   const [newName, setNewName] = useState("");
   const [newDatasetId, setNewDatasetId] = useState(datasets[0]?.id || "");
   const [newField, setNewField] = useState("");
@@ -45,9 +321,27 @@ export default function GlobalFilterBar({
   const [newParentId, setNewParentId] = useState("");
   const [newLocked, setNewLocked] = useState(false);
 
+  useEffect(() => {
+    if (compositeFilter) {
+      setDraftComposite(compositeFilter);
+    }
+  }, [compositeFilter]);
+
   const visibleFilters = filters.filter(
     (f) => f.scope === "global" || !f.page_id || f.page_id === pageId
   );
+
+  const allDatasetFields = React.useMemo(() => {
+    const s = new Set<string>();
+    for (const d of datasets) {
+      for (const f of d.fields || []) {
+        if (f.field_name) s.add(f.field_name);
+      }
+    }
+    return Array.from(s);
+  }, [datasets]);
+
+  const activeCompositeCount = countCompositeConditions(compositeFilter);
 
   // Fetch cascading filter options whenever parent filter values change
   useEffect(() => {
@@ -112,7 +406,7 @@ export default function GlobalFilterBar({
       setNewName("");
       setNewParentId("");
       setNewLocked(false);
-      showToast("Filter added");
+      showToast(isFa ? "فیلتر اضافه شد" : "Filter added");
       onFilterAdded();
     } catch (err: any) {
       showToast(err.message);
@@ -150,7 +444,7 @@ export default function GlobalFilterBar({
             >
               <span className="font-semibold opacity-80 shrink-0">
                 {f.name}
-                {f.scope === "dashboard" ? (locale === "fa" ? " (صفحه)" : " (Page)") : ""}:
+                {f.scope === "dashboard" ? (isFa ? " (صفحه)" : " (Page)") : ""}:
               </span>
               {f.is_locked && <Lock className="w-3 h-3 text-amber-500 shrink-0" />}
 
@@ -162,7 +456,7 @@ export default function GlobalFilterBar({
                   style={{ background: "var(--bi-surface)", color: "var(--bi-text)" }}
                   className="outline-none font-medium min-w-0 flex-1 sm:flex-initial"
                 >
-                  <option value="">{locale === "fa" ? "همه زمان‌ها" : "All Time"}</option>
+                  <option value="">{isFa ? "همه زمان‌ها" : "All Time"}</option>
                   <option value="last_7_days">Last 7 Days</option>
                   <option value="last_30_days">Last 30 Days</option>
                   <option value="last_90_days">Last 90 Days</option>
@@ -213,7 +507,7 @@ export default function GlobalFilterBar({
                   disabled={f.is_locked}
                   value={val || ""}
                   onChange={(e) => onChangeValue(f.id, e.target.value)}
-                  placeholder={locale === "fa" ? "جستجو..." : "Search..."}
+                  placeholder={isFa ? "جستجو..." : "Search..."}
                   className="bg-transparent outline-none w-24"
                 />
               ) : f.filter_type === "top_n" ? (
@@ -244,7 +538,7 @@ export default function GlobalFilterBar({
                   style={{ background: "var(--bi-surface)", color: "var(--bi-text)" }}
                   className="outline-none font-medium min-w-0 max-w-[140px]"
                 >
-                  <option value="">{locale === "fa" ? "همه" : "All"}</option>
+                  <option value="">{isFa ? "همه" : "All"}</option>
                   {opts.map((o) => (
                     <option key={String(o)} value={String(o)}>
                       {String(o)}
@@ -266,18 +560,38 @@ export default function GlobalFilterBar({
           );
         })}
 
+        {onChangeCompositeFilter && (
+          <button
+            type="button"
+            onClick={() => setShowComposite((v) => !v)}
+            className={`px-2.5 py-1 rounded-lg border text-xs font-semibold flex items-center gap-1 transition ${
+              showComposite || activeCompositeCount > 0 ? "border-violet-500/60 bg-violet-500/10 text-violet-500" : ""
+            }`}
+            style={{ borderColor: showComposite || activeCompositeCount > 0 ? undefined : "var(--bi-border)" }}
+          >
+            <GitMerge className="w-3.5 h-3.5" />
+            <span>{isFa ? "منطق ترکیبی (AND / OR)" : "Composite AND/OR"}</span>
+            {activeCompositeCount > 0 && (
+              <span className="px-1.5 rounded-full bg-violet-500 text-white text-[10px]">{activeCompositeCount}</span>
+            )}
+          </button>
+        )}
+
         {editMode && (
           <button
             onClick={() => setShowAdd((s) => !s)}
             className="px-2.5 py-1 rounded-lg border border-dashed text-xs font-medium flex items-center gap-1 hover:opacity-80"
             style={{ borderColor: "var(--bi-primary)", color: "var(--bi-primary)" }}
           >
-            <Plus className="w-3.5 h-3.5" /> Add Filter
+            <Plus className="w-3.5 h-3.5" /> {isFa ? "افزودن فیلتر" : "Add Filter"}
           </button>
         )}
 
         <button
-          onClick={onResetAll}
+          onClick={() => {
+            setDraftComposite({ kind: "group", id: "root", logic: "AND", children: [] });
+            onResetAll();
+          }}
           className="ms-auto px-2.5 py-1 rounded-lg border text-xs flex items-center gap-1 hover:opacity-80"
           style={{ borderColor: "var(--bi-border)" }}
         >
@@ -285,24 +599,129 @@ export default function GlobalFilterBar({
         </button>
       </div>
 
-      {/* Active Cross-Filter Pills */}
+      {/* Synchronized Drill-Down Filter Pills */}
+      {drillSyncedFilters.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 pt-1 border-t" style={{ borderColor: "var(--bi-border)" }}>
+          <span className="text-[11px] font-semibold flex items-center gap-1 text-violet-500">
+            <GitMerge className="w-3 h-3" />
+            {isFa ? "همگام‌سازی دریل (Drill-Synced):" : "Drill-Synced Filters:"}
+          </span>
+          {drillSyncedFilters.map((df, idx) => (
+            <span
+              key={`${df.source_widget_id}-${df.field_name}-${idx}`}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-violet-500/15 text-violet-600 dark:text-violet-300"
+            >
+              {df.source_widget_title ? `[${df.source_widget_title}] ` : ""}
+              {df.field_name} = {String(df.value)}
+              {onClearDrillSyncedFilter && (
+                <button type="button" onClick={() => onClearDrillSyncedFilter(df.source_widget_id, idx)}>
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {/* Active Cross-Filter Pills (with source widget metadata, active toggle & multi-widget AND/OR) */}
       {crossFilters.length > 0 && (
         <div className="flex flex-wrap items-center gap-2 pt-1 border-t" style={{ borderColor: "var(--bi-border)" }}>
           <span className="text-[11px] font-semibold flex items-center gap-1 text-sky-500">
-            <Sparkles className="w-3 h-3" /> {locale === "fa" ? "فیلتر متقاطع فعال روی داشبورد:" : "Cross-Filtering Active:"}
+            <Sparkles className="w-3 h-3" /> {isFa ? "فیلتر متقاطع ویجت‌ها:" : "Widget Cross-Filters:"}
           </span>
-          {crossFilters.map((cf, i) => (
-            <span
-              key={i}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-sky-500/15 text-sky-600 dark:text-sky-400"
-            >
-              {cf.field_name} = {String(cf.value)}
-              <button onClick={() => onClearCrossFilter(i)}><X className="w-3 h-3" /></button>
-            </span>
-          ))}
+          {crossFilters.length > 1 && onChangeCrossFilterLogic && (
+            <div className="inline-flex rounded border overflow-hidden text-[10px] font-bold" style={{ borderColor: "var(--bi-border)" }}>
+              {(["AND", "OR"] as const).map((lg) => (
+                <button
+                  key={lg}
+                  type="button"
+                  onClick={() => onChangeCrossFilterLogic(lg)}
+                  className="px-1.5 py-0.5 transition"
+                  style={{
+                    background: crossFilterLogic === lg ? (lg === "OR" ? "#7c3aed" : "var(--bi-primary)") : "transparent",
+                    color: crossFilterLogic === lg ? "#fff" : "var(--bi-text)",
+                  }}
+                >
+                  {lg}
+                </button>
+              ))}
+            </div>
+          )}
+          {crossFilters.map((cf, i) => {
+            const isActive = cf.is_active !== false;
+            return (
+              <span
+                key={`${cf.source_widget_id}-${cf.field_name}-${i}`}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border transition ${
+                  isActive
+                    ? "bg-sky-500/15 text-sky-600 dark:text-sky-400 border-sky-500/30"
+                    : "bg-slate-500/10 text-slate-500 line-through border-slate-500/20 opacity-65"
+                }`}
+              >
+                {onToggleCrossFilter && (
+                  <button
+                    type="button"
+                    onClick={() => onToggleCrossFilter(i)}
+                    className="text-[9px] px-1 rounded bg-black/10 dark:bg-white/10"
+                    title={isFa ? "فعال/غیرفعال موقت" : "Toggle active"}
+                  >
+                    {isActive ? "●" : "○"}
+                  </button>
+                )}
+                {cf.source_widget_title && <span className="opacity-75">[{cf.source_widget_title}]</span>}
+                {cf.drill_level !== undefined && <span className="text-[9px] opacity-70">L{cf.drill_level}</span>}
+                <span>{cf.field_name} = {String(cf.value)}</span>
+                {cf.scope && (
+                  <span className="text-[9px] opacity-70">
+                    ({cf.scope === "dashboard" ? (isFa ? "داشبورد" : "dash") : cf.scope === "widget" ? (isFa ? "ویجت" : "wid") : (isFa ? "صفحه" : "pg")})
+                  </span>
+                )}
+                <button onClick={() => onClearCrossFilter(i)}><X className="w-3 h-3" /></button>
+              </span>
+            );
+          })}
           <button onClick={() => onClearCrossFilter()} className="text-[11px] underline opacity-75">
-            {locale === "fa" ? "پاک کردن همه" : "Clear all"}
+            {isFa ? "پاک کردن همه" : "Clear all"}
           </button>
+        </div>
+      )}
+
+      {/* Composite AND / OR Builder Panel */}
+      {showComposite && onChangeCompositeFilter && (
+        <div className="pt-2 border-t space-y-2" style={{ borderColor: "var(--bi-border)" }}>
+          <CompositeGroupEditor
+            group={draftComposite}
+            allFields={allDatasetFields}
+            isFa={isFa}
+            onChange={setDraftComposite}
+          />
+          <div className="flex flex-wrap items-center justify-end gap-2 text-xs">
+            <button
+              type="button"
+              onClick={() => {
+                const empty: CompositeFilterGroup = { kind: "group", id: "root", logic: "AND", children: [] };
+                setDraftComposite(empty);
+                onChangeCompositeFilter(null);
+              }}
+              className="px-3 py-1 rounded border hover:opacity-80"
+              style={{ borderColor: "var(--bi-border)" }}
+            >
+              {isFa ? "حذف فیلتر ترکیبی" : "Clear Composite"}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onChangeCompositeFilter(
+                  draftComposite.children.length > 0 ? draftComposite : null
+                );
+                showToast(isFa ? "فیلتر ترکیبی اعمال شد" : "Composite filter applied");
+              }}
+              className="px-4 py-1 rounded text-white font-semibold"
+              style={{ background: "var(--bi-primary)" }}
+            >
+              {isFa ? "اعمال روی داشبورد" : "Apply Composite Filter"}
+            </button>
+          </div>
         </div>
       )}
 
@@ -312,7 +731,7 @@ export default function GlobalFilterBar({
           <input
             value={newName}
             onChange={(e) => setNewName(e.target.value)}
-            placeholder="Filter Label"
+            placeholder={isFa ? "عنوان فیلتر" : "Filter Label"}
             className="px-2 py-1.5 rounded border bg-transparent"
             style={{ borderColor: "var(--bi-border)" }}
             required
@@ -332,7 +751,7 @@ export default function GlobalFilterBar({
             style={{ borderColor: "var(--bi-border)" }}
             required
           >
-            <option value="">Select Field...</option>
+            <option value="">{isFa ? "انتخاب ستون..." : "Select Field..."}</option>
             {(selectedDataset?.fields || []).map((f) => (
               <option key={f.field_name} value={f.field_name}>{f.field_name}</option>
             ))}
@@ -343,8 +762,8 @@ export default function GlobalFilterBar({
             className="px-2 py-1.5 rounded border bg-transparent"
             style={{ borderColor: "var(--bi-border)" }}
           >
-            <option value="global">Global (All Pages)</option>
-            <option value="dashboard">Page Scope</option>
+            <option value="global">{isFa ? "سراسری (همه صفحات)" : "Global (All Pages)"}</option>
+            <option value="dashboard">{isFa ? "محدود به این صفحه" : "Page Scope"}</option>
           </select>
           <select
             value={`${newType}:${newOp}`}
@@ -376,15 +795,15 @@ export default function GlobalFilterBar({
             className="px-2 py-1.5 rounded border bg-transparent"
             style={{ borderColor: "var(--bi-border)" }}
           >
-            <option value="">No Parent (Independent)</option>
+            <option value="">{isFa ? "مستقل (بدون والد)" : "No Parent (Independent)"}</option>
             {filters.map((pf) => <option key={pf.id} value={pf.id}>Cascade: {pf.name}</option>)}
           </select>
           <label className="flex items-center gap-1 px-2">
             <input type="checkbox" checked={newLocked} onChange={(e) => setNewLocked(e.target.checked)} />
-            <span>Lock</span>
+            <span>{isFa ? "قفل" : "Lock"}</span>
           </label>
           <button type="submit" className="px-3 py-1.5 rounded text-white font-semibold" style={{ background: "var(--bi-primary)" }}>
-            Create Filter
+            {isFa ? "ایجاد فیلتر" : "Create Filter"}
           </button>
         </form>
       )}
